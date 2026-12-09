@@ -9,8 +9,16 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
-    runs-on: ubuntu-latest
+  build-gui:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
@@ -19,6 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            desktop-file-utils \
             libwayland-dev \
             libxkbcommon-dev \
             libx11-dev \
@@ -35,30 +44,105 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-${{ matrix.arch }}
+
+      - name: Validate desktop entry
+        run: desktop-file-validate assets/nix-cleaner.desktop
 
       - name: Build GUI + CLI release binary
         run: cargo build --release --locked
 
+      - name: Verify glibc baseline compatibility (<= 2.35)
+        run: |
+          max_glibc="$(objdump -T target/release/nix-cleaner \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+            | sed 's/GLIBC_//' \
+            | sort -V \
+            | tail -n1 || true)"
+          echo "Max required GLIBC symbol version: ${max_glibc:-none}"
+          if [ -n "$max_glibc" ] && [ "$(printf '%s\n2.35\n' "$max_glibc" | sort -V | tail -n1)" != "2.35" ]; then
+            echo "Error: binary requires GLIBC_${max_glibc} (> 2.35)" >&2
+            exit 1
+          fi
+
       - name: Package GUI + CLI artifact
         run: |
           TAG="${GITHUB_REF_NAME}"
-          STAGE="dist/nix-cleaner-${TAG}-x86_64-linux"
+          ARCH="${{ matrix.arch }}"
+          NAME="nix-cleaner-${TAG}-${ARCH}-linux"
+          STAGE="dist/${NAME}"
           mkdir -p "$STAGE"
           cp target/release/nix-cleaner "$STAGE/nix-cleaner"
-          cp LICENSE README.md assets/nix-cleaner.svg "$STAGE/"
-          tar -C dist -czf "dist/nix-cleaner-${TAG}-x86_64-linux.tar.gz" "nix-cleaner-${TAG}-x86_64-linux"
+          cp LICENSE README.md assets/nix-cleaner.svg assets/nix-cleaner.desktop "$STAGE/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
 
-      - name: Build headless CLI release binary
-        run: cargo build --release --locked --no-default-features
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-gui-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  build-cli-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build static headless CLI release binary
+        run: cargo build --release --locked --no-default-features --target ${{ matrix.target }}
+
+      - name: Verify static musl linkage
+        run: |
+          BIN="target/${{ matrix.target }}/release/nix-cleaner"
+          file "$BIN"
+          file "$BIN" | grep -qiE 'static|statically linked'
 
       - name: Package headless CLI artifact
         run: |
           TAG="${GITHUB_REF_NAME}"
-          STAGE="dist/nix-cleaner-cli-${TAG}-x86_64-linux"
+          ARCH="${{ matrix.arch }}"
+          NAME="nix-cleaner-cli-${TAG}-${ARCH}-linux-musl"
+          STAGE="dist/${NAME}"
           mkdir -p "$STAGE"
-          cp target/release/nix-cleaner "$STAGE/nix-cleaner"
+          cp "target/${{ matrix.target }}/release/nix-cleaner" "$STAGE/nix-cleaner"
           cp LICENSE README.md "$STAGE/"
-          tar -C dist -czf "dist/nix-cleaner-cli-${TAG}-x86_64-linux.tar.gz" "nix-cleaner-cli-${TAG}-x86_64-linux"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  publish-release:
+    needs: [build-gui, build-cli-musl]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Generate SHA256 checksums
         run: |

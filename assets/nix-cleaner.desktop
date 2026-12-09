@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Nix Cleaner
+GenericName=Linux & Nix Disk Cleaner
+Comment=Nix-first disk-cleaning and maintenance application for NixOS and Linux
+Exec=nix-cleaner
+Icon=nix-cleaner
+Terminal=false
+Categories=System;Utility;
+Keywords=nix;nixos;linux;cleaner;garbage;disk;
+StartupWMClass=nix-cleaner
