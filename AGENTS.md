@@ -2,12 +2,13 @@
 
 ## Project Overview
 
-**Nix Cleaner (`nix-cleaner`)** is an open-source (MIT) disk-cleaning and maintenance application specialized for NixOS, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
+**Nix Cleaner (`nix-cleaner`)** is an open-source (MIT) Nix-first disk-cleaning and maintenance application for NixOS and Linux, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
 
-- **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md)) with strict internal module boundaries:
+- **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md); cross-distro extensions in [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md)) with strict internal module boundaries:
   - `src/core/` — Core cleaning engine (`CleanerModule`, `CommandRunner`, safety guards, 6 cleaner modules), decoupled from UI and CLI.
-  - `src/cli/` — `clap` CLI frontend and JSON/human output formatters.
+  - `src/cli/` — `clap` CLI frontend (`--elevator auto|pkexec|sudo`) and JSON/human output formatters.
   - `src/gui/` — Iced 0.14 GUI frontend gated behind the `gui` Cargo feature (`default = ["gui"]`).
+  - `packaging/` — Non-NixOS Linux packaging definitions (`aur/`, `rpm/`).
   - `tests/` — End-to-end integration tests using `tempfile` and `MockCommandRunner`.
 - **Architecture:** Read [docs/architecture.md](./docs/architecture.md) and [docs/adr/](./docs/adr/) before making structural changes.
 

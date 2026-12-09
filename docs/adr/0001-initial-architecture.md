@@ -1,6 +1,6 @@
 # ADR-0001: Single-Crate Architecture, Privilege Isolation, and Nix Flake Packaging
 
-- **Status:** Accepted
+- **Status:** Accepted (Decision #3 and #4 amended by [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md))
 - **Date:** 2026-12-09
 
 ## Context
@@ -26,7 +26,7 @@ We also need strict security and system-safety invariants because the tool inter
 3. **Safety & Privilege Escalation Invariants:**
    - **No Root GUI:** `main.rs` refuses to launch the Iced GUI if `geteuid() == 0`.
    - **Never Modify `/nix/store` Directly:** Direct deletion guards (`src/core/safety.rs`) reject `/nix/store` and `/nix/var/nix/profiles`. Store cleanup always delegates to official Nix tools (`nix-collect-garbage`, `nix-env --delete-generations`, `nix store optimise`).
-   - **Single-Batch Polkit (`pkexec`) Escalation:** Privileged operations from all modules are queued during a clean run and executed in at most one `pkexec sh -eu -c ...` invocation per run.
+   - **Single-Batch Polkit (`pkexec`) Escalation:** Privileged operations from all modules are queued during a clean run and executed in at most one `pkexec sh -eu -c ...` invocation per run. *(Extended in [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md) to allow CLI `--elevator <auto|pkexec|sudo>` while keeping GUI strictly on `pkexec`.)*
    - **Dry-Run First-Class:** Every cleaning action supports `dry_run = true`.
 
 4. **Nix Flake Outputs:**

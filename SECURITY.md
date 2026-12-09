@@ -9,7 +9,7 @@ Instead, report them privately using one of the following channels:
 - **Direct contact:** Reach out to the repository maintainer privately if Security Advisories are not enabled.
 
 Please include:
-- Affected subproject (`apps/<name>` or `packages/<name>`)
+- Affected component (`src/core/`, `src/cli/`, `src/gui/`, `flake.nix`, or `packaging/`)
 - Steps to reproduce or proof of concept
 - Potential impact and suggested mitigation (if known)
 

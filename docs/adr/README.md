@@ -4,3 +4,4 @@
 | :--- | :--- | :--- | :--- |
 | [0000](./0000-template.md) | ADR Template | Template | — |
 | [0001](./0001-initial-architecture.md) | Single-Crate Architecture, Privilege Isolation, and Nix Flake Packaging | Accepted | 2026-12-09 |
+| [0002](./0002-cross-distro-linux-and-privilege-escalation.md) | Cross-Distro Linux Support, CLI Privilege Escalation, and Native Packaging | Accepted | 2026-12-09 |
