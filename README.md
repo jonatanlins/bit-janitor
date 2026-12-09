@@ -35,6 +35,41 @@ nix run github:jonatanlins/nix-cleaner#cli -- scan
 
 ### Add to Your NixOS Flake Configuration
 
+#### Option 1: NixOS Module (Recommended)
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nix-cleaner = {
+      url = "github:jonatanlins/nix-cleaner";
+      # Optional: reuse your system's nixpkgs pin on nixos-unstable
+      # inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { self, nixpkgs, nix-cleaner, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        nix-cleaner.nixosModules.default
+        {
+          programs.nix-cleaner.enable = true;
+          # Or for headless servers:
+          # programs.nix-cleaner.headless = true;
+        }
+      ];
+    };
+  };
+}
+```
+
+For GUI installs (`headless = false`), the module also sets `security.polkit.enable = lib.mkDefault true;` so `pkexec` elevation works out of the box.
+
+#### Option 2: Overlay (`pkgs.nix-cleaner` / Home Manager)
+
+Register `nix-cleaner.overlays.default` once, then reference `nix-cleaner` or `nix-cleaner-cli` directly from `pkgs` (including in Home Manager via `home.packages = with pkgs; [ nix-cleaner ];`):
+
 ```nix
 {
   inputs = {
@@ -47,16 +82,29 @@ nix run github:jonatanlins/nix-cleaner#cli -- scan
       system = "x86_64-linux";
       modules = [
         ({ pkgs, ... }: {
-          environment.systemPackages = [
-            nix-cleaner.packages.${pkgs.system}.default
+          nixpkgs.overlays = [ nix-cleaner.overlays.default ];
+          environment.systemPackages = with pkgs; [
+            nix-cleaner
             # Or for headless servers:
-            # nix-cleaner.packages.${pkgs.system}.cli
+            # nix-cleaner-cli
           ];
         })
       ];
     };
   };
 }
+```
+
+#### Option 3: Direct Package Reference
+
+If you prefer not to import a module or overlay, reference the package output directly:
+
+```nix
+environment.systemPackages = [
+  nix-cleaner.packages.${pkgs.stdenv.hostPlatform.system}.nix-cleaner # or .default
+  # Or for headless servers:
+  # nix-cleaner.packages.${pkgs.stdenv.hostPlatform.system}.nix-cleaner-cli # or .cli
+];
 ```
 
 ## CLI Usage

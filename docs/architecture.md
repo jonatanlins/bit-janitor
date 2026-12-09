@@ -26,7 +26,9 @@
 
 ## Packaging (`flake.nix`)
 
-- `packages.default`: Full binary (`gui` + CLI), desktop entry, SVG icon, and `LD_LIBRARY_PATH` wrapper for Wayland/X11/OpenGL/Vulkan.
-- `packages.cli`: Headless CLI binary built with `--no-default-features`.
+- `packages.default` / `packages.nix-cleaner`: Full binary (`gui` + CLI), desktop entry, SVG icon, and `LD_LIBRARY_PATH` wrapper for Wayland/X11/OpenGL/Vulkan.
+- `packages.cli` / `packages.nix-cleaner-cli`: Headless CLI binary built with `--no-default-features`.
+- `overlays.default` / `overlays.nix-cleaner`: Adds `nix-cleaner` and `nix-cleaner-cli` to `pkgs`.
+- `nixosModules.default` / `nixosModules.nix-cleaner`: Declares `programs.nix-cleaner.{enable, headless, package}` and defaults `security.polkit.enable = true` for GUI installs.
 - `devShells.default`: Rust toolchain, `rust-analyzer`, `clippy`, `rustfmt`, `cargo-nextest`, and GUI build/runtime libraries.
-- `checks`: `fmt`, `clippy`, `default`, and `cli`.
+- `checks`: `fmt`, `clippy`, `flake-outputs`, `default`, and `cli`.
