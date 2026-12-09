@@ -136,8 +136,9 @@ impl CleanerModule for SystemTempModule {
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
+        let has_journalctl = ctx.runner.command_exists("journalctl");
 
-        if ctx.runner.command_exists("journalctl") {
+        if has_journalctl {
             match ctx.runner.run("journalctl", &["--disk-usage"]) {
                 Ok(out) => {
                     let combined = format!("{}\n{}", out.stdout, out.stderr);
@@ -185,7 +186,7 @@ impl CleanerModule for SystemTempModule {
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
             risk_level: self.risk_level(),
-            requires_root: self.requires_root(),
+            requires_root: has_journalctl,
             available: true,
             unavailable_reason: None,
             items,
@@ -209,9 +210,12 @@ impl CleanerModule for SystemTempModule {
                 let vacuum_arg = format!("--vacuum-size={}", ctx.scan.journal_vacuum_size);
                 let spec = CommandSpec::new("journalctl", [vacuum_arg.as_str()], true);
                 let cmd_display = spec.display_command();
+                let backend = ctx.scan.runner.privilege_backend_label();
 
                 if dry_run {
-                    logs.push(format!("[dry-run] Would execute (pkexec): {cmd_display}"));
+                    logs.push(format!(
+                        "[dry-run] Would execute ({backend}): {cmd_display}"
+                    ));
                     bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
                     actions.push(CleanActionResult {
                         item_id: item.id.clone(),
@@ -231,7 +235,7 @@ impl CleanerModule for SystemTempModule {
                         commands: vec![spec],
                     });
                     logs.push(format!(
-                        "Queued privileged journal vacuum ({cmd_display}) for single pkexec batch"
+                        "Queued privileged journal vacuum ({cmd_display}) for single {backend} batch"
                     ));
                     actions.push(CleanActionResult {
                         item_id: item.id.clone(),
@@ -244,7 +248,7 @@ impl CleanerModule for SystemTempModule {
                 } else {
                     match ctx.scan.runner.run_privileged_batch(&[spec]) {
                         Ok(_) => {
-                            logs.push(format!("Executed (pkexec): {cmd_display}"));
+                            logs.push(format!("Executed ({backend}): {cmd_display}"));
                             bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
                             actions.push(CleanActionResult {
                                 item_id: item.id.clone(),

@@ -15,6 +15,12 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Returns `true` if standard input is attached to an interactive terminal (TTY).
+pub fn stdin_is_tty() -> bool {
+    // SAFETY: `isatty` has no memory-safety preconditions.
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
+}
+
 /// Filesystem capacity and usage metrics for a mount point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskUsage {

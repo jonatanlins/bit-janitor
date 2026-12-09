@@ -62,7 +62,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else if needs_root {
         notices = notices.push(
             container(
-                text("Privilege Escalation: Root authentication via Polkit (pkexec) will be requested once for system generations / journal vacuuming.")
+                text("Privilege Escalation: Root authentication via Polkit (pkexec) will be requested once for root-required actions.")
                     .size(12)
                     .color(theme::RISK_MODERATE_FG),
             )

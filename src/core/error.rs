@@ -28,6 +28,17 @@ pub enum CleanerError {
     #[error("command not found: {program}")]
     CommandNotFound { program: String },
 
+    /// Privileged batch execution failed (missing `pkexec`/`sudo`, no Polkit agent, or dismissed).
+    #[error(
+        "privilege escalation via `{backend}` failed: {reason}{}",
+        hint.as_deref().map(|h| format!(" Hint: {h}")).unwrap_or_default()
+    )]
+    PrivilegeEscalationFailed {
+        backend: String,
+        reason: String,
+        hint: Option<String>,
+    },
+
     /// A path violated one of the hard safety invariants (for example `/nix/store`).
     #[error("refusing unsafe filesystem operation on {path}: {reason}")]
     UnsafePath { path: PathBuf, reason: String },

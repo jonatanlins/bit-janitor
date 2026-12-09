@@ -1,5 +1,5 @@
-use crate::core::command::{CommandRunner, CommandSpec};
-use crate::core::error::Result;
+use crate::core::command::{CommandSpec, resolve_nix_bin};
+use crate::core::error::{CleanerError, Result};
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
     RetentionPolicy, RiskLevel, ScanContext, ScanItem, ScanReport,
@@ -176,24 +176,32 @@ impl GenerationsModule {
     }
 
     fn query_closure_nar_sizes(
-        runner: &dyn CommandRunner,
+        ctx: &ScanContext,
         paths: &[PathBuf],
         warnings: &mut Vec<String>,
     ) -> Option<HashMap<String, u64>> {
         if paths.is_empty() {
             return Some(HashMap::new());
         }
-        if !runner.command_exists("nix") {
-            return None;
-        }
+        let nix_bin = resolve_nix_bin(
+            ctx.runner.as_ref(),
+            &ctx.home_dir,
+            &ctx.xdg_state_home,
+            "nix",
+        )?;
 
-        let mut args: Vec<String> =
-            vec!["path-info".to_string(), "-r".to_string(), "-s".to_string()];
+        let mut args: Vec<String> = vec![
+            "--extra-experimental-features".to_string(),
+            "nix-command".to_string(),
+            "path-info".to_string(),
+            "-r".to_string(),
+            "-s".to_string(),
+        ];
         for p in paths {
             args.push(p.to_string_lossy().into_owned());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match runner.run("nix", &arg_refs) {
+        match ctx.runner.run(&nix_bin, &arg_refs) {
             Ok(out) => Some(Self::parse_path_info_output(&out.stdout)),
             Err(err) => {
                 warnings.push(format!("Could not estimate generation closure size: {err}"));
@@ -203,7 +211,7 @@ impl GenerationsModule {
     }
 
     fn estimate_exclusive_bytes(
-        runner: &dyn CommandRunner,
+        ctx: &ScanContext,
         all_gens: &[Generation],
         removable: &[Generation],
         warnings: &mut Vec<String>,
@@ -221,14 +229,14 @@ impl GenerationsModule {
             .collect();
         let removable_paths: Vec<PathBuf> = removable.iter().map(|g| g.path.clone()).collect();
 
-        let Some(removable_map) = Self::query_closure_nar_sizes(runner, &removable_paths, warnings)
+        let Some(removable_map) = Self::query_closure_nar_sizes(ctx, &removable_paths, warnings)
         else {
             return result;
         };
         let kept_map = if kept_paths.is_empty() {
             HashMap::new()
         } else {
-            Self::query_closure_nar_sizes(runner, &kept_paths, warnings).unwrap_or_default()
+            Self::query_closure_nar_sizes(ctx, &kept_paths, warnings).unwrap_or_default()
         };
 
         let exclusive_total: u64 = removable_map
@@ -248,6 +256,21 @@ impl GenerationsModule {
     }
 
     fn build_system_commands(ctx: &ScanContext, gen_numbers: &[u64]) -> Vec<CommandSpec> {
+        let nix_env_bin = resolve_nix_bin(
+            ctx.runner.as_ref(),
+            &ctx.home_dir,
+            &ctx.xdg_state_home,
+            "nix-env",
+        )
+        .unwrap_or_else(|| "nix-env".to_string());
+        let nix_gc_bin = resolve_nix_bin(
+            ctx.runner.as_ref(),
+            &ctx.home_dir,
+            &ctx.xdg_state_home,
+            "nix-collect-garbage",
+        )
+        .unwrap_or_else(|| "nix-collect-garbage".to_string());
+
         let profile_path = ctx.system_profiles_dir.join("system");
         let mut delete_args = vec![
             "--profile".to_string(),
@@ -259,8 +282,8 @@ impl GenerationsModule {
         }
 
         let mut cmds = vec![
-            CommandSpec::new("nix-env", delete_args, true),
-            CommandSpec::new("nix-collect-garbage", Vec::<String>::new(), true),
+            CommandSpec::new(nix_env_bin, delete_args, true),
+            CommandSpec::new(nix_gc_bin, Vec::<String>::new(), true),
         ];
 
         let switch_bin = &ctx.switch_to_configuration_bin;
@@ -274,6 +297,21 @@ impl GenerationsModule {
 
         cmds
     }
+
+    fn append_daemon_hint_if_needed(err: &CleanerError) -> String {
+        let msg = err.to_string();
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("daemon-socket")
+            || lower.contains("cannot connect to socket")
+            || (lower.contains("permission denied") && lower.contains("/nix/var/nix"))
+        {
+            format!(
+                "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
+            )
+        } else {
+            msg
+        }
+    }
 }
 
 impl CleanerModule for GenerationsModule {
@@ -286,7 +324,7 @@ impl CleanerModule for GenerationsModule {
     }
 
     fn description(&self) -> &'static str {
-        "Removes old NixOS system and Home Manager profile generations and refreshes the boot menu"
+        "Removes old NixOS system and Home Manager profile generations (refreshes boot menu on NixOS)"
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -303,13 +341,75 @@ impl CleanerModule for GenerationsModule {
 
         // System generations
         let sys_gens = Self::list_generations(&ctx.system_profiles_dir, "system")?;
-        let sys_removable = Self::select_removable_generations(&sys_gens, &ctx.retention, ctx.now);
-        let sys_sizes = Self::estimate_exclusive_bytes(
+        // Home Manager generations
+        let hm_dir = Self::resolve_hm_dir(ctx);
+        let hm_gens = if let Some(ref dir) = hm_dir {
+            Self::list_generations(dir, "home-manager")?
+        } else {
+            Vec::new()
+        };
+
+        if sys_gens.is_empty() && hm_gens.is_empty() {
+            let has_nix = ctx.nix_store_dir.is_dir()
+                || resolve_nix_bin(
+                    ctx.runner.as_ref(),
+                    &ctx.home_dir,
+                    &ctx.xdg_state_home,
+                    "nix",
+                )
+                .is_some()
+                || resolve_nix_bin(
+                    ctx.runner.as_ref(),
+                    &ctx.home_dir,
+                    &ctx.xdg_state_home,
+                    "nix-env",
+                )
+                .is_some()
+                || resolve_nix_bin(
+                    ctx.runner.as_ref(),
+                    &ctx.home_dir,
+                    &ctx.xdg_state_home,
+                    "nix-collect-garbage",
+                )
+                .is_some();
+
+            let reason = if has_nix {
+                "No NixOS system or Home Manager profiles found on this host"
+            } else {
+                "Nix is not installed (no NixOS system or Home Manager profiles found)"
+            };
+
+            return Ok(ScanReport {
+                module_id: self.id().to_string(),
+                module_name: self.name().to_string(),
+                module_description: self.description().to_string(),
+                risk_level: self.risk_level(),
+                requires_root: false,
+                available: false,
+                unavailable_reason: Some(reason.to_string()),
+                items,
+                warnings,
+            });
+        }
+
+        if resolve_nix_bin(
             ctx.runner.as_ref(),
-            &sys_gens,
-            &sys_removable,
-            &mut warnings,
-        );
+            &ctx.home_dir,
+            &ctx.xdg_state_home,
+            "nix-env",
+        )
+        .is_none()
+        {
+            warnings.push(
+                "nix-env was not found in PATH or standard Nix profile directories; generation deletion requires nix-env"
+                    .to_string(),
+            );
+        }
+
+        let has_sys_profiles = !sys_gens.is_empty();
+        let sys_removable = Self::select_removable_generations(&sys_gens, &ctx.retention, ctx.now);
+        let sys_sizes =
+            Self::estimate_exclusive_bytes(ctx, &sys_gens, &sys_removable, &mut warnings);
 
         for g in sys_removable {
             let size = sys_sizes.get(&g.number).copied().unwrap_or(0);
@@ -327,17 +427,11 @@ impl CleanerModule for GenerationsModule {
             });
         }
 
-        // Home Manager generations
-        if let Some(hm_dir) = Self::resolve_hm_dir(ctx) {
-            let hm_gens = Self::list_generations(&hm_dir, "home-manager")?;
+        if !hm_gens.is_empty() {
             let hm_removable =
                 Self::select_removable_generations(&hm_gens, &ctx.retention, ctx.now);
-            let hm_sizes = Self::estimate_exclusive_bytes(
-                ctx.runner.as_ref(),
-                &hm_gens,
-                &hm_removable,
-                &mut warnings,
-            );
+            let hm_sizes =
+                Self::estimate_exclusive_bytes(ctx, &hm_gens, &hm_removable, &mut warnings);
 
             for g in hm_removable {
                 let size = hm_sizes.get(&g.number).copied().unwrap_or(0);
@@ -361,7 +455,7 @@ impl CleanerModule for GenerationsModule {
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
             risk_level: self.risk_level(),
-            requires_root: self.requires_root(),
+            requires_root: has_sys_profiles,
             available: true,
             unavailable_reason: None,
             items,
@@ -375,6 +469,18 @@ impl CleanerModule for GenerationsModule {
         let mut logs = Vec::new();
         let mut errors = Vec::new();
         let mut bytes_reclaimed = 0u64;
+
+        if !report.available {
+            return Ok(CleanReport {
+                module_id: self.id().to_string(),
+                module_name: self.name().to_string(),
+                dry_run,
+                actions,
+                bytes_reclaimed,
+                logs,
+                errors,
+            });
+        }
 
         let mut selected_sys = Vec::new();
         let mut selected_hm = Vec::new();
@@ -402,6 +508,21 @@ impl CleanerModule for GenerationsModule {
             let mut hm_nums: Vec<u64> = selected_hm.iter().map(|(n, _)| *n).collect();
             hm_nums.sort_unstable();
 
+            let nix_env_bin = resolve_nix_bin(
+                ctx.scan.runner.as_ref(),
+                &ctx.scan.home_dir,
+                &ctx.scan.xdg_state_home,
+                "nix-env",
+            )
+            .unwrap_or_else(|| "nix-env".to_string());
+            let nix_gc_bin = resolve_nix_bin(
+                ctx.scan.runner.as_ref(),
+                &ctx.scan.home_dir,
+                &ctx.scan.xdg_state_home,
+                "nix-collect-garbage",
+            )
+            .unwrap_or_else(|| "nix-collect-garbage".to_string());
+
             let mut delete_args = vec![
                 "--profile".to_string(),
                 hm_profile.to_string_lossy().into_owned(),
@@ -410,8 +531,8 @@ impl CleanerModule for GenerationsModule {
             for n in &hm_nums {
                 delete_args.push(n.to_string());
             }
-            let delete_cmd = CommandSpec::new("nix-env", delete_args.clone(), false);
-            let gc_cmd = CommandSpec::new("nix-collect-garbage", Vec::<String>::new(), false);
+            let delete_cmd = CommandSpec::new(nix_env_bin.clone(), delete_args.clone(), false);
+            let gc_cmd = CommandSpec::new(nix_gc_bin.clone(), Vec::<String>::new(), false);
             let cmd_summary = format!(
                 "{}; {}",
                 delete_cmd.display_command(),
@@ -435,12 +556,12 @@ impl CleanerModule for GenerationsModule {
                 }
             } else {
                 let arg_refs: Vec<&str> = delete_args.iter().map(String::as_str).collect();
-                match ctx.scan.runner.run("nix-env", &arg_refs) {
+                match ctx.scan.runner.run(&nix_env_bin, &arg_refs) {
                     Ok(_) => {
                         logs.push(format!("Executed: {}", delete_cmd.display_command()));
-                        match ctx.scan.runner.run("nix-collect-garbage", &[]) {
+                        match ctx.scan.runner.run(&nix_gc_bin, &[]) {
                             Ok(gc_out) => {
-                                logs.push("Executed: nix-collect-garbage (user)".to_string());
+                                logs.push(format!("Executed: {nix_gc_bin} (user)"));
                                 if !gc_out.stdout.trim().is_empty() {
                                     logs.push(gc_out.stdout.trim().to_string());
                                 }
@@ -457,7 +578,7 @@ impl CleanerModule for GenerationsModule {
                                 }
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = Self::append_daemon_hint_if_needed(&err);
                                 errors.push(msg.clone());
                                 for (_, item) in &selected_hm {
                                     actions.push(CleanActionResult {
@@ -473,7 +594,7 @@ impl CleanerModule for GenerationsModule {
                         }
                     }
                     Err(err) => {
-                        let msg = err.to_string();
+                        let msg = Self::append_daemon_hint_if_needed(&err);
                         errors.push(msg.clone());
                         for (_, item) in &selected_hm {
                             actions.push(CleanActionResult {
@@ -490,7 +611,7 @@ impl CleanerModule for GenerationsModule {
             }
         }
 
-        // System generations (privileged via pkexec)
+        // System generations (privileged)
         if !selected_sys.is_empty() {
             let mut sys_nums: Vec<u64> = selected_sys.iter().map(|(n, _)| *n).collect();
             sys_nums.sort_unstable();
@@ -502,9 +623,12 @@ impl CleanerModule for GenerationsModule {
                 .collect::<Vec<_>>()
                 .join("; ");
             let sys_est_bytes: u64 = selected_sys.iter().map(|(_, i)| i.size_bytes).sum();
+            let backend = ctx.scan.runner.privilege_backend_label();
 
             if dry_run {
-                logs.push(format!("[dry-run] Would execute (pkexec): {cmd_summary}"));
+                logs.push(format!(
+                    "[dry-run] Would execute ({backend}): {cmd_summary}"
+                ));
                 bytes_reclaimed = bytes_reclaimed.saturating_add(sys_est_bytes);
                 for (_, item) in &selected_sys {
                     actions.push(CleanActionResult {
@@ -529,7 +653,7 @@ impl CleanerModule for GenerationsModule {
                     commands: cmds,
                 });
                 logs.push(format!(
-                    "Queued privileged system generation cleanup ({} generation(s)) for single pkexec batch",
+                    "Queued privileged system generation cleanup ({} generation(s)) for single {backend} batch",
                     selected_sys.len()
                 ));
                 for (_, item) in &selected_sys {
@@ -545,7 +669,7 @@ impl CleanerModule for GenerationsModule {
             } else {
                 match ctx.scan.runner.run_privileged_batch(&cmds) {
                     Ok(_) => {
-                        logs.push(format!("Executed (pkexec): {cmd_summary}"));
+                        logs.push(format!("Executed ({backend}): {cmd_summary}"));
                         bytes_reclaimed = bytes_reclaimed.saturating_add(sys_est_bytes);
                         for (_, item) in &selected_sys {
                             actions.push(CleanActionResult {
@@ -675,7 +799,14 @@ mod tests {
                 .with_available("nix")
                 .on_command(
                     "nix",
-                    &["path-info", "-r", "-s", &link1.to_string_lossy()],
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &link1.to_string_lossy(),
+                    ],
                     Ok(CommandOutput::ok(
                         "/nix/store/shared\t1000\n/nix/store/only-old\t5000\n",
                     )),
@@ -683,6 +814,8 @@ mod tests {
                 .on_command(
                     "nix",
                     &[
+                        "--extra-experimental-features",
+                        "nix-command",
                         "path-info",
                         "-r",
                         "-s",
@@ -695,29 +828,149 @@ mod tests {
                 ),
         );
 
-        let ctx = ScanContext {
-            runner,
-            home_dir: dir.path().to_path_buf(),
-            xdg_cache_home: dir.path().join(".cache"),
-            xdg_data_home: dir.path().join(".local/share"),
-            system_profiles_dir: sys_dir,
-            hm_profiles_dir: dir.path().join("hm"),
-            legacy_hm_profiles_dir: None,
-            switch_to_configuration_bin: dir.path().join("switch-to-configuration"),
-            tmp_dirs: vec![],
-            retention: RetentionPolicy {
-                keep_generations: Some(2),
-                older_than_days: None,
-            },
-            gc_root_max_depth: 4,
-            journal_vacuum_size: "200M".to_string(),
-            tmp_min_age_days: 7,
-            now: Utc::now(),
+        let mut ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+        ctx.system_profiles_dir = sys_dir;
+        ctx.retention = RetentionPolicy {
+            keep_generations: Some(2),
+            older_than_days: None,
         };
 
         let report = GenerationsModule::new().scan(&ctx).expect("scan");
+        assert!(report.available);
+        assert!(report.requires_root);
         assert_eq!(report.items.len(), 1);
         assert_eq!(report.items[0].id, "generations:system:1");
         assert_eq!(report.items[0].size_bytes, 5000);
+    }
+
+    #[test]
+    fn reports_unavailable_when_no_nix_or_profiles_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx =
+            ScanContext::for_home(Arc::new(MockCommandRunner::new()), dir.path().to_path_buf());
+
+        let report = GenerationsModule::new().scan(&ctx).expect("scan");
+        assert!(!report.available);
+        assert!(!report.requires_root);
+        assert!(report.items.is_empty());
+        let reason = report.unavailable_reason.expect("unavailable_reason");
+        assert!(reason.contains("Nix is not installed"));
+
+        let clean = GenerationsModule::new()
+            .clean(&CleanContext::new(ctx), false)
+            .expect("clean");
+        assert!(clean.actions.is_empty());
+        assert!(clean.errors.is_empty());
+    }
+
+    #[test]
+    fn reports_unavailable_when_standalone_nix_has_no_system_or_hm_profiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("nix_store")).unwrap();
+        let runner = Arc::new(MockCommandRunner::new().with_available("nix"));
+        let ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+
+        let report = GenerationsModule::new().scan(&ctx).expect("scan");
+        assert!(!report.available);
+        assert!(!report.requires_root);
+        assert!(report.items.is_empty());
+        assert_eq!(
+            report.unavailable_reason.as_deref(),
+            Some("No NixOS system or Home Manager profiles found on this host")
+        );
+    }
+
+    #[test]
+    fn supports_standalone_home_manager_on_non_nixos_without_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let custom_state = dir.path().join("custom-state");
+        let hm_dir = custom_state.join("nix/profiles");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&hm_dir).unwrap();
+
+        let hm1 = hm_dir.join("home-manager-1-link");
+        let hm2 = hm_dir.join("home-manager-2-link");
+        symlink("/nix/store/1111-hm1", &hm1).unwrap();
+        symlink("/nix/store/2222-hm2", &hm2).unwrap();
+        symlink("home-manager-2-link", hm_dir.join("home-manager")).unwrap();
+
+        let runner = Arc::new(
+            MockCommandRunner::new()
+                .with_available("/nix/var/nix/profiles/default/bin/nix")
+                .with_available("/nix/var/nix/profiles/default/bin/nix-env")
+                .with_available("/nix/var/nix/profiles/default/bin/nix-collect-garbage")
+                .on_command(
+                    "/nix/var/nix/profiles/default/bin/nix",
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &hm1.to_string_lossy(),
+                    ],
+                    Ok(CommandOutput::ok("/nix/store/hm1-only\t25000\n")),
+                )
+                .on_command(
+                    "/nix/var/nix/profiles/default/bin/nix",
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &hm2.to_string_lossy(),
+                    ],
+                    Ok(CommandOutput::ok("/nix/store/hm2-only\t40000\n")),
+                ),
+        );
+
+        let mut ctx = ScanContext::for_home(runner.clone(), home);
+        ctx.xdg_state_home = custom_state;
+        ctx.hm_profiles_dir = hm_dir;
+        ctx.retention = RetentionPolicy {
+            keep_generations: Some(1),
+            older_than_days: None,
+        };
+
+        let module = GenerationsModule::new();
+        let scan = module.scan(&ctx).expect("scan");
+        assert!(scan.available);
+        assert!(!scan.requires_root);
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].id, "generations:hm:1");
+        assert!(!scan.items[0].requires_root);
+        assert_eq!(scan.items[0].size_bytes, 25000);
+
+        let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+        assert!(clean.errors.is_empty());
+        assert_eq!(clean.bytes_reclaimed, 25000);
+        assert!(runner.recorded_privileged_batches().is_empty());
+        assert!(
+            runner
+                .recorded_commands()
+                .iter()
+                .any(|(prog, _)| prog == "/nix/var/nix/profiles/default/bin/nix-env")
+        );
+    }
+
+    #[test]
+    fn reports_available_with_zero_items_when_only_active_generation_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hm_dir = dir.path().join(".local/state/nix/profiles");
+        fs::create_dir_all(&hm_dir).unwrap();
+        let hm1 = hm_dir.join("home-manager-1-link");
+        symlink("/nix/store/1111-hm1", &hm1).unwrap();
+        symlink("home-manager-1-link", hm_dir.join("home-manager")).unwrap();
+
+        let runner = Arc::new(MockCommandRunner::new().with_available("nix-env"));
+        let ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+
+        let report = GenerationsModule::new().scan(&ctx).expect("scan");
+        assert!(report.available);
+        assert!(report.unavailable_reason.is_none());
+        assert!(!report.requires_root);
+        assert!(report.items.is_empty());
     }
 }

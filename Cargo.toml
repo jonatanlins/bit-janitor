@@ -2,11 +2,11 @@
 name = "nix-cleaner"
 version = "0.1.0"
 edition = "2024"
-description = "Disk-cleaning and maintenance application specialized for NixOS"
+description = "Nix-first disk-cleaning and maintenance application for NixOS and Linux"
 license = "MIT"
 repository = "https://github.com/jonatanlins/nix-cleaner"
 readme = "README.md"
-keywords = ["nixos", "nix", "cleaner", "maintenance", "iced"]
+keywords = ["nix", "nixos", "linux", "cleaner", "iced"]
 categories = ["command-line-utilities", "gui", "os::linux-apis"]
 
 [features]

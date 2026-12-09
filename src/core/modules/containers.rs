@@ -392,7 +392,6 @@ impl CleanerModule for ContainersModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
-    use chrono::Utc;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -415,22 +414,7 @@ mod tests {
             Ok(CommandOutput::ok(docker_out)),
         ));
 
-        let ctx = ScanContext {
-            runner,
-            home_dir: PathBuf::from("/tmp"),
-            xdg_cache_home: PathBuf::from("/tmp/.cache"),
-            xdg_data_home: PathBuf::from("/tmp/.local/share"),
-            system_profiles_dir: PathBuf::from("/tmp"),
-            hm_profiles_dir: PathBuf::from("/tmp"),
-            legacy_hm_profiles_dir: None,
-            switch_to_configuration_bin: PathBuf::from("/tmp/stc"),
-            tmp_dirs: vec![],
-            retention: Default::default(),
-            gc_root_max_depth: 4,
-            journal_vacuum_size: "200M".to_string(),
-            tmp_min_age_days: 7,
-            now: Utc::now(),
-        };
+        let ctx = ScanContext::for_home(runner, PathBuf::from("/tmp"));
 
         let report = ContainersModule::new().scan(&ctx).expect("scan");
         assert!(report.available);

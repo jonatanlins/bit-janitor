@@ -161,7 +161,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.reports.is_empty() {
         cards = cards.push(
             container(
-                text("Running scan or click Smart Scan to inspect NixOS storage...")
+                text("Running scan or click Smart Scan to inspect system storage...")
                     .size(14)
                     .color(theme::TEXT_MUTED),
             )
@@ -234,7 +234,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         text(&report.module_description)
                             .size(12)
                             .color(theme::TEXT_MUTED),
-                        text(status_sub).size(12).color(theme::ACCENT_BLUE),
+                        text(status_sub).size(12).color(if report.available {
+                            theme::ACCENT_BLUE
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
                     ]
                     .spacing(4)
                     .width(Fill),

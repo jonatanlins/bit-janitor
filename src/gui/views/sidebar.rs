@@ -7,7 +7,9 @@ use iced::{Alignment, Element, Fill};
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = column![
         text("Nix Cleaner").size(22).color(theme::TEXT_PRIMARY),
-        text("NixOS Maintenance").size(12).color(theme::TEXT_MUTED),
+        text("Linux & Nix Maintenance")
+            .size(12)
+            .color(theme::TEXT_MUTED),
     ]
     .spacing(2);
 

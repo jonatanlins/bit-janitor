@@ -1,5 +1,5 @@
 {
-  description = "Nix Cleaner — disk-cleaning and maintenance application specialized for NixOS";
+  description = "Nix Cleaner — Nix-first disk-cleaning and maintenance application for NixOS and Linux";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -53,8 +53,8 @@
           desktopItem = pkgs.makeDesktopItem {
             name = "nix-cleaner";
             desktopName = "Nix Cleaner";
-            genericName = "NixOS Disk Cleaner";
-            comment = "Disk-cleaning and maintenance application specialized for NixOS";
+            genericName = "Linux & Nix Disk Cleaner";
+            comment = "Nix-first disk-cleaning and maintenance application for NixOS and Linux";
             exec = "nix-cleaner";
             icon = "nix-cleaner";
             terminal = false;
@@ -65,10 +65,12 @@
             keywords = [
               "nix"
               "nixos"
+              "linux"
               "cleaner"
               "garbage"
               "disk"
             ];
+            startupWMClass = "nix-cleaner";
           };
 
           nix-cleaner = pkgs.rustPlatform.buildRustPackage {
@@ -97,7 +99,7 @@
             '';
 
             meta = with lib; {
-              description = "Disk-cleaning and maintenance application specialized for NixOS";
+              description = "Nix-first disk-cleaning and maintenance application for NixOS and Linux";
               homepage = "https://github.com/jonatanlins/nix-cleaner";
               license = licenses.mit;
               mainProgram = "nix-cleaner";

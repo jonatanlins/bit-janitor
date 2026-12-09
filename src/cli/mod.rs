@@ -1,26 +1,48 @@
 pub mod output;
 
 use crate::core::Engine;
-use crate::core::command::SystemCommandRunner;
+use crate::core::command::{CommandRunner, PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_bytes;
 use crate::core::sys::disk_usage;
 use crate::core::types::{CleanContext, RetentionPolicy, ScanContext};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Nix Cleaner — disk-cleaning and maintenance application specialized for NixOS.
+/// Nix Cleaner — Nix-first disk-cleaning and maintenance application for NixOS and Linux.
 #[derive(Debug, Parser)]
 #[command(
     name = "nix-cleaner",
     version,
-    about = "Disk-cleaning and maintenance application specialized for NixOS"
+    about = "Nix-first disk-cleaning and maintenance application for NixOS and Linux"
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+/// Supported privilege escalation backends for `nix-cleaner clean`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ElevatorArg {
+    /// Automatically pick `root`, `pkexec` (desktop sessions), or `sudo` (headless/missing `pkexec`).
+    #[default]
+    Auto,
+    /// Require Polkit (`pkexec`).
+    Pkexec,
+    /// Require `sudo` (or direct root if already UID 0).
+    Sudo,
+}
+
+impl From<ElevatorArg> for PrivilegeEscalator {
+    fn from(value: ElevatorArg) -> Self {
+        match value {
+            ElevatorArg::Auto => Self::Auto,
+            ElevatorArg::Pkexec => Self::Pkexec,
+            ElevatorArg::Sudo => Self::Sudo,
+        }
+    }
 }
 
 /// Supported CLI subcommands.
@@ -107,19 +129,23 @@ pub struct CleanArgs {
     #[arg(long)]
     pub optimise_store: bool,
 
+    /// Privilege escalation backend for root-required actions.
+    #[arg(long, value_enum, default_value_t = ElevatorArg::Auto)]
+    pub elevator: ElevatorArg,
+
     /// Skip interactive confirmation prompt.
     #[arg(short = 'y', long)]
     pub yes: bool,
 }
 
 fn build_scan_context(
+    runner: Arc<dyn CommandRunner>,
     keep: usize,
     days: Option<u64>,
     depth: usize,
     journal_size: String,
     tmp_days: u64,
 ) -> Result<ScanContext> {
-    let runner = Arc::new(SystemCommandRunner);
     let mut ctx = ScanContext::from_host(runner)?;
     ctx.retention = RetentionPolicy {
         keep_generations: Some(keep),
@@ -131,17 +157,18 @@ fn build_scan_context(
     Ok(ctx)
 }
 
-fn confirm_prompt(total_bytes: u64, needs_pkexec: bool) -> Result<bool> {
+fn confirm_prompt(total_bytes: u64, privilege_backend: Option<&str>) -> Result<bool> {
     let mut stdout = io::stdout();
+    let priv_note = match privilege_backend {
+        Some("root") => " Privileged steps will run directly as root.".to_string(),
+        Some(backend) => format!(" Privileged steps will prompt once via {backend}."),
+        None => String::new(),
+    };
     writeln!(
         stdout,
         "About to clean selected items (~{} reclaimable).{}",
         format_bytes(total_bytes),
-        if needs_pkexec {
-            " Privileged steps will prompt once via pkexec."
-        } else {
-            ""
-        }
+        priv_note
     )
     .map_err(|e| CleanerError::io("stdout", e))?;
     write!(stdout, "Proceed? [y/N]: ").map_err(|e| CleanerError::io("stdout", e))?;
@@ -165,7 +192,9 @@ pub fn run(command: Commands) -> Result<()> {
             let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
             engine.validate_module_filter(filter)?;
 
+            let runner = Arc::new(SystemCommandRunner::new());
             let ctx = build_scan_context(
+                runner,
                 args.keep,
                 args.days,
                 args.depth,
@@ -190,7 +219,12 @@ pub fn run(command: Commands) -> Result<()> {
             let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
             engine.validate_module_filter(filter)?;
 
+            let runner = Arc::new(SystemCommandRunner::with_escalator(
+                args.elevator.into(),
+                args.json,
+            ));
             let scan_ctx = build_scan_context(
+                runner.clone(),
                 args.keep,
                 args.days,
                 args.depth,
@@ -204,18 +238,19 @@ pub fn run(command: Commands) -> Result<()> {
             if !args.dry_run && !args.yes && !args.json {
                 let preview = engine.scan_all(&scan_ctx, filter)?;
                 let mut est_total = 0u64;
-                let mut needs_pkexec = false;
+                let mut needs_root = false;
                 for report in &preview {
                     for item in &report.items {
                         if clean_ctx.is_selected(item) {
                             est_total = est_total.saturating_add(item.size_bytes);
                             if item.requires_root {
-                                needs_pkexec = true;
+                                needs_root = true;
                             }
                         }
                     }
                 }
-                if !confirm_prompt(est_total, needs_pkexec)? {
+                let privilege_backend = needs_root.then(|| runner.privilege_backend_label());
+                if !confirm_prompt(est_total, privilege_backend)? {
                     println!("Aborted.");
                     return Ok(());
                 }
@@ -303,9 +338,23 @@ mod tests {
                 assert_eq!(c.keep, 7);
                 assert!(c.include_volumes);
                 assert!(c.optimise_store);
+                assert_eq!(c.elevator, ElevatorArg::Auto);
                 assert!(c.yes);
             }
             _ => panic!("expected Clean"),
+        }
+
+        for (flag, expected) in [
+            ("auto", ElevatorArg::Auto),
+            ("pkexec", ElevatorArg::Pkexec),
+            ("sudo", ElevatorArg::Sudo),
+        ] {
+            let parsed = Cli::try_parse_from(["nix-cleaner", "clean", "--elevator", flag])
+                .expect("parse --elevator");
+            match parsed.command {
+                Some(Commands::Clean(c)) => assert_eq!(c.elevator, expected),
+                _ => panic!("expected Clean"),
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 use crate::core::command::CommandSpec;
 use crate::core::error::Result;
-use crate::core::safety::{measure_path_bytes, safe_remove_dir_contents};
+use crate::core::safety::{
+    assert_safe_user_clean_dir, measure_path_bytes, safe_remove_dir_contents,
+};
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
     ScanContext, ScanItem, ScanReport,
@@ -12,14 +14,25 @@ enum CacheDir {
     Home(&'static str),
     XdgCache(&'static str),
     XdgData(&'static str),
+    CargoHome(&'static str),
+    GoCache,
+    GoModCache,
+    NpmCache,
 }
 
 impl CacheDir {
-    fn resolve(self, ctx: &ScanContext) -> PathBuf {
+    fn resolve(self, ctx: &ScanContext) -> Vec<PathBuf> {
         match self {
-            Self::Home(rel) => ctx.home_dir.join(rel),
-            Self::XdgCache(rel) => ctx.xdg_cache_home.join(rel),
-            Self::XdgData(rel) => ctx.xdg_data_home.join(rel),
+            Self::Home(rel) => vec![ctx.home_dir.join(rel)],
+            Self::XdgCache(rel) => vec![ctx.xdg_cache_home.join(rel)],
+            Self::XdgData(rel) => vec![ctx.xdg_data_home.join(rel)],
+            Self::CargoHome(rel) => vec![ctx.cargo_home.join(rel)],
+            Self::GoCache => vec![ctx.go_cache.clone()],
+            Self::GoModCache => vec![ctx.go_path.join("pkg/mod/cache")],
+            Self::NpmCache => match &ctx.npm_cache {
+                Some(custom) => vec![custom.clone()],
+                None => vec![ctx.home_dir.join(".npm"), ctx.xdg_cache_home.join("npm")],
+            },
         }
     }
 }
@@ -36,29 +49,29 @@ const CACHE_TARGETS: &[CacheTarget] = &[
     CacheTarget {
         id_suffix: "nix",
         title: "Nix flake & evaluation cache",
-        description: "Cached Nix flake tarballs, fetcher metadata, and evaluation cache (~/.cache/nix)",
+        description: "Cached Nix flake tarballs, fetcher metadata, and evaluation cache ($XDG_CACHE_HOME/nix)",
         dirs: &[CacheDir::XdgCache("nix")],
         native_cmd: None,
     },
     CacheTarget {
         id_suffix: "thumbnails",
         title: "Desktop thumbnails cache",
-        description: "Freedesktop image/video thumbnails (~/.cache/thumbnails)",
+        description: "Freedesktop image/video thumbnails ($XDG_CACHE_HOME/thumbnails)",
         dirs: &[CacheDir::XdgCache("thumbnails")],
         native_cmd: None,
     },
     CacheTarget {
         id_suffix: "uv",
         title: "uv Python package cache",
-        description: "uv wheel/archive cache (~/.cache/uv)",
+        description: "uv wheel/archive cache ($XDG_CACHE_HOME/uv)",
         dirs: &[CacheDir::XdgCache("uv")],
         native_cmd: Some((&["uv"], &["cache", "clean"])),
     },
     CacheTarget {
         id_suffix: "npm",
         title: "npm cache",
-        description: "Node.js npm HTTP & tarball cache (~/.npm, ~/.cache/npm)",
-        dirs: &[CacheDir::Home(".npm"), CacheDir::XdgCache("npm")],
+        description: "Node.js npm HTTP & tarball cache ($NPM_CONFIG_CACHE, ~/.npm, $XDG_CACHE_HOME/npm)",
+        dirs: &[CacheDir::NpmCache],
         native_cmd: Some((&["npm"], &["cache", "clean", "--force"])),
     },
     CacheTarget {
@@ -71,7 +84,7 @@ const CACHE_TARGETS: &[CacheTarget] = &[
     CacheTarget {
         id_suffix: "yarn",
         title: "Yarn cache",
-        description: "Yarn Classic and Berry global package cache (~/.cache/yarn, ~/.yarn/berry/cache, ~/.local/share/yarn/berry/cache)",
+        description: "Yarn Classic and Berry global package cache ($XDG_CACHE_HOME/yarn, ~/.yarn/berry/cache, $XDG_DATA_HOME/yarn/berry/cache)",
         dirs: &[
             CacheDir::XdgCache("yarn"),
             CacheDir::Home(".yarn/berry/cache"),
@@ -79,36 +92,33 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         ],
         // Clear global cache dirs directly instead of running `yarn cache clean`:
         // Yarn v1 and Yarn Berry use incompatible flags, Berry defaults to cleaning
-        // project-local `.yarn/cache` (Zero-Installs), and NixOS often provides
-        // `yarn` only inside per-project devShells.
+        // project-local `.yarn/cache` (Zero-Installs), and Nix devShells / Linux distros
+        // often provide `yarn` only inside per-project environments.
         native_cmd: None,
     },
     CacheTarget {
         id_suffix: "cargo",
         title: "Cargo registry & git cache",
-        description: "Downloaded crate archives, unpacked registry sources, and git checkouts (preserves ~/.cargo/bin)",
+        description: "Downloaded crate archives, unpacked registry sources, and git checkouts (preserves $CARGO_HOME/bin)",
         dirs: &[
-            CacheDir::Home(".cargo/registry/cache"),
-            CacheDir::Home(".cargo/registry/src"),
-            CacheDir::Home(".cargo/git/checkouts"),
-            CacheDir::Home(".cargo/git/db"),
+            CacheDir::CargoHome("registry/cache"),
+            CacheDir::CargoHome("registry/src"),
+            CacheDir::CargoHome("git/checkouts"),
+            CacheDir::CargoHome("git/db"),
         ],
         native_cmd: None,
     },
     CacheTarget {
         id_suffix: "go",
         title: "Go build & module cache",
-        description: "Go compiler build cache and downloaded module cache",
-        dirs: &[
-            CacheDir::XdgCache("go-build"),
-            CacheDir::Home("go/pkg/mod/cache"),
-        ],
+        description: "Go compiler build cache ($GOCACHE) and downloaded module cache ($GOPATH/pkg/mod/cache)",
+        dirs: &[CacheDir::GoCache, CacheDir::GoModCache],
         native_cmd: Some((&["go"], &["clean", "-cache", "-modcache"])),
     },
     CacheTarget {
         id_suffix: "pip",
         title: "pip Python cache",
-        description: "pip HTTP and wheel cache (~/.cache/pip)",
+        description: "pip HTTP and wheel cache ($XDG_CACHE_HOME/pip)",
         dirs: &[CacheDir::XdgCache("pip")],
         native_cmd: Some((&["pip", "pip3"], &["cache", "purge"])),
     },
@@ -123,12 +133,28 @@ impl DevCachesModule {
         Self
     }
 
-    fn resolve_dirs(ctx: &ScanContext, target: &CacheTarget) -> Vec<PathBuf> {
+    fn resolve_dirs(
+        ctx: &ScanContext,
+        target: &CacheTarget,
+        warnings: &mut Vec<String>,
+    ) -> Vec<PathBuf> {
         let mut resolved = Vec::new();
         for dir in target.dirs {
-            let path = dir.resolve(ctx);
-            if path.exists() && !resolved.contains(&path) {
-                resolved.push(path);
+            for path in dir.resolve(ctx) {
+                if !path.exists() {
+                    continue;
+                }
+                if let Err(err) = assert_safe_user_clean_dir(&path, &ctx.home_dir) {
+                    warnings.push(format!(
+                        "Skipped unsafe {} cache path {}: {err}",
+                        target.id_suffix,
+                        path.display()
+                    ));
+                    continue;
+                }
+                if !resolved.contains(&path) {
+                    resolved.push(path);
+                }
             }
         }
         resolved
@@ -170,9 +196,10 @@ impl CleanerModule for DevCachesModule {
 
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         let mut items = Vec::new();
+        let mut warnings = Vec::new();
 
         for target in CACHE_TARGETS {
-            let dirs = Self::resolve_dirs(ctx, target);
+            let dirs = Self::resolve_dirs(ctx, target, &mut warnings);
             if dirs.is_empty() {
                 continue;
             }
@@ -204,7 +231,7 @@ impl CleanerModule for DevCachesModule {
             available: true,
             unavailable_reason: None,
             items,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
@@ -227,7 +254,11 @@ impl CleanerModule for DevCachesModule {
                 continue;
             };
 
-            let dirs = Self::resolve_dirs(&ctx.scan, target);
+            let mut resolve_warnings = Vec::new();
+            let dirs = Self::resolve_dirs(&ctx.scan, target, &mut resolve_warnings);
+            if dirs.is_empty() {
+                continue;
+            }
 
             if let Some((prog, args)) = Self::resolve_native_cmd(&ctx.scan, target) {
                 let spec = CommandSpec::new(prog, args.iter().copied(), false);
@@ -352,28 +383,16 @@ impl CleanerModule for DevCachesModule {
 mod tests {
     use super::*;
     use crate::core::command::MockCommandRunner;
-    use chrono::Utc;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
 
     fn test_scan_ctx(home: &Path, xdg_cache: PathBuf, xdg_data: PathBuf) -> ScanContext {
-        ScanContext {
-            runner: Arc::new(MockCommandRunner::new()),
-            home_dir: home.to_path_buf(),
-            xdg_cache_home: xdg_cache,
-            xdg_data_home: xdg_data,
-            system_profiles_dir: home.join("sys"),
-            hm_profiles_dir: home.join("hm"),
-            legacy_hm_profiles_dir: None,
-            switch_to_configuration_bin: home.join("stc"),
-            tmp_dirs: vec![],
-            retention: Default::default(),
-            gc_root_max_depth: 4,
-            journal_vacuum_size: "200M".to_string(),
-            tmp_min_age_days: 7,
-            now: Utc::now(),
-        }
+        let mut ctx = ScanContext::for_home(Arc::new(MockCommandRunner::new()), home.to_path_buf());
+        ctx.xdg_cache_home = xdg_cache.clone();
+        ctx.xdg_data_home = xdg_data;
+        ctx.go_cache = xdg_cache.join("go-build");
+        ctx
     }
 
     #[test]
@@ -509,5 +528,150 @@ mod tests {
         assert!(!custom_v1.exists());
         assert!(!custom_berry.exists());
         assert!(fallback_ignored.exists());
+    }
+
+    #[test]
+    fn honors_custom_cargo_home_without_touching_bin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let custom_cargo = root.join("custom-cargo");
+
+        let cache_file = custom_cargo.join("registry/cache/tokio.crate");
+        let bin_file = custom_cargo.join("bin/cargo-tool");
+        let fallback_file = home.join(".cargo/registry/cache/ignored.crate");
+
+        fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(bin_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(fallback_file.parent().unwrap()).unwrap();
+        fs::write(&cache_file, vec![0u8; 2048]).unwrap();
+        fs::write(&bin_file, b"keep-bin").unwrap();
+        fs::write(&fallback_file, vec![0u8; 512]).unwrap();
+
+        let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
+        scan_ctx.cargo_home = custom_cargo;
+
+        let module = DevCachesModule::new();
+        let scan = module.scan(&scan_ctx).expect("scan");
+        let cargo_item = scan
+            .items
+            .iter()
+            .find(|i| i.id == "dev_caches:cargo")
+            .expect("cargo item");
+        assert_eq!(cargo_item.size_bytes, 2048);
+
+        let report = module
+            .clean(&CleanContext::new(scan_ctx), false)
+            .expect("clean");
+        assert_eq!(report.bytes_reclaimed, 2048);
+        assert!(!cache_file.exists());
+        assert!(bin_file.exists());
+        assert!(fallback_file.exists());
+    }
+
+    #[test]
+    fn honors_custom_gopath_and_gocache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let custom_gopath = root.join("gopath");
+        let custom_gocache = root.join("gocache");
+
+        let mod_file = custom_gopath.join("pkg/mod/cache/download/mod.zip");
+        let build_file = custom_gocache.join("00/0001");
+        let fallback_mod = home.join("go/pkg/mod/cache/ignored.zip");
+
+        fs::create_dir_all(mod_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(build_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(fallback_mod.parent().unwrap()).unwrap();
+        fs::write(&mod_file, vec![0u8; 1500]).unwrap();
+        fs::write(&build_file, vec![0u8; 500]).unwrap();
+        fs::write(&fallback_mod, vec![0u8; 999]).unwrap();
+
+        let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
+        scan_ctx.go_path = custom_gopath;
+        scan_ctx.go_cache = custom_gocache;
+
+        let module = DevCachesModule::new();
+        let scan = module.scan(&scan_ctx).expect("scan");
+        let go_item = scan
+            .items
+            .iter()
+            .find(|i| i.id == "dev_caches:go")
+            .expect("go item");
+        assert_eq!(go_item.size_bytes, 2000);
+
+        let report = module
+            .clean(&CleanContext::new(scan_ctx), false)
+            .expect("clean");
+        assert_eq!(report.bytes_reclaimed, 2000);
+        assert!(!mod_file.exists());
+        assert!(!build_file.exists());
+        assert!(fallback_mod.exists());
+    }
+
+    #[test]
+    fn honors_custom_npm_config_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let custom_npm = root.join("custom-npm");
+
+        let npm_file = custom_npm.join("_cacache/index.json");
+        let fallback_npm = home.join(".npm/_cacache/ignored.json");
+        fs::create_dir_all(npm_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(fallback_npm.parent().unwrap()).unwrap();
+        fs::write(&npm_file, vec![0u8; 1200]).unwrap();
+        fs::write(&fallback_npm, vec![0u8; 999]).unwrap();
+
+        let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
+        scan_ctx.npm_cache = Some(custom_npm);
+
+        let module = DevCachesModule::new();
+        let scan = module.scan(&scan_ctx).expect("scan");
+        let npm_item = scan
+            .items
+            .iter()
+            .find(|i| i.id == "dev_caches:npm")
+            .expect("npm item");
+        assert_eq!(npm_item.size_bytes, 1200);
+
+        let report = module
+            .clean(&CleanContext::new(scan_ctx), false)
+            .expect("clean");
+        assert_eq!(report.bytes_reclaimed, 1200);
+        assert!(!npm_file.exists());
+        assert!(fallback_npm.exists());
+    }
+
+    #[test]
+    fn skips_unsafe_env_cache_paths_with_warning_and_never_deletes_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let precious_file = home.join("precious.txt");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&precious_file, b"do-not-delete").unwrap();
+
+        let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
+        // Misconfigured NPM_CONFIG_CACHE pointing directly to $HOME
+        scan_ctx.npm_cache = Some(home.clone());
+        // Misconfigured GOCACHE using `..` traversal
+        scan_ctx.go_cache = home.join("../home");
+
+        let module = DevCachesModule::new();
+        let scan = module.scan(&scan_ctx).expect("scan");
+        assert!(!scan.items.iter().any(|i| i.id == "dev_caches:npm"));
+        assert!(!scan.items.iter().any(|i| i.id == "dev_caches:go"));
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|w| w.contains("Skipped unsafe npm cache path"))
+        );
+
+        let report = module
+            .clean(&CleanContext::new(scan_ctx), false)
+            .expect("clean");
+        assert!(report.actions.is_empty());
+        assert!(precious_file.exists());
     }
 }

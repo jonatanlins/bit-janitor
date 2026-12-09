@@ -77,13 +77,32 @@ pub fn write_scan_human(
         grand_total = grand_total.saturating_add(mod_total);
         default_selected_total = default_selected_total.saturating_add(mod_selected);
 
+        if !report.available {
+            writeln!(
+                out,
+                "\n{} {} ({}) — N/A",
+                risk_tag(report.risk_level),
+                report.module_name,
+                report.module_id
+            )?;
+            writeln!(
+                out,
+                "  Unavailable: {}",
+                report
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap_or("not available on this host")
+            )?;
+            continue;
+        }
+
         let est_prefix = if report.has_estimated() && mod_total > 0 {
             "~"
         } else {
             ""
         };
         let root_note = if report.requires_root {
-            " (may use pkexec)"
+            " (may require root)"
         } else {
             ""
         };
@@ -98,18 +117,6 @@ pub fn write_scan_human(
             format_bytes(mod_total),
             root_note
         )?;
-
-        if !report.available {
-            writeln!(
-                out,
-                "  Unavailable: {}",
-                report
-                    .unavailable_reason
-                    .as_deref()
-                    .unwrap_or("not available on this host")
-            )?;
-            continue;
-        }
 
         if report.items.is_empty() {
             writeln!(out, "  Nothing to clean.")?;
@@ -229,4 +236,35 @@ pub fn write_clean_human(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_module_renders_na_without_root_or_byte_suffix() {
+        let report = ScanReport {
+            module_id: "generations".to_string(),
+            module_name: "NixOS & Home Manager Generations".to_string(),
+            module_description: "desc".to_string(),
+            risk_level: RiskLevel::Moderate,
+            requires_root: false,
+            available: false,
+            unavailable_reason: Some(
+                "Nix is not installed (no NixOS system or Home Manager profiles found)".to_string(),
+            ),
+            items: vec![],
+            warnings: vec![],
+        };
+
+        let mut buf = Vec::new();
+        write_scan_human(&mut buf, None, &[report]).expect("write scan human");
+        let rendered = String::from_utf8(buf).expect("utf8");
+        assert!(
+            rendered.contains("[Moderate] NixOS & Home Manager Generations (generations) — N/A")
+        );
+        assert!(rendered.contains("Unavailable: Nix is not installed"));
+        assert!(!rendered.contains("pkexec"));
+    }
 }

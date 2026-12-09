@@ -168,7 +168,7 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let runner = Arc::new(SystemCommandRunner);
+                    let runner = Arc::new(SystemCommandRunner::new());
                     let mut ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
                     ctx.retention = RetentionPolicy {
                         keep_generations: Some(keep),
@@ -197,7 +197,7 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let runner = Arc::new(SystemCommandRunner);
+                    let runner = Arc::new(SystemCommandRunner::new());
                     let mut scan_ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
                     scan_ctx.retention = RetentionPolicy {
                         keep_generations: Some(keep),
@@ -228,7 +228,7 @@ impl App {
                 }
                 self.phase = AppPhase::Scanning;
                 self.status_message =
-                    "Scanning NixOS store, generations, containers, caches, logs, and trash..."
+                    "Scanning Nix store, generations, containers, caches, logs, and trash..."
                         .to_string();
                 self.execution_logs.push(format!(
                     "[scan] Starting smart scan (keep last {} generations)...",

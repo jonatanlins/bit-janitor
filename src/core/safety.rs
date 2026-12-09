@@ -10,6 +10,7 @@ const FORBIDDEN_EXACT_DIRS: &[&str] = &[
     "/nix/var/nix",
     "/nix/var/nix/profiles",
     "/home",
+    "/root",
     "/etc",
     "/usr",
     "/boot",
@@ -98,6 +99,33 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
         && let Ok(canonical) = fs::canonicalize(&normalized)
     {
         check_normalized_forbidden(&canonical, path)?;
+    }
+
+    Ok(())
+}
+
+/// Validates that `path` is safe for direct user cache cleanup, additionally forbidding `home_dir`.
+pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
+    assert_safe_direct_delete(path)?;
+
+    let normalized_path = normalize_lexical(path)?;
+    let normalized_home = normalize_lexical(home_dir)?;
+    if normalized_path == normalized_home {
+        return Err(CleanerError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "direct deletion of the user home directory is forbidden".to_string(),
+        });
+    }
+
+    if let (Ok(canon_path), Ok(canon_home)) = (
+        fs::canonicalize(&normalized_path),
+        fs::canonicalize(&normalized_home),
+    ) && canon_path == canon_home
+    {
+        return Err(CleanerError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "direct deletion of the user home directory is forbidden".to_string(),
+        });
     }
 
     Ok(())
@@ -221,5 +249,50 @@ mod tests {
         safe_remove_file(&link_path).expect("removing symlink itself must succeed");
         assert!(!link_path.exists());
         assert!(fs::symlink_metadata(&link_path).is_err());
+    }
+
+    #[test]
+    fn rejects_root_dir_and_home_dir_for_cache_deletion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cache = home.join(".cache/custom");
+        fs::create_dir_all(&cache).unwrap();
+
+        assert!(matches!(
+            assert_safe_user_clean_dir(Path::new("/root"), &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            assert_safe_user_clean_dir(&home, &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            assert_safe_user_clean_dir(&home.join("./"), &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            assert_safe_user_clean_dir(Path::new("/nix/store/fake"), &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            assert_safe_user_clean_dir(Path::new("relative/cache"), &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            assert_safe_user_clean_dir(&home.join("../home"), &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+
+        let via_symlink = dir.path().join("home-link");
+        symlink(&home, &via_symlink).unwrap();
+        assert!(matches!(
+            assert_safe_user_clean_dir(&via_symlink, &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+
+        assert_safe_user_clean_dir(&cache, &home).expect("nested cache dir should be safe");
+        assert_safe_user_clean_dir(Path::new("/custom/cache/npm"), &home)
+            .expect("custom absolute cache dir should be safe");
     }
 }

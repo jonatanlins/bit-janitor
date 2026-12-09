@@ -16,6 +16,7 @@ use crate::core::types::{
     ActionStatus, CleanContext, CleanReport, CleanerModule, PrivilegedTask, ScanContext, ScanReport,
 };
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Central orchestrator owning all registered [`CleanerModule`]s.
@@ -30,7 +31,7 @@ impl Default for Engine {
 }
 
 impl Engine {
-    /// Creates an [`Engine`] preloaded with all 6 built-in NixOS cleaner modules.
+    /// Creates an [`Engine`] preloaded with all 6 built-in cleaner modules.
     pub fn default_modules() -> Self {
         Self {
             modules: vec![
@@ -139,9 +140,11 @@ impl Engine {
         let mut seen_displays = HashSet::<String>::new();
         for task in &tasks {
             for cmd in &task.commands {
+                let is_gc = Path::new(&cmd.program).file_name().and_then(|n| n.to_str())
+                    == Some("nix-collect-garbage");
                 let disp = cmd.display_command();
                 // Avoid running redundant identical `nix-collect-garbage` invocations inside one batch.
-                if cmd.program == "nix-collect-garbage" && !seen_displays.insert(disp) {
+                if is_gc && !seen_displays.insert(disp) {
                     continue;
                 }
                 all_commands.push(cmd.clone());
@@ -154,6 +157,7 @@ impl Engine {
             .collect::<Vec<_>>()
             .join("; ");
 
+        let backend_label = ctx.scan.runner.privilege_backend_label();
         let batch_result = ctx.scan.runner.run_privileged_batch(&all_commands);
         let queued_modules: HashSet<&str> = tasks.iter().map(|t| t.module_id.as_str()).collect();
 
@@ -164,9 +168,9 @@ impl Engine {
 
             match &batch_result {
                 Ok(out) => {
-                    report
-                        .logs
-                        .push(format!("Executed single pkexec batch: {batch_summary}"));
+                    report.logs.push(format!(
+                        "Executed single privileged batch ({backend_label}): {batch_summary}"
+                    ));
                     if !out.stdout.trim().is_empty() {
                         report.logs.push(out.stdout.trim().to_string());
                     }
@@ -200,7 +204,6 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
-    use chrono::Utc;
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -244,26 +247,12 @@ mod tests {
                 }),
         );
 
-        let mut scan_ctx = ScanContext {
-            runner,
-            home_dir: dir.path().to_path_buf(),
-            xdg_cache_home: dir.path().join(".cache"),
-            xdg_data_home: dir.path().join(".local/share"),
-            system_profiles_dir: sys_dir,
-            hm_profiles_dir: dir.path().join("hm"),
-            legacy_hm_profiles_dir: None,
-            switch_to_configuration_bin: dir.path().join("stc"),
-            tmp_dirs: vec![],
-            retention: crate::core::types::RetentionPolicy {
-                keep_generations: Some(1),
-                older_than_days: None,
-            },
-            gc_root_max_depth: 4,
-            journal_vacuum_size: "200M".to_string(),
-            tmp_min_age_days: 7,
-            now: Utc::now(),
+        let mut scan_ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+        scan_ctx.system_profiles_dir = sys_dir;
+        scan_ctx.retention = crate::core::types::RetentionPolicy {
+            keep_generations: Some(1),
+            older_than_days: None,
         };
-        scan_ctx.retention.keep_generations = Some(1);
 
         let clean_ctx = CleanContext::new(scan_ctx);
         let engine = Engine::default_modules();

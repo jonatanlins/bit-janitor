@@ -44,7 +44,7 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
     let mut clear_btn = button(text("Clear").size(12))
         .padding([7, 12])
         .style(theme::secondary_button);
-    if !busy {
+    if !busy && report.available && !report.items.is_empty() {
         select_all_btn = select_all_btn.on_press(Message::SelectAllCategory(mod_id_all));
         clear_btn = clear_btn.on_press(Message::ClearCategory(mod_id_clear));
     }
@@ -72,7 +72,7 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
     ]
     .spacing(10);
 
-    if module_id == "generations" {
+    if module_id == "generations" && report.available {
         let mut minus_btn = button(text("-").size(13))
             .padding([4, 10])
             .style(theme::secondary_button);

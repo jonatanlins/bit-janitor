@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Safety classification for a cleaner module or individual item.
@@ -28,7 +28,7 @@ impl fmt::Display for RiskLevel {
     }
 }
 
-/// Retention settings governing which old NixOS / Home Manager generations may be removed.
+/// Retention settings governing which old Nix / Home Manager generations may be removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
     /// Keep at least the newest `N` generations (active generation is always kept).
@@ -161,10 +161,17 @@ pub struct ScanContext {
     pub home_dir: PathBuf,
     pub xdg_cache_home: PathBuf,
     pub xdg_data_home: PathBuf,
+    pub xdg_state_home: PathBuf,
     pub system_profiles_dir: PathBuf,
     pub hm_profiles_dir: PathBuf,
     pub legacy_hm_profiles_dir: Option<PathBuf>,
+    pub nix_store_dir: PathBuf,
+    pub nix_daemon_socket: PathBuf,
     pub switch_to_configuration_bin: PathBuf,
+    pub cargo_home: PathBuf,
+    pub go_path: PathBuf,
+    pub go_cache: PathBuf,
+    pub npm_cache: Option<PathBuf>,
     pub tmp_dirs: Vec<PathBuf>,
     pub retention: RetentionPolicy,
     pub gc_root_max_depth: usize,
@@ -174,14 +181,73 @@ pub struct ScanContext {
 }
 
 impl ScanContext {
+    fn has_parent_dir_component(path: &Path) -> bool {
+        path.components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+    }
+
+    /// Resolves an optional absolute directory path from an environment value, rejecting
+    /// empty strings, relative paths, and `..` parent traversal segments.
+    pub fn resolve_optional_abs_dir(raw: Option<&OsStr>) -> Option<PathBuf> {
+        raw.map(PathBuf::from).filter(|p| {
+            !p.as_os_str().is_empty() && p.is_absolute() && !Self::has_parent_dir_component(p)
+        })
+    }
+
     /// Resolves an XDG base directory path from an optional environment value.
     ///
-    /// Per the XDG Base Directory Specification, non-absolute or empty values are
-    /// ignored and replaced by `home.join(fallback_rel)`.
+    /// Per the XDG Base Directory Specification, non-absolute, empty, or traversal
+    /// values are ignored and replaced by `home.join(fallback_rel)`.
     pub fn resolve_xdg_dir(raw: Option<&OsStr>, home: &Path, fallback_rel: &str) -> PathBuf {
-        raw.map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-            .unwrap_or_else(|| home.join(fallback_rel))
+        Self::resolve_optional_abs_dir(raw).unwrap_or_else(|| home.join(fallback_rel))
+    }
+
+    /// Resolves `$GOPATH`, taking the first valid absolute entry from a path-list string.
+    pub fn resolve_gopath(raw: Option<&OsStr>, home: &Path) -> PathBuf {
+        raw.and_then(|val| {
+            env::split_paths(val).find(|p| {
+                !p.as_os_str().is_empty() && p.is_absolute() && !Self::has_parent_dir_component(p)
+            })
+        })
+        .unwrap_or_else(|| home.join("go"))
+    }
+
+    /// Resolves `$GOCACHE`, rejecting sentinel values such as `off` or relative paths.
+    pub fn resolve_gocache(raw: Option<&OsStr>, xdg_cache_home: &Path) -> PathBuf {
+        Self::resolve_optional_abs_dir(raw).unwrap_or_else(|| xdg_cache_home.join("go-build"))
+    }
+
+    /// Constructs a hermetic [`ScanContext`] rooted under `home_dir` for unit and integration tests.
+    pub fn for_home(runner: Arc<dyn CommandRunner>, home_dir: PathBuf) -> Self {
+        let xdg_cache_home = home_dir.join(".cache");
+        let xdg_data_home = home_dir.join(".local/share");
+        let xdg_state_home = home_dir.join(".local/state");
+        let hm_profiles_dir = xdg_state_home.join("nix/profiles");
+        let go_cache = xdg_cache_home.join("go-build");
+
+        Self {
+            runner,
+            xdg_cache_home,
+            xdg_data_home,
+            xdg_state_home,
+            system_profiles_dir: home_dir.join("sys_profiles"),
+            hm_profiles_dir,
+            legacy_hm_profiles_dir: None,
+            nix_store_dir: home_dir.join("nix_store"),
+            nix_daemon_socket: home_dir.join("nix_daemon_socket"),
+            switch_to_configuration_bin: home_dir.join("switch-to-configuration"),
+            cargo_home: home_dir.join(".cargo"),
+            go_path: home_dir.join("go"),
+            go_cache,
+            npm_cache: None,
+            home_dir,
+            tmp_dirs: Vec::new(),
+            retention: RetentionPolicy::default(),
+            gc_root_max_depth: 4,
+            journal_vacuum_size: "200M".to_string(),
+            tmp_min_age_days: 7,
+            now: Utc::now(),
+        }
     }
 
     /// Constructs a [`ScanContext`] targeting the real host environment.
@@ -202,25 +268,43 @@ impl ScanContext {
             &home,
             ".local/share",
         );
+        let xdg_state_home = Self::resolve_xdg_dir(
+            env::var_os("XDG_STATE_HOME").as_deref(),
+            &home,
+            ".local/state",
+        );
 
         let legacy_hm_profiles_dir = env::var("USER")
             .ok()
             .filter(|u| !u.is_empty())
             .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
 
-        let hm_profiles_dir = home.join(".local/state/nix/profiles");
+        let hm_profiles_dir = xdg_state_home.join("nix/profiles");
+        let cargo_home =
+            Self::resolve_xdg_dir(env::var_os("CARGO_HOME").as_deref(), &home, ".cargo");
+        let go_path = Self::resolve_gopath(env::var_os("GOPATH").as_deref(), &home);
+        let go_cache = Self::resolve_gocache(env::var_os("GOCACHE").as_deref(), &xdg_cache_home);
+        let npm_cache = Self::resolve_optional_abs_dir(env::var_os("NPM_CONFIG_CACHE").as_deref())
+            .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
 
         Ok(Self {
             runner,
             home_dir: home,
             xdg_cache_home,
             xdg_data_home,
+            xdg_state_home,
             system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
             hm_profiles_dir,
             legacy_hm_profiles_dir,
+            nix_store_dir: PathBuf::from("/nix/store"),
+            nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
             switch_to_configuration_bin: PathBuf::from(
                 "/run/current-system/bin/switch-to-configuration",
             ),
+            cargo_home,
+            go_path,
+            go_cache,
+            npm_cache,
             tmp_dirs: vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")],
             retention: RetentionPolicy::default(),
             gc_root_max_depth: 4,
@@ -311,5 +395,81 @@ mod tests {
             ScanContext::resolve_xdg_dir(None, home, ".local/share"),
             home.join(".local/share")
         );
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(Some(OsStr::new("/tmp/../etc")), home, ".cache"),
+            home.join(".cache")
+        );
+    }
+
+    #[test]
+    fn resolves_xdg_and_toolchain_env_dirs_with_safe_fallbacks() {
+        let home = Path::new("/home/alice");
+        let xdg_cache = Path::new("/fast-ssd/cache");
+
+        // XDG_STATE_HOME & CARGO_HOME via resolve_xdg_dir
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(Some(OsStr::new("/var/tmp/state")), home, ".local/state"),
+            PathBuf::from("/var/tmp/state")
+        );
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(Some(OsStr::new("/opt/cargo")), home, ".cargo"),
+            PathBuf::from("/opt/cargo")
+        );
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(None, home, ".cargo"),
+            home.join(".cargo")
+        );
+
+        // GOPATH (single, multi-entry, invalid/relative)
+        assert_eq!(
+            ScanContext::resolve_gopath(Some(OsStr::new("/work/go")), home),
+            PathBuf::from("/work/go")
+        );
+        assert_eq!(
+            ScanContext::resolve_gopath(Some(OsStr::new("rel:/first/go:/second/go")), home),
+            PathBuf::from("/first/go")
+        );
+        assert_eq!(
+            ScanContext::resolve_gopath(Some(OsStr::new("relative/go:/../traversal")), home),
+            home.join("go")
+        );
+        assert_eq!(
+            ScanContext::resolve_gopath(Some(OsStr::new("")), home),
+            home.join("go")
+        );
+        assert_eq!(ScanContext::resolve_gopath(None, home), home.join("go"));
+
+        // GOCACHE (valid, sentinel `off`, relative, traversal, unset)
+        assert_eq!(
+            ScanContext::resolve_gocache(Some(OsStr::new("/fast/go-build")), xdg_cache),
+            PathBuf::from("/fast/go-build")
+        );
+        assert_eq!(
+            ScanContext::resolve_gocache(Some(OsStr::new("off")), xdg_cache),
+            xdg_cache.join("go-build")
+        );
+        assert_eq!(
+            ScanContext::resolve_gocache(Some(OsStr::new("/tmp/../go")), xdg_cache),
+            xdg_cache.join("go-build")
+        );
+        assert_eq!(
+            ScanContext::resolve_gocache(None, xdg_cache),
+            xdg_cache.join("go-build")
+        );
+
+        // NPM_CONFIG_CACHE
+        assert_eq!(
+            ScanContext::resolve_optional_abs_dir(Some(OsStr::new("/tmp/npm-cache"))),
+            Some(PathBuf::from("/tmp/npm-cache"))
+        );
+        assert_eq!(
+            ScanContext::resolve_optional_abs_dir(Some(OsStr::new("relative-npm"))),
+            None
+        );
+        assert_eq!(
+            ScanContext::resolve_optional_abs_dir(Some(OsStr::new("/tmp/../npm"))),
+            None
+        );
+        assert_eq!(ScanContext::resolve_optional_abs_dir(None), None);
     }
 }

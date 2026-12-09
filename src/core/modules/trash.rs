@@ -294,27 +294,11 @@ impl CleanerModule for TrashModule {
 mod tests {
     use super::*;
     use crate::core::command::MockCommandRunner;
-    use chrono::Utc;
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
 
     fn test_scan_ctx(home: &Path) -> ScanContext {
-        ScanContext {
-            runner: Arc::new(MockCommandRunner::new()),
-            home_dir: home.to_path_buf(),
-            xdg_cache_home: home.join(".cache"),
-            xdg_data_home: home.join(".local/share"),
-            system_profiles_dir: home.join("sys"),
-            hm_profiles_dir: home.join("hm"),
-            legacy_hm_profiles_dir: None,
-            switch_to_configuration_bin: home.join("stc"),
-            tmp_dirs: vec![],
-            retention: Default::default(),
-            gc_root_max_depth: 4,
-            journal_vacuum_size: "200M".to_string(),
-            tmp_min_age_days: 7,
-            now: Utc::now(),
-        }
+        ScanContext::for_home(Arc::new(MockCommandRunner::new()), home.to_path_buf())
     }
 
     #[test]
