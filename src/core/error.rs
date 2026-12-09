@@ -1,0 +1,52 @@
+use std::path::PathBuf;
+use thiserror::Error;
+
+/// Convenience result alias using [`CleanerError`].
+pub type Result<T> = std::result::Result<T, CleanerError>;
+
+/// Errors produced by the Nix Cleaner core engine and CLI.
+#[derive(Debug, Error)]
+pub enum CleanerError {
+    /// An I/O error occurred while accessing a specific filesystem path.
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// An external command exited with a non-zero status code or signal.
+    #[error("command `{program} {}` failed (exit {status:?}): {stderr}", args.join(" "))]
+    CommandFailed {
+        program: String,
+        args: Vec<String>,
+        status: Option<i32>,
+        stderr: String,
+    },
+
+    /// A required external binary could not be found.
+    #[error("command not found: {program}")]
+    CommandNotFound { program: String },
+
+    /// A path violated one of the hard safety invariants (for example `/nix/store`).
+    #[error("refusing unsafe filesystem operation on {path}: {reason}")]
+    UnsafePath { path: PathBuf, reason: String },
+
+    /// Caller supplied invalid configuration or module selection.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    /// Failed to parse structured or CLI output from an external tool.
+    #[error("failed to parse output: {0}")]
+    ParseError(String),
+}
+
+impl CleanerError {
+    /// Builds a [`CleanerError::Io`] tagged with the offending path.
+    pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}

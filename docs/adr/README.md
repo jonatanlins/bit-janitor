@@ -1,0 +1,6 @@
+# Architecture Decision Records
+
+| ID | Title | Status | Date |
+| :--- | :--- | :--- | :--- |
+| [0000](./0000-template.md) | ADR Template | Template | — |
+| [0001](./0001-initial-architecture.md) | Single-Crate Architecture, Privilege Isolation, and Nix Flake Packaging | Accepted | 2026-12-09 |

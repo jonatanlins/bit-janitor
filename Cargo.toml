@@ -1,0 +1,28 @@
+[package]
+name = "nix-cleaner"
+version = "0.1.0"
+edition = "2024"
+description = "Disk-cleaning and maintenance application specialized for NixOS"
+license = "MIT"
+repository = "https://github.com/jonatanlins/nix-cleaner"
+readme = "README.md"
+keywords = ["nixos", "nix", "cleaner", "maintenance", "iced"]
+categories = ["command-line-utilities", "gui", "os::linux-apis"]
+
+[features]
+default = ["gui"]
+gui = ["dep:iced", "dep:tokio"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+iced = { version = "0.14", features = ["tokio"], optional = true }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

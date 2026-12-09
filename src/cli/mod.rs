@@ -1,0 +1,311 @@
+pub mod output;
+
+use crate::core::Engine;
+use crate::core::command::SystemCommandRunner;
+use crate::core::error::{CleanerError, Result};
+use crate::core::format::format_bytes;
+use crate::core::sys::disk_usage;
+use crate::core::types::{CleanContext, RetentionPolicy, ScanContext};
+use clap::{Args, Parser, Subcommand};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Nix Cleaner — disk-cleaning and maintenance application specialized for NixOS.
+#[derive(Debug, Parser)]
+#[command(
+    name = "nix-cleaner",
+    version,
+    about = "Disk-cleaning and maintenance application specialized for NixOS"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// Supported CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Scan the system and report reclaimable disk space.
+    Scan(ScanArgs),
+    /// Clean selected categories (supports --dry-run and retention policies).
+    Clean(CleanArgs),
+}
+
+/// Arguments for `nix-cleaner scan`.
+#[derive(Debug, Args, Clone)]
+pub struct ScanArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Keep the newest N generations (default: 5).
+    #[arg(long, default_value_t = 5)]
+    pub keep: usize,
+
+    /// Only target generations older than N days.
+    #[arg(long)]
+    pub days: Option<u64>,
+
+    /// Restrict operation to specific module ID(s) (repeatable).
+    #[arg(short = 'm', long = "module")]
+    pub modules: Vec<String>,
+
+    /// Maximum directory traversal depth from $HOME when searching for `result*` GC roots.
+    #[arg(long, default_value_t = 4)]
+    pub depth: usize,
+
+    /// Target systemd journal size when vacuuming (e.g., 200M).
+    #[arg(long, default_value = "200M")]
+    pub journal_size: String,
+
+    /// Minimum age in days for stale /tmp and /var/tmp items.
+    #[arg(long, default_value_t = 7)]
+    pub tmp_days: u64,
+}
+
+/// Arguments for `nix-cleaner clean`.
+#[derive(Debug, Args, Clone)]
+pub struct CleanArgs {
+    /// Preview actions without modifying disk state or escalating privileges.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Keep the newest N generations (default: 5).
+    #[arg(long, default_value_t = 5)]
+    pub keep: usize,
+
+    /// Only target generations older than N days.
+    #[arg(long)]
+    pub days: Option<u64>,
+
+    /// Restrict operation to specific module ID(s) (repeatable).
+    #[arg(short = 'm', long = "module")]
+    pub modules: Vec<String>,
+
+    /// Maximum directory traversal depth from $HOME when searching for `result*` GC roots.
+    #[arg(long, default_value_t = 4)]
+    pub depth: usize,
+
+    /// Target systemd journal size when vacuuming (e.g., 200M).
+    #[arg(long, default_value = "200M")]
+    pub journal_size: String,
+
+    /// Minimum age in days for stale /tmp and /var/tmp items.
+    #[arg(long, default_value_t = 7)]
+    pub tmp_days: u64,
+
+    /// Opt in to pruning unused Docker/Podman volumes (Caution).
+    #[arg(long)]
+    pub include_volumes: bool,
+
+    /// Opt in to running `nix store optimise` (hard-link deduplication).
+    #[arg(long)]
+    pub optimise_store: bool,
+
+    /// Skip interactive confirmation prompt.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+fn build_scan_context(
+    keep: usize,
+    days: Option<u64>,
+    depth: usize,
+    journal_size: String,
+    tmp_days: u64,
+) -> Result<ScanContext> {
+    let runner = Arc::new(SystemCommandRunner);
+    let mut ctx = ScanContext::from_host(runner)?;
+    ctx.retention = RetentionPolicy {
+        keep_generations: Some(keep),
+        older_than_days: days,
+    };
+    ctx.gc_root_max_depth = depth;
+    ctx.journal_vacuum_size = journal_size;
+    ctx.tmp_min_age_days = tmp_days;
+    Ok(ctx)
+}
+
+fn confirm_prompt(total_bytes: u64, needs_pkexec: bool) -> Result<bool> {
+    let mut stdout = io::stdout();
+    writeln!(
+        stdout,
+        "About to clean selected items (~{} reclaimable).{}",
+        format_bytes(total_bytes),
+        if needs_pkexec {
+            " Privileged steps will prompt once via pkexec."
+        } else {
+            ""
+        }
+    )
+    .map_err(|e| CleanerError::io("stdout", e))?;
+    write!(stdout, "Proceed? [y/N]: ").map_err(|e| CleanerError::io("stdout", e))?;
+    stdout.flush().map_err(|e| CleanerError::io("stdout", e))?;
+
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| CleanerError::io("stdin", e))?;
+    let trimmed = line.trim().to_ascii_lowercase();
+    Ok(matches!(trimmed.as_str(), "y" | "yes"))
+}
+
+/// Executes a parsed CLI command against the real host system.
+pub fn run(command: Commands) -> Result<()> {
+    let engine = Engine::default_modules();
+
+    match command {
+        Commands::Scan(args) => {
+            let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
+            engine.validate_module_filter(filter)?;
+
+            let ctx = build_scan_context(
+                args.keep,
+                args.days,
+                args.depth,
+                args.journal_size,
+                args.tmp_days,
+            )?;
+            let du = disk_usage(Path::new("/")).ok();
+            let reports = engine.scan_all(&ctx, filter)?;
+
+            if args.json {
+                let json = output::render_scan_json(du, &reports)
+                    .map_err(|e| CleanerError::ParseError(e.to_string()))?;
+                println!("{json}");
+            } else {
+                let mut stdout = io::stdout().lock();
+                output::write_scan_human(&mut stdout, du, &reports)
+                    .map_err(|e| CleanerError::io("stdout", e))?;
+            }
+            Ok(())
+        }
+        Commands::Clean(args) => {
+            let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
+            engine.validate_module_filter(filter)?;
+
+            let scan_ctx = build_scan_context(
+                args.keep,
+                args.days,
+                args.depth,
+                args.journal_size,
+                args.tmp_days,
+            )?;
+            let mut clean_ctx = CleanContext::new(scan_ctx.clone());
+            clean_ctx.include_volumes = args.include_volumes;
+            clean_ctx.optimise_store = args.optimise_store;
+
+            if !args.dry_run && !args.yes && !args.json {
+                let preview = engine.scan_all(&scan_ctx, filter)?;
+                let mut est_total = 0u64;
+                let mut needs_pkexec = false;
+                for report in &preview {
+                    for item in &report.items {
+                        if clean_ctx.is_selected(item) {
+                            est_total = est_total.saturating_add(item.size_bytes);
+                            if item.requires_root {
+                                needs_pkexec = true;
+                            }
+                        }
+                    }
+                }
+                if !confirm_prompt(est_total, needs_pkexec)? {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+
+            let reports = engine.clean_all(&clean_ctx, filter, args.dry_run)?;
+
+            if args.json {
+                let json = output::render_clean_json(args.dry_run, &reports)
+                    .map_err(|e| CleanerError::ParseError(e.to_string()))?;
+                println!("{json}");
+            } else {
+                let mut stdout = io::stdout().lock();
+                output::write_clean_human(&mut stdout, args.dry_run, &reports)
+                    .map_err(|e| CleanerError::io("stdout", e))?;
+            }
+
+            let has_errors = reports.iter().any(|r| !r.errors.is_empty());
+            if has_errors {
+                return Err(CleanerError::CommandFailed {
+                    program: "nix-cleaner".to_string(),
+                    args: vec!["clean".to_string()],
+                    status: Some(1),
+                    stderr: "one or more clean actions failed".to_string(),
+                });
+            }
+
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_no_subcommand_for_gui_launch() {
+        let cli = Cli::try_parse_from(["nix-cleaner"]).expect("parse empty");
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn parses_scan_and_clean_flags() {
+        let scan = Cli::try_parse_from([
+            "nix-cleaner",
+            "scan",
+            "--json",
+            "--keep",
+            "3",
+            "--days",
+            "14",
+            "-m",
+            "generations",
+            "-m",
+            "dev_caches",
+        ])
+        .expect("parse scan");
+
+        match scan.command {
+            Some(Commands::Scan(s)) => {
+                assert!(s.json);
+                assert_eq!(s.keep, 3);
+                assert_eq!(s.days, Some(14));
+                assert_eq!(s.modules, vec!["generations", "dev_caches"]);
+            }
+            _ => panic!("expected Scan"),
+        }
+
+        let clean = Cli::try_parse_from([
+            "nix-cleaner",
+            "clean",
+            "--dry-run",
+            "--keep",
+            "7",
+            "--include-volumes",
+            "--optimise-store",
+            "-y",
+        ])
+        .expect("parse clean");
+
+        match clean.command {
+            Some(Commands::Clean(c)) => {
+                assert!(c.dry_run);
+                assert_eq!(c.keep, 7);
+                assert!(c.include_volumes);
+                assert!(c.optimise_store);
+                assert!(c.yes);
+            }
+            _ => panic!("expected Clean"),
+        }
+    }
+}

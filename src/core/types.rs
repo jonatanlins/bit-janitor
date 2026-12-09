@@ -1,0 +1,265 @@
+use crate::core::command::{CommandRunner, CommandSpec};
+use crate::core::error::{CleanerError, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::env;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Safety classification for a cleaner module or individual item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskLevel {
+    Safe,
+    Moderate,
+    Caution,
+}
+
+impl fmt::Display for RiskLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RiskLevel::Safe => write!(f, "Safe"),
+            RiskLevel::Moderate => write!(f, "Moderate"),
+            RiskLevel::Caution => write!(f, "Caution"),
+        }
+    }
+}
+
+/// Retention settings governing which old NixOS / Home Manager generations may be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    /// Keep at least the newest `N` generations (active generation is always kept).
+    pub keep_generations: Option<usize>,
+    /// Only delete generations older than `D` days (when combined with `keep_generations`, both protections apply).
+    pub older_than_days: Option<u64>,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            keep_generations: Some(5),
+            older_than_days: None,
+        }
+    }
+}
+
+/// A single cleanable item detected during a module scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanItem {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub path: Option<PathBuf>,
+    pub size_bytes: u64,
+    pub size_estimated: bool,
+    pub risk_level: RiskLevel,
+    pub selected_by_default: bool,
+    pub requires_root: bool,
+}
+
+/// Scan output for one [`CleanerModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub module_id: String,
+    pub module_name: String,
+    pub module_description: String,
+    pub risk_level: RiskLevel,
+    pub requires_root: bool,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub items: Vec<ScanItem>,
+    pub warnings: Vec<String>,
+}
+
+impl ScanReport {
+    /// Sum of reclaimable bytes across all items in this report.
+    pub fn total_bytes(&self) -> u64 {
+        self.items.iter().map(|i| i.size_bytes).sum()
+    }
+
+    /// Sum of reclaimable bytes for items present in `selected_ids`.
+    pub fn selected_bytes(&self, selected_ids: &HashSet<String>) -> u64 {
+        self.items
+            .iter()
+            .filter(|i| selected_ids.contains(&i.id))
+            .map(|i| i.size_bytes)
+            .sum()
+    }
+
+    /// Returns `true` if any item in this report has an estimated size.
+    pub fn has_estimated(&self) -> bool {
+        self.items.iter().any(|i| i.size_estimated)
+    }
+
+    /// Returns `true` if any selected item in this report requires root escalation (`pkexec`).
+    pub fn requires_root_for(&self, selected_ids: &HashSet<String>) -> bool {
+        self.items
+            .iter()
+            .any(|i| selected_ids.contains(&i.id) && i.requires_root)
+    }
+
+    /// Returns the set of item IDs selected by default.
+    pub fn default_selected_ids(&self) -> HashSet<String> {
+        self.items
+            .iter()
+            .filter(|i| i.selected_by_default)
+            .map(|i| i.id.clone())
+            .collect()
+    }
+}
+
+/// Outcome of cleaning a single item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionStatus {
+    Cleaned,
+    DryRun,
+    Skipped,
+    Failed(String),
+}
+
+/// Result record for a single item handled during [`CleanerModule::clean`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanActionResult {
+    pub item_id: String,
+    pub description: String,
+    pub bytes_reclaimed: u64,
+    pub bytes_estimated: bool,
+    pub command: Option<String>,
+    pub status: ActionStatus,
+}
+
+/// Clean output for one [`CleanerModule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanReport {
+    pub module_id: String,
+    pub module_name: String,
+    pub dry_run: bool,
+    pub actions: Vec<CleanActionResult>,
+    pub bytes_reclaimed: u64,
+    pub logs: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// A deferred privileged task queued by a module for single-prompt `pkexec` execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivilegedTask {
+    pub module_id: String,
+    pub item_id: String,
+    pub description: String,
+    pub estimated_bytes: u64,
+    pub commands: Vec<CommandSpec>,
+}
+
+/// Shared read-only execution context passed to [`CleanerModule::scan`].
+#[derive(Clone)]
+pub struct ScanContext {
+    pub runner: Arc<dyn CommandRunner>,
+    pub home_dir: PathBuf,
+    pub system_profiles_dir: PathBuf,
+    pub hm_profiles_dir: PathBuf,
+    pub legacy_hm_profiles_dir: Option<PathBuf>,
+    pub switch_to_configuration_bin: PathBuf,
+    pub tmp_dirs: Vec<PathBuf>,
+    pub retention: RetentionPolicy,
+    pub gc_root_max_depth: usize,
+    pub journal_vacuum_size: String,
+    pub tmp_min_age_days: u64,
+    pub now: DateTime<Utc>,
+}
+
+impl ScanContext {
+    /// Constructs a [`ScanContext`] targeting the real host environment.
+    pub fn from_host(runner: Arc<dyn CommandRunner>) -> Result<Self> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CleanerError::InvalidConfig(
+                    "HOME environment variable is not set or is empty".to_string(),
+                )
+            })?;
+
+        let legacy_hm_profiles_dir = env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
+
+        let hm_profiles_dir = home.join(".local/state/nix/profiles");
+
+        Ok(Self {
+            runner,
+            home_dir: home,
+            system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
+            hm_profiles_dir,
+            legacy_hm_profiles_dir,
+            switch_to_configuration_bin: PathBuf::from(
+                "/run/current-system/bin/switch-to-configuration",
+            ),
+            tmp_dirs: vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")],
+            retention: RetentionPolicy::default(),
+            gc_root_max_depth: 4,
+            journal_vacuum_size: "200M".to_string(),
+            tmp_min_age_days: 7,
+            now: Utc::now(),
+        })
+    }
+}
+
+/// Execution context passed to [`CleanerModule::clean`].
+#[derive(Clone)]
+pub struct CleanContext {
+    pub scan: ScanContext,
+    /// When `Some`, only items whose IDs are in this set are cleaned.
+    /// When `None`, module default selection (plus opt-in flags) applies.
+    pub selected_item_ids: Option<HashSet<String>>,
+    /// Enables opt-in container volume pruning when `selected_item_ids` is `None`.
+    pub include_volumes: bool,
+    /// Enables opt-in `nix store optimise` when `selected_item_ids` is `None`.
+    pub optimise_store: bool,
+    /// Optional shared queue used by `Engine::clean_all` to batch all privileged commands into one `pkexec` call.
+    pub privileged_queue: Option<Arc<Mutex<Vec<PrivilegedTask>>>>,
+}
+
+impl CleanContext {
+    /// Creates a [`CleanContext`] from a [`ScanContext`] with default selection rules.
+    pub fn new(scan: ScanContext) -> Self {
+        Self {
+            scan,
+            selected_item_ids: None,
+            include_volumes: false,
+            optimise_store: false,
+            privileged_queue: None,
+        }
+    }
+
+    /// Returns `true` if `item` should be cleaned in this run.
+    pub fn is_selected(&self, item: &ScanItem) -> bool {
+        if let Some(selected) = &self.selected_item_ids {
+            return selected.contains(&item.id);
+        }
+        if item.selected_by_default {
+            return true;
+        }
+        if self.include_volumes && item.id.ends_with(":volumes") {
+            return true;
+        }
+        if self.optimise_store && item.id == "nix_store:optimise" {
+            return true;
+        }
+        false
+    }
+}
+
+/// Trait implemented by every Nix Cleaner plugin module.
+pub trait CleanerModule: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    fn risk_level(&self) -> RiskLevel;
+    fn requires_root(&self) -> bool;
+    fn scan(&self, ctx: &ScanContext) -> Result<ScanReport>;
+    fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport>;
+}

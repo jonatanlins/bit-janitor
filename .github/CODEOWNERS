@@ -1,0 +1,5 @@
+# Code Owners
+* @jonatanlins
+/.github/ @jonatanlins
+/AGENTS.md @jonatanlins
+/docs/adr/ @jonatanlins

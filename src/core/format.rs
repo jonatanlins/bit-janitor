@@ -1,0 +1,95 @@
+/// Formats a byte count into a human-readable binary unit string (`B`, `KB`, `MB`, `GB`, `TB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b < TIB {
+        format!("{:.2} GB", b / GIB)
+    } else {
+        format!("{:.2} TB", b / TIB)
+    }
+}
+
+/// Parses human-readable byte sizes such as `"307.6M"`, `"13.92GB (58%)"`, `"8.192kB"`, `"200MiB"`, or `"512 B"`.
+///
+/// Single-letter suffixes (`K`, `M`, `G`, `T`) and IEC suffixes (`KiB`, `MiB`, `GiB`, `TiB`)
+/// use binary base-1024 multipliers (matching `journalctl` and `nix` CLI conventions).
+/// SI two-letter suffixes (`kB`/`KB`, `MB`, `GB`, `TB`) use base-1000 multipliers
+/// (matching `docker system df` output).
+pub fn parse_human_size(input: &str) -> Option<u64> {
+    let without_pct = input.split('(').next()?.trim();
+    if without_pct.is_empty() {
+        return None;
+    }
+
+    let split_idx = without_pct
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(without_pct.len());
+
+    let (num_str, unit_raw) = without_pct.split_at(split_idx);
+    let num: f64 = num_str.trim().parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+
+    let unit = unit_raw.trim().to_ascii_lowercase();
+    let multiplier: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        "k" | "kib" => 1024.0,
+        "m" | "mib" => 1024.0 * 1024.0,
+        "g" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kb" => 1000.0,
+        "mb" => 1000.0 * 1000.0,
+        "gb" => 1000.0 * 1000.0 * 1000.0,
+        "tb" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        _ => return None,
+    };
+
+    let bytes = num * multiplier;
+    if bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_byte_ranges() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2.00 TB");
+    }
+
+    #[test]
+    fn parses_docker_and_journal_sizes() {
+        assert_eq!(parse_human_size("0B"), Some(0));
+        assert_eq!(parse_human_size("8.192kB (0%)"), Some(8_192));
+        assert_eq!(parse_human_size("75.82MB (49%)"), Some(75_820_000));
+        assert_eq!(parse_human_size("13.92GB (58%)"), Some(13_920_000_000));
+        assert_eq!(parse_human_size("11.6GB"), Some(11_600_000_000));
+        assert_eq!(parse_human_size("200M"), Some(200 * 1024 * 1024));
+        assert_eq!(
+            parse_human_size("307.6M"),
+            Some((307.6_f64 * 1024.0 * 1024.0).round() as u64)
+        );
+        assert_eq!(parse_human_size("2GiB"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_human_size("invalid"), None);
+        assert_eq!(parse_human_size("-5M"), None);
+    }
+}

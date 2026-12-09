@@ -1,0 +1,5 @@
+pub mod detail;
+pub mod logs;
+pub mod modal;
+pub mod overview;
+pub mod sidebar;
