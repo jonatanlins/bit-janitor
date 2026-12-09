@@ -121,7 +121,7 @@ pub fn resolve_effective_escalator(
                     backend: "pkexec".to_string(),
                     reason: "pkexec is not installed".to_string(),
                     hint: Some(
-                        "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), or run from a terminal with `nix-cleaner clean --elevator sudo`."
+                        "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), or run from a terminal with `bit-janitor clean --elevator sudo`."
                             .to_string(),
                     ),
                 })
@@ -174,7 +174,7 @@ pub fn classify_pkexec_failure(err: CleanerError) -> CleanerError {
                 backend: "pkexec".to_string(),
                 reason: "pkexec is not installed".to_string(),
                 hint: Some(
-                    "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), or run from a terminal with `nix-cleaner clean --elevator sudo`."
+                    "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), or run from a terminal with `bit-janitor clean --elevator sudo`."
                         .to_string(),
                 ),
             }
@@ -204,7 +204,7 @@ pub fn classify_pkexec_failure(err: CleanerError) -> CleanerError {
                         "Polkit authentication failed or no Polkit authentication agent is running"
                             .to_string(),
                     hint: Some(
-                        "On tiling WMs (Hyprland, Sway, i3), start a Polkit agent (e.g. hyprpolkitagent, polkit-gnome, lxpolkit), or run from a terminal with `nix-cleaner clean --elevator sudo`."
+                        "On tiling WMs (Hyprland, Sway, i3), start a Polkit agent (e.g. hyprpolkitagent, polkit-gnome, lxpolkit), or run from a terminal with `bit-janitor clean --elevator sudo`."
                             .to_string(),
                     ),
                 }

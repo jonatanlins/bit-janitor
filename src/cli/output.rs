@@ -54,7 +54,7 @@ pub fn write_scan_human(
     disk_usage: Option<DiskUsage>,
     reports: &[ScanReport],
 ) -> std::io::Result<()> {
-    writeln!(out, "Nix Cleaner — Scan Report")?;
+    writeln!(out, "BitJanitor — Scan Report")?;
     if let Some(du) = disk_usage {
         writeln!(
             out,
@@ -166,9 +166,9 @@ pub fn write_clean_human(
     reports: &[CleanReport],
 ) -> std::io::Result<()> {
     let header = if dry_run {
-        "Nix Cleaner — Dry-Run Preview (no changes made)"
+        "BitJanitor — Dry-Run Preview (no changes made)"
     } else {
-        "Nix Cleaner — Clean Summary"
+        "BitJanitor — Clean Summary"
     };
     writeln!(out, "{header}")?;
     writeln!(out, "{}", "=".repeat(72))?;

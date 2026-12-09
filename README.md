@@ -1,4 +1,4 @@
-# Nix Cleaner
+# BitJanitor
 
 > An open-source (MIT) Nix-first disk-cleaning and maintenance application for **NixOS** and **Linux**, written 100% in **Rust** with an **Iced** GUI and a built-in `clap` CLI.
 
@@ -16,7 +16,7 @@
 
 ## Safety Guarantees
 
-- **Never runs the GUI as `root`:** `nix-cleaner` explicitly refuses to start the Iced interface under UID `0`.
+- **Never runs the GUI as `root`:** `bit-janitor` explicitly refuses to start the Iced interface under UID `0`.
 - **Hard Path Guards:** Refuses direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, system roots (`/`, `/root`, `/etc`, `/tmp`, ...), or `$HOME` itself (even if an environment variable such as `NPM_CONFIG_CACHE` is misconfigured). All store reclamation delegates to official Nix tools.
 - **Single-Prompt Privilege Escalation:** Root-required actions across all selected modules are batched into at most **one** elevated invocation per clean run:
   - **GUI:** Always uses Polkit (`pkexec`) and provides actionable diagnostics if `pkexec` or a Polkit authentication agent is missing.
@@ -29,10 +29,10 @@
 
 ```bash
 # GUI + CLI
-nix run github:jonatanlins/nix-cleaner
+nix run github:jonatanlins/bit-janitor
 
 # Headless CLI only
-nix run github:jonatanlins/nix-cleaner#cli -- scan
+nix run github:jonatanlins/bit-janitor#cli -- scan
 ```
 
 ### Add to Your NixOS Flake Configuration
@@ -43,22 +43,22 @@ nix run github:jonatanlins/nix-cleaner#cli -- scan
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    nix-cleaner = {
-      url = "github:jonatanlins/nix-cleaner";
+    bit-janitor = {
+      url = "github:jonatanlins/bit-janitor";
       # Optional: reuse your system's nixpkgs pin on nixos-unstable
       # inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
-  outputs = { self, nixpkgs, nix-cleaner, ... }: {
+  outputs = { self, nixpkgs, bit-janitor, ... }: {
     nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
-        nix-cleaner.nixosModules.default
+        bit-janitor.nixosModules.default
         {
-          programs.nix-cleaner.enable = true;
+          programs.bit-janitor.enable = true;
           # Or for headless servers:
-          # programs.nix-cleaner.headless = true;
+          # programs.bit-janitor.headless = true;
         }
       ];
     };
@@ -68,27 +68,27 @@ nix run github:jonatanlins/nix-cleaner#cli -- scan
 
 For GUI installs (`headless = false`), the module also sets `security.polkit.enable = lib.mkDefault true;` so `pkexec` elevation works out of the box.
 
-#### Option 2: Overlay (`pkgs.nix-cleaner` / Home Manager)
+#### Option 2: Overlay (`pkgs.bit-janitor` / Home Manager)
 
-Register `nix-cleaner.overlays.default` once, then reference `nix-cleaner` or `nix-cleaner-cli` directly from `pkgs` (including in Home Manager via `home.packages = with pkgs; [ nix-cleaner ];` on both NixOS and non-NixOS Linux):
+Register `bit-janitor.overlays.default` once, then reference `bit-janitor` or `bit-janitor-cli` directly from `pkgs` (including in Home Manager via `home.packages = with pkgs; [ bit-janitor ];` on both NixOS and non-NixOS Linux):
 
 ```nix
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    nix-cleaner.url = "github:jonatanlins/nix-cleaner";
+    bit-janitor.url = "github:jonatanlins/bit-janitor";
   };
 
-  outputs = { self, nixpkgs, nix-cleaner, ... }: {
+  outputs = { self, nixpkgs, bit-janitor, ... }: {
     nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         ({ pkgs, ... }: {
-          nixpkgs.overlays = [ nix-cleaner.overlays.default ];
+          nixpkgs.overlays = [ bit-janitor.overlays.default ];
           environment.systemPackages = with pkgs; [
-            nix-cleaner
+            bit-janitor
             # Or for headless servers:
-            # nix-cleaner-cli
+            # bit-janitor-cli
           ];
         })
       ];
@@ -101,33 +101,33 @@ Register `nix-cleaner.overlays.default` once, then reference `nix-cleaner` or `n
 
 ```nix
 environment.systemPackages = [
-  nix-cleaner.packages.${pkgs.stdenv.hostPlatform.system}.nix-cleaner # or .default
+  bit-janitor.packages.${pkgs.stdenv.hostPlatform.system}.bit-janitor # or .default
   # Or for headless servers:
-  # nix-cleaner.packages.${pkgs.stdenv.hostPlatform.system}.nix-cleaner-cli # or .cli
+  # bit-janitor.packages.${pkgs.stdenv.hostPlatform.system}.bit-janitor-cli # or .cli
 ];
 ```
 
 ## Non-NixOS Linux Installation
 
-`nix-cleaner` works on Fedora, openSUSE Tumbleweed, Arch Linux, Ubuntu, Debian, and other Linux distributions (with or without standalone Nix / Home Manager installed).
+`bit-janitor` works on Fedora, openSUSE Tumbleweed, Arch Linux, Ubuntu, Debian, and other Linux distributions (with or without standalone Nix / Home Manager installed).
 
-> **Note on Flatpak:** Flatpak packages are intentionally not provided. `nix-cleaner` requires direct host access to `/nix/store`, `/nix/var/nix/profiles`, systemd journals, Docker/Podman sockets, host Polkit, and `$HOME` toolchain caches—punching holes across a Flatpak sandbox defeats sandboxing while breaking privilege escalation.
+> **Note on Flatpak:** Flatpak packages are intentionally not provided. `bit-janitor` requires direct host access to `/nix/store`, `/nix/var/nix/profiles`, systemd journals, Docker/Podman sockets, host Polkit, and `$HOME` toolchain caches—punching holes across a Flatpak sandbox defeats sandboxing while breaking privilege escalation.
 
 ### Option 1: GitHub Release Tarballs (`x86_64` & `aarch64`)
 
 Download the latest archive from GitHub Releases:
-- **GUI + CLI (`*-linux.tar.gz`, glibc `2.35+`):** Includes `nix-cleaner`, `nix-cleaner.desktop`, and `nix-cleaner.svg`:
+- **GUI + CLI (`*-linux.tar.gz`, glibc `2.35+`):** Includes `bit-janitor`, `bit-janitor.desktop`, and `bit-janitor.svg`:
   ```bash
-  tar -xzf nix-cleaner-v0.1.0-x86_64-linux.tar.gz
-  cd nix-cleaner-v0.1.0-x86_64-linux
-  install -Dm755 nix-cleaner ~/.local/bin/nix-cleaner
-  install -Dm644 nix-cleaner.desktop ~/.local/share/applications/nix-cleaner.desktop
-  install -Dm644 nix-cleaner.svg ~/.local/share/icons/hicolor/scalable/apps/nix-cleaner.svg
+  tar -xzf bit-janitor-v0.1.0-x86_64-linux.tar.gz
+  cd bit-janitor-v0.1.0-x86_64-linux
+  install -Dm755 bit-janitor ~/.local/bin/bit-janitor
+  install -Dm644 bit-janitor.desktop ~/.local/share/applications/bit-janitor.desktop
+  install -Dm644 bit-janitor.svg ~/.local/share/icons/hicolor/scalable/apps/bit-janitor.svg
   ```
 - **Headless CLI (`*-linux-musl.tar.gz`, statically linked):** Zero runtime dependencies; works on any Linux distro including Alpine and minimal servers:
   ```bash
-  tar -xzf nix-cleaner-cli-v0.1.0-x86_64-linux-musl.tar.gz
-  sudo install -Dm755 nix-cleaner-cli-v0.1.0-x86_64-linux-musl/nix-cleaner /usr/local/bin/nix-cleaner
+  tar -xzf bit-janitor-cli-v0.1.0-x86_64-linux-musl.tar.gz
+  sudo install -Dm755 bit-janitor-cli-v0.1.0-x86_64-linux-musl/bit-janitor /usr/local/bin/bit-janitor
   ```
 
 ### Option 2: Arch Linux (AUR Metadata)
@@ -138,14 +138,14 @@ Packaging definitions for Arch Linux (`x86_64` and `aarch64`) are provided in:
 
 ### Option 3: Fedora & openSUSE (RPM Spec for COPR / OBS)
 
-A portable cross-distro RPM spec targeting both Fedora COPR and openSUSE OBS is maintained in [packaging/rpm/nix-cleaner.spec](./packaging/rpm/nix-cleaner.spec):
+A portable cross-distro RPM spec targeting both Fedora COPR and openSUSE OBS is maintained in [packaging/rpm/bit-janitor.spec](./packaging/rpm/bit-janitor.spec):
 
 ```bash
 # Full GUI + CLI package
-rpmbuild -ba packaging/rpm/nix-cleaner.spec
+rpmbuild -ba packaging/rpm/bit-janitor.spec
 
-# Headless CLI package (`nix-cleaner-cli`)
-rpmbuild -ba --without gui packaging/rpm/nix-cleaner.spec
+# Headless CLI package (`bit-janitor-cli`)
+rpmbuild -ba --without gui packaging/rpm/bit-janitor.spec
 ```
 
 ### Option 4: Build from Source
@@ -162,46 +162,46 @@ Then build and install:
 ```bash
 # GUI + CLI
 cargo build --release --locked
-install -Dm755 target/release/nix-cleaner ~/.local/bin/nix-cleaner
-install -Dm644 assets/nix-cleaner.desktop ~/.local/share/applications/nix-cleaner.desktop
-install -Dm644 assets/nix-cleaner.svg ~/.local/share/icons/hicolor/scalable/apps/nix-cleaner.svg
+install -Dm755 target/release/bit-janitor ~/.local/bin/bit-janitor
+install -Dm644 assets/bit-janitor.desktop ~/.local/share/applications/bit-janitor.desktop
+install -Dm644 assets/bit-janitor.svg ~/.local/share/icons/hicolor/scalable/apps/bit-janitor.svg
 
 # Or headless CLI only (needs only a Rust toolchain)
 cargo build --release --locked --no-default-features
 ```
 
-> **Tiling WMs (Hyprland, Sway, i3):** Graphical `pkexec` prompts require a running Polkit authentication agent (e.g., `hyprpolkitagent`, `polkit-gnome`, `lxpolkit`). If no agent is running, use the CLI with `nix-cleaner clean --elevator sudo`.
+> **Tiling WMs (Hyprland, Sway, i3):** Graphical `pkexec` prompts require a running Polkit authentication agent (e.g., `hyprpolkitagent`, `polkit-gnome`, `lxpolkit`). If no agent is running, use the CLI with `bit-janitor clean --elevator sudo`.
 
 ## CLI Usage
 
 ```bash
 # Scan all categories
-nix-cleaner scan
+bit-janitor scan
 
 # Machine-readable JSON scan output
-nix-cleaner scan --json
+bit-janitor scan --json
 
 # Preview cleanup keeping the newest 3 generations or anything newer than 14 days
-nix-cleaner clean --dry-run --keep 3 --days 14
+bit-janitor clean --dry-run --keep 3 --days 14
 
 # Clean specific modules non-interactively
-nix-cleaner clean -m dev_caches -m trash --yes
+bit-janitor clean -m dev_caches -m trash --yes
 
 # Choose privilege escalation backend explicitly (default: auto)
-nix-cleaner clean --elevator sudo
-nix-cleaner clean --elevator pkexec
+bit-janitor clean --elevator sudo
+bit-janitor clean --elevator pkexec
 
 # Opt in to container volume pruning and store hard-link deduplication
-nix-cleaner clean --include-volumes --optimise-store
+bit-janitor clean --include-volumes --optimise-store
 ```
 
 ## Architecture
 
 See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-initial-architecture.md), and [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md):
 
-- `src/core/` (`nix_cleaner::core`) — Decoupled cleaning engine, `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 6 cleaner modules.
-- `src/cli/` (`nix_cleaner::cli`) — `clap` CLI and human/JSON formatters.
-- `src/gui/` (`nix_cleaner::gui`, feature `gui`) — Iced 0.14 dark-mode GUI with async `tokio` scanning/cleaning, category cards, item inspection views, confirmation modal, and collapsible execution log drawer.
+- `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 6 cleaner modules.
+- `src/cli/` (`bit_janitor::cli`) — `clap` CLI and human/JSON formatters.
+- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode GUI with async `tokio` scanning/cleaning, category cards, item inspection views, confirmation modal, and collapsible execution log drawer.
 
 ## Development
 

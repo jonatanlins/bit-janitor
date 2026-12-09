@@ -4,7 +4,7 @@ use thiserror::Error;
 /// Convenience result alias using [`CleanerError`].
 pub type Result<T> = std::result::Result<T, CleanerError>;
 
-/// Errors produced by the Nix Cleaner core engine and CLI.
+/// Errors produced by the BitJanitor core engine and CLI.
 #[derive(Debug, Error)]
 pub enum CleanerError {
     /// An I/O error occurred while accessing a specific filesystem path.

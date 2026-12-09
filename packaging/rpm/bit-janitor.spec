@@ -1,24 +1,24 @@
 # RPM spec targeting Fedora COPR and openSUSE OBS.
-# Default build produces the full GUI + CLI package (`nix-cleaner`).
-# Pass `--without gui` to build the headless server package (`nix-cleaner-cli`).
-# Pass `--with vendor` with Source1 (`nix-cleaner-%{version}-vendor.tar.xz`) for offline OBS/COPR builds.
+# Default build produces the full GUI + CLI package (`bit-janitor`).
+# Pass `--without gui` to build the headless server package (`bit-janitor-cli`).
+# Pass `--with vendor` with Source1 (`bit-janitor-%{version}-vendor.tar.xz`) for offline OBS/COPR builds.
 %bcond_without gui
 %bcond_with vendor
 
 %if %{with gui}
-Name:           nix-cleaner
+Name:           bit-janitor
 %else
-Name:           nix-cleaner-cli
+Name:           bit-janitor-cli
 %endif
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Nix-first disk-cleaning and maintenance application for NixOS and Linux
 
 License:        MIT
-URL:            https://github.com/jonatanlins/nix-cleaner
-Source0:        %{url}/archive/refs/tags/v%{version}/nix-cleaner-%{version}.tar.gz
+URL:            https://github.com/jonatanlins/bit-janitor
+Source0:        %{url}/archive/refs/tags/v%{version}/bit-janitor-%{version}.tar.gz
 %if %{with vendor}
-Source1:        nix-cleaner-%{version}-vendor.tar.xz
+Source1:        bit-janitor-%{version}-vendor.tar.xz
 %endif
 
 BuildRequires:  cargo
@@ -41,7 +41,7 @@ BuildRequires:  pkgconfig(xrandr)
 
 %if %{with gui}
 Requires:       hicolor-icon-theme
-Conflicts:      nix-cleaner-cli
+Conflicts:      bit-janitor-cli
 Recommends:     polkit
 Recommends:     sudo
 %if 0%{?suse_version}
@@ -54,19 +54,19 @@ Recommends:     libxkbcommon
 Recommends:     vulkan-loader
 %endif
 %else
-Conflicts:      nix-cleaner
+Conflicts:      bit-janitor
 Recommends:     sudo
 %endif
 
 %description
-Nix Cleaner is a Nix-first disk-cleaning and system maintenance utility written
+BitJanitor is a Nix-first disk-cleaning and system maintenance utility written
 in Rust for NixOS and general Linux distributions (Fedora, openSUSE, Arch,
 Ubuntu, and others). It inspects and cleans NixOS/Home Manager generations,
 orphan Nix GC roots, Docker/Podman artifacts, XDG/developer caches, systemd
 journals and stale temporary files, and user Trash.
 
 %prep
-%autosetup -n nix-cleaner-%{version}
+%autosetup -n bit-janitor-%{version}
 %if %{with vendor}
 tar -xf %{SOURCE1}
 mkdir -p .cargo
@@ -101,7 +101,7 @@ cargo test --frozen
 %else
 cargo test --locked
 %endif
-desktop-file-validate assets/nix-cleaner.desktop
+desktop-file-validate assets/bit-janitor.desktop
 %else
 %if %{with vendor}
 cargo test --frozen --no-default-features
@@ -111,19 +111,19 @@ cargo test --locked --no-default-features
 %endif
 
 %install
-install -Dm755 target/release/nix-cleaner %{buildroot}%{_bindir}/nix-cleaner
+install -Dm755 target/release/bit-janitor %{buildroot}%{_bindir}/bit-janitor
 %if %{with gui}
-install -Dm644 assets/nix-cleaner.desktop %{buildroot}%{_datadir}/applications/nix-cleaner.desktop
-install -Dm644 assets/nix-cleaner.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/nix-cleaner.svg
+install -Dm644 assets/bit-janitor.desktop %{buildroot}%{_datadir}/applications/bit-janitor.desktop
+install -Dm644 assets/bit-janitor.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/bit-janitor.svg
 %endif
 
 %files
 %license LICENSE
 %doc README.md
-%{_bindir}/nix-cleaner
+%{_bindir}/bit-janitor
 %if %{with gui}
-%{_datadir}/applications/nix-cleaner.desktop
-%{_datadir}/icons/hicolor/scalable/apps/nix-cleaner.svg
+%{_datadir}/applications/bit-janitor.desktop
+%{_datadir}/icons/hicolor/scalable/apps/bit-janitor.svg
 %endif
 
 %changelog

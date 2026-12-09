@@ -11,10 +11,10 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Nix Cleaner — Nix-first disk-cleaning and maintenance application for NixOS and Linux.
+/// BitJanitor — Nix-first disk-cleaning and maintenance application for NixOS and Linux.
 #[derive(Debug, Parser)]
 #[command(
-    name = "nix-cleaner",
+    name = "bit-janitor",
     version,
     about = "Nix-first disk-cleaning and maintenance application for NixOS and Linux"
 )]
@@ -23,7 +23,7 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
-/// Supported privilege escalation backends for `nix-cleaner clean`.
+/// Supported privilege escalation backends for `bit-janitor clean`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ElevatorArg {
     /// Automatically pick `root`, `pkexec` (desktop sessions), or `sudo` (headless/missing `pkexec`).
@@ -54,7 +54,7 @@ pub enum Commands {
     Clean(CleanArgs),
 }
 
-/// Arguments for `nix-cleaner scan`.
+/// Arguments for `bit-janitor scan`.
 #[derive(Debug, Args, Clone)]
 pub struct ScanArgs {
     /// Emit machine-readable JSON output.
@@ -86,7 +86,7 @@ pub struct ScanArgs {
     pub tmp_days: u64,
 }
 
-/// Arguments for `nix-cleaner clean`.
+/// Arguments for `bit-janitor clean`.
 #[derive(Debug, Args, Clone)]
 pub struct CleanArgs {
     /// Preview actions without modifying disk state or escalating privileges.
@@ -271,7 +271,7 @@ pub fn run(command: Commands) -> Result<()> {
             let has_errors = reports.iter().any(|r| !r.errors.is_empty());
             if has_errors {
                 return Err(CleanerError::CommandFailed {
-                    program: "nix-cleaner".to_string(),
+                    program: "bit-janitor".to_string(),
                     args: vec!["clean".to_string()],
                     status: Some(1),
                     stderr: "one or more clean actions failed".to_string(),
@@ -289,14 +289,14 @@ mod tests {
 
     #[test]
     fn parses_no_subcommand_for_gui_launch() {
-        let cli = Cli::try_parse_from(["nix-cleaner"]).expect("parse empty");
+        let cli = Cli::try_parse_from(["bit-janitor"]).expect("parse empty");
         assert!(cli.command.is_none());
     }
 
     #[test]
     fn parses_scan_and_clean_flags() {
         let scan = Cli::try_parse_from([
-            "nix-cleaner",
+            "bit-janitor",
             "scan",
             "--json",
             "--keep",
@@ -321,7 +321,7 @@ mod tests {
         }
 
         let clean = Cli::try_parse_from([
-            "nix-cleaner",
+            "bit-janitor",
             "clean",
             "--dry-run",
             "--keep",
@@ -349,7 +349,7 @@ mod tests {
             ("pkexec", ElevatorArg::Pkexec),
             ("sudo", ElevatorArg::Sudo),
         ] {
-            let parsed = Cli::try_parse_from(["nix-cleaner", "clean", "--elevator", flag])
+            let parsed = Cli::try_parse_from(["bit-janitor", "clean", "--elevator", flag])
                 .expect("parse --elevator");
             match parsed.command {
                 Some(Commands::Clean(c)) => assert_eq!(c.elevator, expected),

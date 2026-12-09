@@ -94,7 +94,7 @@ impl App {
             dry_run_mode: false,
             show_confirm_modal: false,
             show_log_drawer: false,
-            execution_logs: vec!["Nix Cleaner ready. Starting initial smart scan...".to_string()],
+            execution_logs: vec!["BitJanitor ready. Starting initial smart scan...".to_string()],
             last_clean_summary: None,
             status_message: "Scanning system...".to_string(),
         };
@@ -102,7 +102,7 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        "Nix Cleaner".to_string()
+        "BitJanitor".to_string()
     }
 
     pub fn theme(&self) -> Theme {

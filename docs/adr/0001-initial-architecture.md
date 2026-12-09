@@ -5,14 +5,14 @@
 
 ## Context
 
-`nix-cleaner` started from a monorepo template (`apps/`, `packages/`) designed for multi-service repositories. However, `nix-cleaner` is a single native desktop/CLI utility written 100% in Rust for NixOS, distributing a unified binary that operates either as a graphical Iced application (when launched without arguments from a `.desktop` entry) or as a CLI tool (when invoked with subcommands/flags), plus a headless CLI build for servers.
+`bit-janitor` started from a monorepo template (`apps/`, `packages/`) designed for multi-service repositories. However, `bit-janitor` is a single native desktop/CLI utility written 100% in Rust for NixOS, distributing a unified binary that operates either as a graphical Iced application (when launched without arguments from a `.desktop` entry) or as a CLI tool (when invoked with subcommands/flags), plus a headless CLI build for servers.
 
 We also need strict security and system-safety invariants because the tool interacts with NixOS system profiles, `/nix/store`, containers, developer caches, and systemd journals.
 
 ## Decision
 
 1. **Single Cargo Crate at Repository Root:**
-   - Adopt a single Cargo crate (`nix-cleaner`) with `Cargo.toml`, `Cargo.lock`, `flake.nix`, and `flake.lock` at the repository root, superseding the unused `apps/` and `packages/` monorepo template directories.
+   - Adopt a single Cargo crate (`bit-janitor`) with `Cargo.toml`, `Cargo.lock`, `flake.nix`, and `flake.lock` at the repository root, superseding the unused `apps/` and `packages/` monorepo template directories.
    - Enforce clean internal module boundaries inside `src/`:
      - `src/core/` (re-exported via `src/lib.rs`): Pure core engine with zero dependencies on `clap`, `iced`, or `tokio`.
      - `src/cli/`: `clap`-based CLI frontend consuming `core`.
@@ -36,7 +36,7 @@ We also need strict security and system-safety invariants because the tool inter
 
 ## Alternatives Considered
 
-- **Cargo workspace under `apps/` and `packages/`:** Adds boilerplate (`nix-cleaner-core`, `nix-cleaner-cli`, `nix-cleaner-gui` workspace crates) when a single crate with feature flags (`gui`) and module boundaries achieves identical decoupling with simpler packaging in `rustPlatform.buildRustPackage`.
+- **Cargo workspace under `apps/` and `packages/`:** Adds boilerplate (`bit-janitor-core`, `bit-janitor-cli`, `bit-janitor-gui` workspace crates) when a single crate with feature flags (`gui`) and module boundaries achieves identical decoupling with simpler packaging in `rustPlatform.buildRustPackage`.
 - **Running the entire application as root via `pkexec`:** Rejected because running GUI toolkits (Iced/Wayland/X11) as root widens the attack surface and breaks user Wayland/XDG sessions.
 
 ## Consequences

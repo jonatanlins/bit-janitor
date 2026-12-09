@@ -1,10 +1,10 @@
 # Maintainer: Jonatan Lins <https://github.com/jonatanlins>
-pkgname=nix-cleaner-cli
+pkgname=bit-janitor-cli
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Headless CLI for Nix Cleaner — Nix-first disk-cleaning and maintenance for NixOS and Linux"
+pkgdesc="Headless CLI for BitJanitor — Nix-first disk-cleaning and maintenance for NixOS and Linux"
 arch=('x86_64' 'aarch64')
-url="https://github.com/jonatanlins/nix-cleaner"
+url="https://github.com/jonatanlins/bit-janitor"
 license=('MIT')
 depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
@@ -15,32 +15,32 @@ optdepends=(
   'podman: Podman image, container, build cache, and volume cleanup'
   'nix: Nix store garbage collection, optimisation, and Home Manager generations'
 )
-conflicts=('nix-cleaner')
+conflicts=('bit-janitor')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
-  cd "nix-cleaner-${pkgver}"
+  cd "bit-janitor-${pkgver}"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   cargo fetch --locked --target "$(rustc --print host-tuple)"
 }
 
 build() {
-  cd "nix-cleaner-${pkgver}"
+  cd "bit-janitor-${pkgver}"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release --no-default-features
 }
 
 check() {
-  cd "nix-cleaner-${pkgver}"
+  cd "bit-janitor-${pkgver}"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR=target
   cargo test --frozen --no-default-features
 }
 
 package() {
-  cd "nix-cleaner-${pkgver}"
-  install -Dm755 "target/release/nix-cleaner" "${pkgdir}/usr/bin/nix-cleaner"
+  cd "bit-janitor-${pkgver}"
+  install -Dm755 "target/release/bit-janitor" "${pkgdir}/usr/bin/bit-janitor"
   install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

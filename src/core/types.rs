@@ -360,7 +360,7 @@ impl CleanContext {
     }
 }
 
-/// Trait implemented by every Nix Cleaner plugin module.
+/// Trait implemented by every BitJanitor plugin module.
 pub trait CleanerModule: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;

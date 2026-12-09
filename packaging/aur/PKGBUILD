@@ -1,10 +1,10 @@
 # Maintainer: Jonatan Lins <https://github.com/jonatanlins>
-pkgname=nix-cleaner
+pkgname=bit-janitor
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Nix-first disk-cleaning and maintenance application for NixOS and Linux"
 arch=('x86_64' 'aarch64')
-url="https://github.com/jonatanlins/nix-cleaner"
+url="https://github.com/jonatanlins/bit-janitor"
 license=('MIT')
 depends=(
   'expat'
@@ -31,8 +31,8 @@ optdepends=(
   'podman: Podman image, container, build cache, and volume cleanup'
   'nix: Nix store garbage collection, optimisation, and Home Manager generations'
 )
-provides=('nix-cleaner-cli')
-conflicts=('nix-cleaner-cli')
+provides=('bit-janitor-cli')
+conflicts=('bit-janitor-cli')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
@@ -58,8 +58,8 @@ check() {
 
 package() {
   cd "${pkgname}-${pkgver}"
-  install -Dm755 "target/release/nix-cleaner" "${pkgdir}/usr/bin/nix-cleaner"
-  install -Dm644 "assets/nix-cleaner.desktop" "${pkgdir}/usr/share/applications/nix-cleaner.desktop"
-  install -Dm644 "assets/nix-cleaner.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/nix-cleaner.svg"
+  install -Dm755 "target/release/bit-janitor" "${pkgdir}/usr/bin/bit-janitor"
+  install -Dm644 "assets/bit-janitor.desktop" "${pkgdir}/usr/share/applications/bit-janitor.desktop"
+  install -Dm644 "assets/bit-janitor.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/bit-janitor.svg"
   install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

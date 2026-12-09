@@ -1,7 +1,7 @@
-use nix_cleaner::core::Engine;
-use nix_cleaner::core::command::{CommandOutput, MockCommandRunner};
-use nix_cleaner::core::error::CleanerError;
-use nix_cleaner::core::types::{
+use bit_janitor::core::Engine;
+use bit_janitor::core::command::{CommandOutput, MockCommandRunner};
+use bit_janitor::core::error::CleanerError;
+use bit_janitor::core::types::{
     ActionStatus, CleanContext, RetentionPolicy, RiskLevel, ScanContext,
 };
 use std::fs::{self, File};
@@ -666,7 +666,7 @@ fn missing_pkexec_produces_clear_diagnostic_and_preserves_unprivileged_results()
                     backend: "pkexec".to_string(),
                     reason: "pkexec is not installed".to_string(),
                     hint: Some(
-                        "Install polkit or run from a terminal with `nix-cleaner clean --elevator sudo`."
+                        "Install polkit or run from a terminal with `bit-janitor clean --elevator sudo`."
                             .to_string(),
                     ),
                 })

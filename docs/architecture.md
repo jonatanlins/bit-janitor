@@ -4,18 +4,18 @@
 
 ## Overview
 
-`nix-cleaner` is a single-crate Rust application (see [ADR-0001](./adr/0001-initial-architecture.md) and [ADR-0002](./adr/0002-cross-distro-linux-and-privilege-escalation.md)) providing both an Iced desktop GUI and a `clap` CLI for Nix-first disk cleaning and maintenance on NixOS and general Linux distributions (Fedora, openSUSE Tumbleweed, Arch Linux, Ubuntu, etc.).
+`bit-janitor` is a single-crate Rust application (see [ADR-0001](./adr/0001-initial-architecture.md) and [ADR-0002](./adr/0002-cross-distro-linux-and-privilege-escalation.md)) providing both an Iced desktop GUI and a `clap` CLI for Nix-first disk cleaning and maintenance on NixOS and general Linux distributions (Fedora, openSUSE Tumbleweed, Arch Linux, Ubuntu, etc.).
 
 ## Module Boundaries
 
-- **`src/core/` (`nix_cleaner::core`)** — Pure domain engine, completely decoupled from `clap`, `iced`, and `tokio`:
+- **`src/core/` (`bit_janitor::core`)** — Pure domain engine, completely decoupled from `clap`, `iced`, and `tokio`:
   - `types.rs` / `error.rs`: `CleanerModule` trait, `ScanContext` (resolves `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `$CARGO_HOME`, `$GOPATH`, `$GOCACHE`, and `$NPM_CONFIG_CACHE` / `$npm_config_cache` with safe fallbacks), `CleanContext`, `ScanReport`, `CleanReport`, `CleanerError` (including `PrivilegeEscalationFailed`).
   - `command.rs`: `CommandRunner` trait, `SystemCommandRunner` (`LC_ALL=C`, `PrivilegeEscalator` policy, `classify_pkexec_failure`, `resolve_nix_bin` checking `PATH` plus standard Nix profile bin dirs), `MockCommandRunner`.
   - `safety.rs` / `sys.rs` / `format.rs`: Direct-delete path guards (`assert_safe_direct_delete`, `assert_safe_user_clean_dir` protecting `/nix/store`, `/nix/var/nix/profiles`, system roots, `/root`, and `$HOME`), `libc` `geteuid`/`isatty`/`statvfs` wrappers, human byte formatting/parsing.
   - `modules/`: 6 independent `CleanerModule` implementations (`generations`, `nix_store`, `containers`, `dev_caches`, `system_temp`, `trash`). `generations` and `nix_store` detect Nix / profile presence and report `available: false` with a clear `unavailable_reason` on non-Nix hosts, while supporting standalone Nix and Home Manager (including `--extra-experimental-features nix-command` and multi-user `nix-daemon` socket diagnostics).
   - `Engine`: Coordinates `scan_all` and `clean_all`, batching privileged commands across modules into one elevated call.
-- **`src/cli/` (`nix_cleaner::cli`)** — `clap` command parsing (including `--elevator <auto|pkexec|sudo>`), interactive confirmation, human-readable summary tables (`— N/A` for unavailable modules), and `--json` output.
-- **`src/gui/` (`nix_cleaner::gui`, feature `gui`)** — Iced 0.14 dark-mode UI running async scan/clean tasks on `tokio::task::spawn_blocking`, with sidebar navigation, overview dashboard, per-category detail views, confirmation modal, and collapsible execution log drawer.
+- **`src/cli/` (`bit_janitor::cli`)** — `clap` command parsing (including `--elevator <auto|pkexec|sudo>`), interactive confirmation, human-readable summary tables (`— N/A` for unavailable modules), and `--json` output.
+- **`src/gui/` (`bit_janitor::gui`, feature `gui`)** — Iced 0.14 dark-mode UI running async scan/clean tasks on `tokio::task::spawn_blocking`, with sidebar navigation, overview dashboard, per-category detail views, confirmation modal, and collapsible execution log drawer.
 - **`src/main.rs`** — Entrypoint dispatching to CLI when subcommands/flags are given, or launching the Iced GUI when invoked with no arguments (refusing to launch GUI as root).
 
 ## Safety & Privilege Escalation Flow
@@ -29,15 +29,15 @@
 ## Packaging (`flake.nix`, `.github/workflows/release.yml`, `packaging/`)
 
 - **Nix Flake (`flake.nix`):**
-  - `packages.default` / `packages.nix-cleaner`: Full binary (`gui` + CLI), desktop entry, SVG icon, and `LD_LIBRARY_PATH` wrapper for Wayland/X11/OpenGL/Vulkan.
-  - `packages.cli` / `packages.nix-cleaner-cli`: Headless CLI binary built with `--no-default-features`.
-  - `overlays.default` / `overlays.nix-cleaner`: Adds `nix-cleaner` and `nix-cleaner-cli` to `pkgs`.
-  - `nixosModules.default` / `nixosModules.nix-cleaner`: Declares `programs.nix-cleaner.{enable, headless, package}` and defaults `security.polkit.enable = true` for GUI installs.
+  - `packages.default` / `packages.bit-janitor`: Full binary (`gui` + CLI), desktop entry, SVG icon, and `LD_LIBRARY_PATH` wrapper for Wayland/X11/OpenGL/Vulkan.
+  - `packages.cli` / `packages.bit-janitor-cli`: Headless CLI binary built with `--no-default-features`.
+  - `overlays.default` / `overlays.bit-janitor`: Adds `bit-janitor` and `bit-janitor-cli` to `pkgs`.
+  - `nixosModules.default` / `nixosModules.bit-janitor`: Declares `programs.bit-janitor.{enable, headless, package}` and defaults `security.polkit.enable = true` for GUI installs.
   - `devShells.default`: Rust toolchain, `rust-analyzer`, `clippy`, `rustfmt`, `cargo-nextest`, and GUI build/runtime libraries.
   - `checks`: `fmt`, `clippy`, `flake-outputs`, `default`, and `cli`.
 - **Non-NixOS Linux Releases & Packaging:**
-  - `assets/nix-cleaner.desktop` + `assets/nix-cleaner.svg`: Shared Freedesktop desktop entry and icon.
+  - `assets/bit-janitor.desktop` + `assets/bit-janitor.svg`: Shared Freedesktop desktop entry and icon.
   - `.github/workflows/release.yml`: Multi-arch (`x86_64`, `aarch64`) GUI+CLI tarballs built on `ubuntu-22.04` / `ubuntu-22.04-arm` (glibc `<= 2.35` checked) and 100% static headless CLI tarballs (`*-linux-musl`).
-  - `packaging/aur/`: Arch Linux AUR `PKGBUILD`s for `nix-cleaner` and `nix-cleaner-cli`.
-  - `packaging/rpm/nix-cleaner.spec`: Portable RPM spec for Fedora COPR and openSUSE OBS (`--without gui` for `nix-cleaner-cli`).
+  - `packaging/aur/`: Arch Linux AUR `PKGBUILD`s for `bit-janitor` and `bit-janitor-cli`.
+  - `packaging/rpm/bit-janitor.spec`: Portable RPM spec for Fedora COPR and openSUSE OBS (`--without gui` for `bit-janitor-cli`).
   - **No Flatpak:** Flatpak is intentionally avoided because host `/nix/store`, journald, container sockets, Polkit, and `$HOME` toolchain caches require unrestricted host access incompatible with Flatpak sandboxing.

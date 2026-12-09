@@ -1,6 +1,6 @@
-# Contributing to Nix Cleaner
+# Contributing to BitJanitor
 
-Thank you for helping improve `nix-cleaner`!
+Thank you for helping improve `bit-janitor`!
 
 ## Development Environment
 

@@ -1,5 +1,5 @@
 {
-  description = "Nix Cleaner — Nix-first disk-cleaning and maintenance application for NixOS and Linux";
+  description = "BitJanitor — Nix-first disk-cleaning and maintenance application for NixOS and Linux";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -51,12 +51,12 @@
           guiRuntimeLibs = mkGuiRuntimeLibs pkgs;
 
           desktopItem = pkgs.makeDesktopItem {
-            name = "nix-cleaner";
-            desktopName = "Nix Cleaner";
+            name = "bit-janitor";
+            desktopName = "BitJanitor";
             genericName = "Linux & Nix Disk Cleaner";
             comment = "Nix-first disk-cleaning and maintenance application for NixOS and Linux";
-            exec = "nix-cleaner";
-            icon = "nix-cleaner";
+            exec = "bit-janitor";
+            icon = "bit-janitor";
             terminal = false;
             categories = [
               "System"
@@ -70,11 +70,11 @@
               "garbage"
               "disk"
             ];
-            startupWMClass = "nix-cleaner";
+            startupWMClass = "bit-janitor";
           };
 
-          nix-cleaner = pkgs.rustPlatform.buildRustPackage {
-            pname = "nix-cleaner";
+          bit-janitor = pkgs.rustPlatform.buildRustPackage {
+            pname = "bit-janitor";
             version = "0.1.0";
             src = cleanSrc;
 
@@ -92,23 +92,23 @@
             desktopItems = [ desktopItem ];
 
             postInstall = ''
-              install -Dm644 ${./assets/nix-cleaner.svg} \
-                "$out/share/icons/hicolor/scalable/apps/nix-cleaner.svg"
-              wrapProgram "$out/bin/nix-cleaner" \
+              install -Dm644 ${./assets/bit-janitor.svg} \
+                "$out/share/icons/hicolor/scalable/apps/bit-janitor.svg"
+              wrapProgram "$out/bin/bit-janitor" \
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath guiRuntimeLibs}"
             '';
 
             meta = with lib; {
               description = "Nix-first disk-cleaning and maintenance application for NixOS and Linux";
-              homepage = "https://github.com/jonatanlins/nix-cleaner";
+              homepage = "https://github.com/jonatanlins/bit-janitor";
               license = licenses.mit;
-              mainProgram = "nix-cleaner";
+              mainProgram = "bit-janitor";
               platforms = platforms.linux;
             };
           };
 
-          nix-cleaner-cli = pkgs.rustPlatform.buildRustPackage {
-            pname = "nix-cleaner-cli";
+          bit-janitor-cli = pkgs.rustPlatform.buildRustPackage {
+            pname = "bit-janitor-cli";
             version = "0.1.0";
             src = cleanSrc;
 
@@ -119,56 +119,56 @@
             buildNoDefaultFeatures = true;
 
             meta = with lib; {
-              description = "Headless CLI for Nix Cleaner";
-              homepage = "https://github.com/jonatanlins/nix-cleaner";
+              description = "Headless CLI for BitJanitor";
+              homepage = "https://github.com/jonatanlins/bit-janitor";
               license = licenses.mit;
-              mainProgram = "nix-cleaner";
+              mainProgram = "bit-janitor";
               platforms = platforms.linux;
             };
           };
         in
         {
-          inherit nix-cleaner nix-cleaner-cli;
-          default = nix-cleaner;
-          cli = nix-cleaner-cli;
+          inherit bit-janitor bit-janitor-cli;
+          default = bit-janitor;
+          cli = bit-janitor-cli;
         });
 
       apps = forAllSystems (system: {
         default = {
           type = "app";
-          program = "${self.packages.${system}.default}/bin/nix-cleaner";
+          program = "${self.packages.${system}.default}/bin/bit-janitor";
         };
-        nix-cleaner = {
+        bit-janitor = {
           type = "app";
-          program = "${self.packages.${system}.nix-cleaner}/bin/nix-cleaner";
+          program = "${self.packages.${system}.bit-janitor}/bin/bit-janitor";
         };
         cli = {
           type = "app";
-          program = "${self.packages.${system}.cli}/bin/nix-cleaner";
+          program = "${self.packages.${system}.cli}/bin/bit-janitor";
         };
-        nix-cleaner-cli = {
+        bit-janitor-cli = {
           type = "app";
-          program = "${self.packages.${system}.nix-cleaner-cli}/bin/nix-cleaner";
+          program = "${self.packages.${system}.bit-janitor-cli}/bin/bit-janitor";
         };
       });
 
       overlays = rec {
-        nix-cleaner = _final: prev: {
-          nix-cleaner = self.packages.${prev.stdenv.hostPlatform.system}.nix-cleaner;
-          nix-cleaner-cli = self.packages.${prev.stdenv.hostPlatform.system}.nix-cleaner-cli;
+        bit-janitor = _final: prev: {
+          bit-janitor = self.packages.${prev.stdenv.hostPlatform.system}.bit-janitor;
+          bit-janitor-cli = self.packages.${prev.stdenv.hostPlatform.system}.bit-janitor-cli;
         };
-        default = nix-cleaner;
+        default = bit-janitor;
       };
 
       nixosModules = rec {
-        nix-cleaner = { config, lib, pkgs, ... }:
+        bit-janitor = { config, lib, pkgs, ... }:
           let
-            cfg = config.programs.nix-cleaner;
+            cfg = config.programs.bit-janitor;
             system = pkgs.stdenv.hostPlatform.system;
           in
           {
-            options.programs.nix-cleaner = {
-              enable = lib.mkEnableOption "Nix Cleaner, a disk-cleaning and maintenance application for NixOS";
+            options.programs.bit-janitor = {
+              enable = lib.mkEnableOption "BitJanitor, a disk-cleaning and maintenance application for NixOS";
 
               headless = lib.mkOption {
                 type = lib.types.bool;
@@ -180,13 +180,13 @@
                 type = lib.types.package;
                 default =
                   if cfg.headless
-                  then self.packages.${system}.nix-cleaner-cli
-                  else self.packages.${system}.nix-cleaner;
+                  then self.packages.${system}.bit-janitor-cli
+                  else self.packages.${system}.bit-janitor;
                 defaultText = lib.literalExpression ''
-                  nix-cleaner.packages.''${pkgs.stdenv.hostPlatform.system}.nix-cleaner
-                  # or .nix-cleaner-cli when programs.nix-cleaner.headless = true
+                  bit-janitor.packages.''${pkgs.stdenv.hostPlatform.system}.bit-janitor
+                  # or .bit-janitor-cli when programs.bit-janitor.headless = true
                 '';
-                description = "The nix-cleaner package to install.";
+                description = "The bit-janitor package to install.";
               };
             };
 
@@ -195,7 +195,7 @@
               security.polkit.enable = lib.mkIf (!cfg.headless) (lib.mkDefault true);
             };
           };
-        default = nix-cleaner;
+        default = bit-janitor;
       };
 
       devShells = forAllSystems (system:
@@ -233,7 +233,7 @@
           default = self.packages.${system}.default;
           cli = self.packages.${system}.cli;
 
-          fmt = pkgs.runCommand "nix-cleaner-fmt"
+          fmt = pkgs.runCommand "bit-janitor-fmt"
             {
               nativeBuildInputs = [ pkgs.rustfmt ];
             }
@@ -247,7 +247,7 @@
             '';
 
           clippy = pkgs.rustPlatform.buildRustPackage {
-            pname = "nix-cleaner-clippy";
+            pname = "bit-janitor-clippy";
             version = "0.1.0";
             src = cleanSrc;
 
@@ -294,43 +294,43 @@
                 lib.any (p: (p.drvPath or null) == pkg.drvPath) cfg.config.environment.systemPackages;
 
               guiNixos = evalNixos {
-                programs.nix-cleaner.enable = true;
+                programs.bit-janitor.enable = true;
               };
               cliNixos = evalNixos {
-                programs.nix-cleaner = {
+                programs.bit-janitor = {
                   enable = true;
                   headless = true;
                 };
               };
               cliWithDePolkitNixos = evalNixos {
-                programs.nix-cleaner = {
+                programs.bit-janitor = {
                   enable = true;
                   headless = true;
                 };
                 security.polkit.enable = lib.mkDefault true;
               };
               overridePolkitNixos = evalNixos {
-                programs.nix-cleaner.enable = true;
+                programs.bit-janitor.enable = true;
                 security.polkit.enable = false;
               };
               disabledNixos = evalNixos {
-                programs.nix-cleaner.enable = false;
+                programs.bit-janitor.enable = false;
               };
             in
-            assert extendedPkgs.nix-cleaner.drvPath == self.packages.${system}.nix-cleaner.drvPath;
-            assert extendedPkgs.nix-cleaner-cli.drvPath == self.packages.${system}.nix-cleaner-cli.drvPath;
-            assert hasPkg guiNixos self.packages.${system}.nix-cleaner;
-            assert !(hasPkg guiNixos self.packages.${system}.nix-cleaner-cli);
+            assert extendedPkgs.bit-janitor.drvPath == self.packages.${system}.bit-janitor.drvPath;
+            assert extendedPkgs.bit-janitor-cli.drvPath == self.packages.${system}.bit-janitor-cli.drvPath;
+            assert hasPkg guiNixos self.packages.${system}.bit-janitor;
+            assert !(hasPkg guiNixos self.packages.${system}.bit-janitor-cli);
             assert guiNixos.config.security.polkit.enable == true;
-            assert hasPkg cliNixos self.packages.${system}.nix-cleaner-cli;
-            assert !(hasPkg cliNixos self.packages.${system}.nix-cleaner);
+            assert hasPkg cliNixos self.packages.${system}.bit-janitor-cli;
+            assert !(hasPkg cliNixos self.packages.${system}.bit-janitor);
             assert cliNixos.config.security.polkit.enable == false;
             assert cliWithDePolkitNixos.config.security.polkit.enable == true;
             assert overridePolkitNixos.config.security.polkit.enable == false;
-            assert !(hasPkg disabledNixos self.packages.${system}.nix-cleaner);
-            assert !(hasPkg disabledNixos self.packages.${system}.nix-cleaner-cli);
+            assert !(hasPkg disabledNixos self.packages.${system}.bit-janitor);
+            assert !(hasPkg disabledNixos self.packages.${system}.bit-janitor-cli);
             assert disabledNixos.config.security.polkit.enable == false;
-            pkgs.runCommand "nix-cleaner-flake-outputs" { } ''
+            pkgs.runCommand "bit-janitor-flake-outputs" { } ''
               touch "$out"
             '';
         });

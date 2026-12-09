@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**Nix Cleaner (`nix-cleaner`)** is an open-source (MIT) Nix-first disk-cleaning and maintenance application for NixOS and Linux, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
+**BitJanitor (`bit-janitor`)** is an open-source (MIT) Nix-first disk-cleaning and maintenance application for NixOS and Linux, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
 
 - **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md); cross-distro extensions in [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md)) with strict internal module boundaries:
   - `src/core/` — Core cleaning engine (`CleanerModule`, `CommandRunner`, safety guards, 6 cleaner modules), decoupled from UI and CLI.
