@@ -10,6 +10,7 @@ use crate::core::command::CommandSpec;
 use crate::core::error::{CleanerError, Result};
 use crate::core::modules::{
     ContainersModule, DevCachesModule, GenerationsModule, NixStoreModule, SystemTempModule,
+    TrashModule,
 };
 use crate::core::types::{
     ActionStatus, CleanContext, CleanReport, CleanerModule, PrivilegedTask, ScanContext, ScanReport,
@@ -29,7 +30,7 @@ impl Default for Engine {
 }
 
 impl Engine {
-    /// Creates an [`Engine`] preloaded with all 5 built-in NixOS cleaner modules.
+    /// Creates an [`Engine`] preloaded with all 6 built-in NixOS cleaner modules.
     pub fn default_modules() -> Self {
         Self {
             modules: vec![
@@ -38,6 +39,7 @@ impl Engine {
                 Box::new(ContainersModule::new()),
                 Box::new(DevCachesModule::new()),
                 Box::new(SystemTempModule::new()),
+                Box::new(TrashModule::new()),
             ],
         }
     }
@@ -245,6 +247,8 @@ mod tests {
         let mut scan_ctx = ScanContext {
             runner,
             home_dir: dir.path().to_path_buf(),
+            xdg_cache_home: dir.path().join(".cache"),
+            xdg_data_home: dir.path().join(".local/share"),
             system_profiles_dir: sys_dir,
             hm_profiles_dir: dir.path().join("hm"),
             legacy_hm_profiles_dir: None,

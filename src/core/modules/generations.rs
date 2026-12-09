@@ -698,6 +698,8 @@ mod tests {
         let ctx = ScanContext {
             runner,
             home_dir: dir.path().to_path_buf(),
+            xdg_cache_home: dir.path().join(".cache"),
+            xdg_data_home: dir.path().join(".local/share"),
             system_profiles_dir: sys_dir,
             hm_profiles_dir: dir.path().join("hm"),
             legacy_hm_profiles_dir: None,

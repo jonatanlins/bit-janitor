@@ -5,7 +5,7 @@
 **Nix Cleaner (`nix-cleaner`)** is an open-source (MIT) disk-cleaning and maintenance application specialized for NixOS, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
 
 - **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md)) with strict internal module boundaries:
-  - `src/core/` — Core cleaning engine (`CleanerModule`, `CommandRunner`, safety guards, 5 cleaner modules), decoupled from UI and CLI.
+  - `src/core/` — Core cleaning engine (`CleanerModule`, `CommandRunner`, safety guards, 6 cleaner modules), decoupled from UI and CLI.
   - `src/cli/` — `clap` CLI frontend and JSON/human output formatters.
   - `src/gui/` — Iced 0.14 GUI frontend gated behind the `gui` Cargo feature (`default = ["gui"]`).
   - `tests/` — End-to-end integration tests using `tempfile` and `MockCommandRunner`.

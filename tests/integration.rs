@@ -61,15 +61,29 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     fs::create_dir_all(too_deep_gc_root.parent().unwrap()).unwrap();
     symlink("/nix/store/2222-too-deep", &too_deep_gc_root).unwrap();
 
-    // Dev caches + protected .cargo/bin
+    // Dev caches + protected .cargo/bin & .yarn/bin
     let nix_cache_file = home.join(".cache/nix/eval-cache.sqlite");
     let thumb_file = home.join(".cache/thumbnails/normal/thumb.png");
+    let yarn_classic_pkg = home.join(".cache/yarn/v6/lodash.tgz");
+    let yarn_berry_pkg = home.join(".yarn/berry/cache/react.zip");
+    let yarn_bin_keep = home.join(".yarn/bin/keep-yarn-bin");
     let cargo_crate = home.join(".cargo/registry/cache/serde.crate");
     let cargo_bin_keep = home.join(".cargo/bin/keep-me");
     write_sized_file(&nix_cache_file, 2048);
     write_sized_file(&thumb_file, 1024);
+    write_sized_file(&yarn_classic_pkg, 1536);
+    write_sized_file(&yarn_berry_pkg, 2560);
+    write_sized_file(&yarn_bin_keep, 128);
     write_sized_file(&cargo_crate, 4096);
     write_sized_file(&cargo_bin_keep, 128);
+
+    // User Trash
+    let trash_file = home.join(".local/share/Trash/files/old-archive.tar");
+    let trash_info = home.join(".local/share/Trash/info/old-archive.tar.trashinfo");
+    let trash_dirsizes = home.join(".local/share/Trash/directorysizes");
+    write_sized_file(&trash_file, 3072);
+    write_sized_file(&trash_info, 96);
+    write_sized_file(&trash_dirsizes, 48);
 
     // Temp files (stale, fresh, hidden)
     let stale_tmp = tmp_dir.join("stale-file.txt");
@@ -161,6 +175,8 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     let scan_ctx = ScanContext {
         runner: runner.clone(),
         home_dir: home.clone(),
+        xdg_cache_home: home.join(".cache"),
+        xdg_data_home: home.join(".local/share"),
         system_profiles_dir: sys_profiles.clone(),
         hm_profiles_dir: hm_profiles.clone(),
         legacy_hm_profiles_dir: None,
@@ -178,9 +194,9 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
 
     let engine = Engine::default_modules();
 
-    // 1. Scan all 5 modules
+    // 1. Scan all 6 modules
     let scan_reports = engine.scan_all(&scan_ctx, None).expect("scan_all");
-    assert_eq!(scan_reports.len(), 5);
+    assert_eq!(scan_reports.len(), 6);
 
     let gen_report = scan_reports
         .iter()
@@ -223,6 +239,30 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     assert!(!volumes.selected_by_default);
     assert_eq!(volumes.risk_level, RiskLevel::Caution);
 
+    let dev_caches_report = scan_reports
+        .iter()
+        .find(|r| r.module_id == "dev_caches")
+        .unwrap();
+    assert!(
+        dev_caches_report
+            .items
+            .iter()
+            .any(|i| i.id == "dev_caches:yarn" && i.size_bytes == 1536 + 2560)
+    );
+
+    let trash_report = scan_reports
+        .iter()
+        .find(|r| r.module_id == "trash")
+        .unwrap();
+    let trash_item = trash_report
+        .items
+        .iter()
+        .find(|i| i.id == "trash:user")
+        .unwrap();
+    assert_eq!(trash_item.risk_level, RiskLevel::Moderate);
+    assert!(trash_item.selected_by_default);
+    assert!(!trash_item.requires_root);
+
     // 2. Dry-run clean: zero mutations, zero privileged batches, zero mutating commands
     let clean_ctx = CleanContext::new(scan_ctx.clone());
     let dry_reports = engine
@@ -231,6 +271,11 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     assert!(dry_reports.iter().all(|r| r.dry_run && r.errors.is_empty()));
     assert!(fs::symlink_metadata(&valid_gc_root).is_ok());
     assert!(nix_cache_file.exists());
+    assert!(yarn_classic_pkg.exists());
+    assert!(yarn_berry_pkg.exists());
+    assert!(trash_file.exists());
+    assert!(trash_info.exists());
+    assert!(trash_dirsizes.exists());
     assert!(stale_tmp.exists());
     assert!(runner.recorded_privileged_batches().is_empty());
     assert!(
@@ -268,8 +313,16 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     assert!(fs::symlink_metadata(&too_deep_gc_root).is_ok());
     assert!(!nix_cache_file.exists());
     assert!(!thumb_file.exists());
+    assert!(!yarn_classic_pkg.exists());
+    assert!(!yarn_berry_pkg.exists());
+    assert!(yarn_bin_keep.exists());
     assert!(!cargo_crate.exists());
     assert!(cargo_bin_keep.exists());
+    assert!(!trash_file.exists());
+    assert!(!trash_info.exists());
+    assert!(!trash_dirsizes.exists());
+    assert!(home.join(".local/share/Trash/files").is_dir());
+    assert!(home.join(".local/share/Trash/info").is_dir());
     assert!(!stale_tmp.exists());
     assert!(fresh_tmp.exists());
     assert!(hidden_x11.exists());

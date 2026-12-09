@@ -53,6 +53,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             "containers" => "Containers",
             "dev_caches" => "Dev Caches",
             "system_temp" => "Logs & Temp",
+            "trash" => "User Trash",
             _ => module.name(),
         };
 

@@ -228,7 +228,7 @@ impl App {
                 }
                 self.phase = AppPhase::Scanning;
                 self.status_message =
-                    "Scanning NixOS store, generations, containers, caches, and logs..."
+                    "Scanning NixOS store, generations, containers, caches, logs, and trash..."
                         .to_string();
                 self.execution_logs.push(format!(
                     "[scan] Starting smart scan (keep last {} generations)...",

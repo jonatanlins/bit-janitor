@@ -418,6 +418,8 @@ mod tests {
         let ctx = ScanContext {
             runner,
             home_dir: PathBuf::from("/tmp"),
+            xdg_cache_home: PathBuf::from("/tmp/.cache"),
+            xdg_data_home: PathBuf::from("/tmp/.local/share"),
             system_profiles_dir: PathBuf::from("/tmp"),
             hm_profiles_dir: PathBuf::from("/tmp"),
             legacy_hm_profiles_dir: None,

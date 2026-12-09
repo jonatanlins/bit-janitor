@@ -12,7 +12,7 @@
   - `types.rs` / `error.rs`: `CleanerModule` trait, `ScanContext`, `CleanContext`, `ScanReport`, `CleanReport`, `CleanerError`.
   - `command.rs`: `CommandRunner` trait, `SystemCommandRunner` (`LC_ALL=C` + single-batch `pkexec`), `MockCommandRunner`.
   - `safety.rs` / `sys.rs` / `format.rs`: Direct-delete path guards, `libc` `geteuid`/`statvfs` wrappers, human byte formatting/parsing.
-  - `modules/`: 5 independent `CleanerModule` implementations (`generations`, `nix_store`, `containers`, `dev_caches`, `system_temp`).
+  - `modules/`: 6 independent `CleanerModule` implementations (`generations`, `nix_store`, `containers`, `dev_caches`, `system_temp`, `trash`).
   - `Engine`: Coordinates `scan_all` and `clean_all`, batching privileged commands across modules into one `pkexec` call.
 - **`src/cli/` (`nix_cleaner::cli`)** — `clap` command parsing, interactive confirmation, human-readable summary tables, and `--json` output.
 - **`src/gui/` (`nix_cleaner::gui`, feature `gui`)** — Iced 0.14 dark-mode UI running async scan/clean tasks on `tokio::task::spawn_blocking`, with sidebar navigation, overview dashboard, per-category detail views, confirmation modal, and collapsible execution log drawer.

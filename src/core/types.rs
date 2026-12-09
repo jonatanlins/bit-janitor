@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Safety classification for a cleaner module or individual item.
@@ -158,6 +159,8 @@ pub struct PrivilegedTask {
 pub struct ScanContext {
     pub runner: Arc<dyn CommandRunner>,
     pub home_dir: PathBuf,
+    pub xdg_cache_home: PathBuf,
+    pub xdg_data_home: PathBuf,
     pub system_profiles_dir: PathBuf,
     pub hm_profiles_dir: PathBuf,
     pub legacy_hm_profiles_dir: Option<PathBuf>,
@@ -171,6 +174,16 @@ pub struct ScanContext {
 }
 
 impl ScanContext {
+    /// Resolves an XDG base directory path from an optional environment value.
+    ///
+    /// Per the XDG Base Directory Specification, non-absolute or empty values are
+    /// ignored and replaced by `home.join(fallback_rel)`.
+    pub fn resolve_xdg_dir(raw: Option<&OsStr>, home: &Path, fallback_rel: &str) -> PathBuf {
+        raw.map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .unwrap_or_else(|| home.join(fallback_rel))
+    }
+
     /// Constructs a [`ScanContext`] targeting the real host environment.
     pub fn from_host(runner: Arc<dyn CommandRunner>) -> Result<Self> {
         let home = env::var_os("HOME")
@@ -182,6 +195,14 @@ impl ScanContext {
                 )
             })?;
 
+        let xdg_cache_home =
+            Self::resolve_xdg_dir(env::var_os("XDG_CACHE_HOME").as_deref(), &home, ".cache");
+        let xdg_data_home = Self::resolve_xdg_dir(
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            &home,
+            ".local/share",
+        );
+
         let legacy_hm_profiles_dir = env::var("USER")
             .ok()
             .filter(|u| !u.is_empty())
@@ -192,6 +213,8 @@ impl ScanContext {
         Ok(Self {
             runner,
             home_dir: home,
+            xdg_cache_home,
+            xdg_data_home,
             system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
             hm_profiles_dir,
             legacy_hm_profiles_dir,
@@ -262,4 +285,31 @@ pub trait CleanerModule: Send + Sync {
     fn requires_root(&self) -> bool;
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport>;
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_xdg_dirs_per_spec() {
+        let home = Path::new("/home/alice");
+
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(Some(OsStr::new("/custom/cache")), home, ".cache"),
+            PathBuf::from("/custom/cache")
+        );
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(Some(OsStr::new("relative/cache")), home, ".cache"),
+            home.join(".cache")
+        );
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(Some(OsStr::new("")), home, ".cache"),
+            home.join(".cache")
+        );
+        assert_eq!(
+            ScanContext::resolve_xdg_dir(None, home, ".local/share"),
+            home.join(".local/share")
+        );
+    }
 }

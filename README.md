@@ -4,12 +4,13 @@
 
 ## Features
 
-- **Five NixOS-focused cleaning modules:**
+- **Six NixOS-focused cleaning modules:**
   1. **NixOS & Home Manager Generations (`generations`)** — Lists old system (`/nix/var/nix/profiles/system-*-link`) and Home Manager (`~/.local/state/nix/profiles/home-manager-*-link`) generations, protects the active generation, supports retention rules (`--keep <N>`, `--days <N>`), runs `nix-collect-garbage`, and refreshes the boot menu via `/run/current-system/bin/switch-to-configuration boot`.
   2. **Nix Store & Orphan GC Roots (`nix_store`)** — Scans `$HOME` (configurable `--depth`, default `4`) for forgotten `result*` symlinks pointing to `/nix/store/*`, runs `nix-collect-garbage`, and supports optional `nix store optimise` hard-link deduplication.
   3. **Containers (`containers`)** — Detects Docker and/or Podman, estimates reclaimable space from unused images, stopped containers, and build cache, and keeps volume pruning strictly opt-in (`Caution`).
-  4. **Developer & User Caches (`dev_caches`)** — Measures and clears `~/.cache/nix`, `~/.cache/thumbnails`, `uv`, `npm`, `pnpm`, Cargo (`~/.cargo/registry/{cache,src}`, `~/.cargo/git`, preserving `~/.cargo/bin`), Go, and `pip` caches.
+  4. **Developer & User Caches (`dev_caches`)** — Measures and clears `~/.cache/nix`, `~/.cache/thumbnails`, `uv`, `npm`, `pnpm`, Yarn Classic/Berry (`~/.cache/yarn`, `~/.yarn/berry/cache`, `~/.local/share/yarn/berry/cache`), Cargo (`~/.cargo/registry/{cache,src}`, `~/.cargo/git`, preserving `~/.cargo/bin`), Go, and `pip` caches.
   5. **System Logs & Temporary Files (`system_temp`)** — Checks `journalctl --disk-usage` and vacuums systemd journals (`--vacuum-size=200M`), plus cleans stale user-owned items in `/tmp` and `/var/tmp`.
+  6. **User Trash (`trash`)** — Scans and permanently empties the Freedesktop user Trash directory (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`).
 - **Single-Binary Dual Mode:** Launches the native Iced GUI when invoked with no arguments (e.g. from an application launcher), or runs the CLI when invoked with subcommands/flags.
 - **Headless CLI Build (`packages.cli`):** Compiles with `--no-default-features` for NixOS servers without GUI dependencies.
 
@@ -81,7 +82,7 @@ nix-cleaner clean --include-volumes --optimise-store
 
 See [docs/architecture.md](./docs/architecture.md) and [docs/adr/0001-initial-architecture.md](./docs/adr/0001-initial-architecture.md):
 
-- `src/core/` (`nix_cleaner::core`) — Decoupled cleaning engine, `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 5 cleaner modules.
+- `src/core/` (`nix_cleaner::core`) — Decoupled cleaning engine, `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 6 cleaner modules.
 - `src/cli/` (`nix_cleaner::cli`) — `clap` CLI and human/JSON formatters.
 - `src/gui/` (`nix_cleaner::gui`, feature `gui`) — Iced 0.14 dark-mode GUI with async `tokio` scanning/cleaning, category cards, item inspection views, confirmation modal, and collapsible execution log drawer.
 
