@@ -7,7 +7,7 @@ Thank you for helping improve `nix-cleaner`!
 Enter the Nix development shell (or run commands via `nix develop`) to get the pinned Rust toolchain, `rust-analyzer`, `clippy`, `rustfmt`, `cargo-nextest`, and Iced/Wayland/X11 dependencies:
 
 ```bash
-nix develop path:.
+nix develop
 ```
 
 ## Project Structure & Guidelines
@@ -21,12 +21,12 @@ nix develop path:.
 Before opening a pull request, verify every check passes cleanly:
 
 ```bash
-nix develop path:. --command cargo fmt --all -- --check
-nix develop path:. --command cargo clippy --all-targets --all-features -- -D warnings
-nix develop path:. --command cargo clippy --all-targets --no-default-features -- -D warnings
-nix develop path:. --command cargo test --all-features
-nix develop path:. --command cargo test --no-default-features
-nix flake check path:. --print-build-logs
+nix develop --command cargo fmt --all -- --check
+nix develop --command cargo clippy --all-targets --all-features -- -D warnings
+nix develop --command cargo clippy --all-targets --no-default-features -- -D warnings
+nix develop --command cargo test --all-features
+nix develop --command cargo test --no-default-features
+nix flake check --print-build-logs
 ```
 
 ## Commit Style

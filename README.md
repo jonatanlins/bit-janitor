@@ -88,11 +88,11 @@ See [docs/architecture.md](./docs/architecture.md) and [docs/adr/0001-initial-ar
 ## Development
 
 ```bash
-nix develop path:. --command cargo fmt --all -- --check
-nix develop path:. --command cargo clippy --all-targets --all-features -- -D warnings
-nix develop path:. --command cargo test --all-features
-nix develop path:. --command cargo test --no-default-features
-nix flake check path:. --print-build-logs
+nix develop --command cargo fmt --all -- --check
+nix develop --command cargo clippy --all-targets --all-features -- -D warnings
+nix develop --command cargo test --all-features
+nix develop --command cargo test --no-default-features
+nix flake check --print-build-logs
 ```
 
 ## License

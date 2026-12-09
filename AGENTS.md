@@ -13,19 +13,19 @@
 
 ## Commands
 
-Run all Cargo commands inside the Nix devShell so the pinned Rust toolchain and Wayland/X11 headers/libs are available (note: use `path:.` with Nix commands while this repository uses SHA-256 Git objects, as Nix's `libgit2` does not support `objectformat = sha256`):
+Run all Cargo commands inside the Nix devShell so the pinned Rust toolchain and Wayland/X11 headers/libs are available:
 
 ```bash
-nix develop path:. --command cargo fmt --all -- --check
-nix develop path:. --command cargo clippy --all-targets --all-features -- -D warnings
-nix develop path:. --command cargo clippy --all-targets --no-default-features -- -D warnings
-nix develop path:. --command cargo test --all-features
-nix develop path:. --command cargo test --no-default-features
-nix flake check path:. --print-build-logs
-nix build --no-link path:.#default path:.#cli
+nix develop --command cargo fmt --all -- --check
+nix develop --command cargo clippy --all-targets --all-features -- -D warnings
+nix develop --command cargo clippy --all-targets --no-default-features -- -D warnings
+nix develop --command cargo test --all-features
+nix develop --command cargo test --no-default-features
+nix flake check --print-build-logs
+nix build --no-link .#default .#cli
 ```
 
-> **Note:** When using `git+file://` flakes on SHA-1 checkouts, Nix flakes only evaluate git-tracked files. Stage new files (`git add`) before running flake checks or builds.
+> **Note:** Nix flakes only evaluate git-tracked files. Stage new files (`git add`) before running flake checks or builds.
 
 ## Working Agreements
 
