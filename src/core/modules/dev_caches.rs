@@ -1,7 +1,8 @@
-use crate::core::command::CommandSpec;
+use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::safety::{
-    assert_safe_user_clean_dir, measure_path_bytes, safe_remove_dir_contents,
+    assert_safe_user_clean_dir, canonical_or_normalized, measure_path_bytes,
+    safe_remove_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
@@ -9,11 +10,30 @@ use crate::core::types::{
 };
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetPlatform {
+    All,
+    LinuxOnly,
+    MacOsOnly,
+}
+
+impl TargetPlatform {
+    fn matches(self, host: HostPlatform) -> bool {
+        match self {
+            Self::All => true,
+            Self::LinuxOnly => host == HostPlatform::Linux,
+            Self::MacOsOnly => host == HostPlatform::MacOs,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CacheDir {
     Home(&'static str),
     XdgCache(&'static str),
     XdgData(&'static str),
+    MacOsCache(&'static str),
+    MacOsLibrary(&'static str),
     CargoHome(&'static str),
     GoCache,
     GoModCache,
@@ -26,6 +46,20 @@ impl CacheDir {
             Self::Home(rel) => vec![ctx.home_dir.join(rel)],
             Self::XdgCache(rel) => vec![ctx.xdg_cache_home.join(rel)],
             Self::XdgData(rel) => vec![ctx.xdg_data_home.join(rel)],
+            Self::MacOsCache(rel) => {
+                if ctx.platform == HostPlatform::MacOs {
+                    vec![ctx.home_dir.join("Library/Caches").join(rel)]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::MacOsLibrary(rel) => {
+                if ctx.platform == HostPlatform::MacOs {
+                    vec![ctx.home_dir.join("Library").join(rel)]
+                } else {
+                    Vec::new()
+                }
+            }
             Self::CargoHome(rel) => vec![ctx.cargo_home.join(rel)],
             Self::GoCache => vec![ctx.go_cache.clone()],
             Self::GoModCache => vec![ctx.go_path.join("pkg/mod/cache")],
@@ -41,6 +75,7 @@ struct CacheTarget {
     id_suffix: &'static str,
     title: &'static str,
     description: &'static str,
+    platform: TargetPlatform,
     dirs: &'static [CacheDir],
     native_cmd: Option<(&'static [&'static str], &'static [&'static str])>,
 }
@@ -50,6 +85,7 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         id_suffix: "nix",
         title: "Nix flake & evaluation cache",
         description: "Cached Nix flake tarballs, fetcher metadata, and evaluation cache ($XDG_CACHE_HOME/nix)",
+        platform: TargetPlatform::All,
         dirs: &[CacheDir::XdgCache("nix")],
         native_cmd: None,
     },
@@ -57,20 +93,23 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         id_suffix: "thumbnails",
         title: "Desktop thumbnails cache",
         description: "Freedesktop image/video thumbnails ($XDG_CACHE_HOME/thumbnails)",
+        platform: TargetPlatform::LinuxOnly,
         dirs: &[CacheDir::XdgCache("thumbnails")],
         native_cmd: None,
     },
     CacheTarget {
         id_suffix: "uv",
         title: "uv Python package cache",
-        description: "uv wheel/archive cache ($XDG_CACHE_HOME/uv)",
-        dirs: &[CacheDir::XdgCache("uv")],
+        description: "uv wheel/archive cache (~/Library/Caches/uv on macOS, $XDG_CACHE_HOME/uv)",
+        platform: TargetPlatform::All,
+        dirs: &[CacheDir::MacOsCache("uv"), CacheDir::XdgCache("uv")],
         native_cmd: Some((&["uv"], &["cache", "clean"])),
     },
     CacheTarget {
         id_suffix: "npm",
         title: "npm cache",
         description: "Node.js npm HTTP & tarball cache ($NPM_CONFIG_CACHE, ~/.npm, $XDG_CACHE_HOME/npm)",
+        platform: TargetPlatform::All,
         dirs: &[CacheDir::NpmCache],
         native_cmd: Some((&["npm"], &["cache", "clean", "--force"])),
     },
@@ -78,14 +117,22 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         id_suffix: "pnpm",
         title: "pnpm store cache",
         description: "Unreferenced pnpm content-addressable store packages",
-        dirs: &[CacheDir::XdgData("pnpm/store"), CacheDir::XdgCache("pnpm")],
+        platform: TargetPlatform::All,
+        dirs: &[
+            CacheDir::MacOsLibrary("pnpm/store"),
+            CacheDir::MacOsCache("pnpm"),
+            CacheDir::XdgData("pnpm/store"),
+            CacheDir::XdgCache("pnpm"),
+        ],
         native_cmd: Some((&["pnpm"], &["store", "prune"])),
     },
     CacheTarget {
         id_suffix: "yarn",
         title: "Yarn cache",
-        description: "Yarn Classic and Berry global package cache ($XDG_CACHE_HOME/yarn, ~/.yarn/berry/cache, $XDG_DATA_HOME/yarn/berry/cache)",
+        description: "Yarn Classic and Berry global package cache (~/Library/Caches/Yarn on macOS, $XDG_CACHE_HOME/yarn, ~/.yarn/berry/cache, $XDG_DATA_HOME/yarn/berry/cache)",
+        platform: TargetPlatform::All,
         dirs: &[
+            CacheDir::MacOsCache("Yarn"),
             CacheDir::XdgCache("yarn"),
             CacheDir::Home(".yarn/berry/cache"),
             CacheDir::XdgData("yarn/berry/cache"),
@@ -100,6 +147,7 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         id_suffix: "cargo",
         title: "Cargo registry & git cache",
         description: "Downloaded crate archives, unpacked registry sources, and git checkouts (preserves $CARGO_HOME/bin)",
+        platform: TargetPlatform::All,
         dirs: &[
             CacheDir::CargoHome("registry/cache"),
             CacheDir::CargoHome("registry/src"),
@@ -112,15 +160,25 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         id_suffix: "go",
         title: "Go build & module cache",
         description: "Go compiler build cache ($GOCACHE) and downloaded module cache ($GOPATH/pkg/mod/cache)",
+        platform: TargetPlatform::All,
         dirs: &[CacheDir::GoCache, CacheDir::GoModCache],
         native_cmd: Some((&["go"], &["clean", "-cache", "-modcache"])),
     },
     CacheTarget {
         id_suffix: "pip",
         title: "pip Python cache",
-        description: "pip HTTP and wheel cache ($XDG_CACHE_HOME/pip)",
-        dirs: &[CacheDir::XdgCache("pip")],
+        description: "pip HTTP and wheel cache (~/Library/Caches/pip on macOS, $XDG_CACHE_HOME/pip)",
+        platform: TargetPlatform::All,
+        dirs: &[CacheDir::MacOsCache("pip"), CacheDir::XdgCache("pip")],
         native_cmd: Some((&["pip", "pip3"], &["cache", "purge"])),
+    },
+    CacheTarget {
+        id_suffix: "homebrew",
+        title: "Homebrew download cache",
+        description: "Downloaded Homebrew bottles and cask archives (~/Library/Caches/Homebrew; preserves installed formulae and casks)",
+        platform: TargetPlatform::MacOsOnly,
+        dirs: &[CacheDir::MacOsCache("Homebrew")],
+        native_cmd: None,
     },
 ];
 
@@ -138,7 +196,11 @@ impl DevCachesModule {
         target: &CacheTarget,
         warnings: &mut Vec<String>,
     ) -> Vec<PathBuf> {
+        if !target.platform.matches(ctx.platform) {
+            return Vec::new();
+        }
         let mut resolved = Vec::new();
+        let mut seen_canon = Vec::new();
         for dir in target.dirs {
             for path in dir.resolve(ctx) {
                 if !path.exists() {
@@ -152,7 +214,9 @@ impl DevCachesModule {
                     ));
                     continue;
                 }
-                if !resolved.contains(&path) {
+                let canon = canonical_or_normalized(&path);
+                if !seen_canon.contains(&canon) {
+                    seen_canon.push(canon);
                     resolved.push(path);
                 }
             }
@@ -183,7 +247,14 @@ impl CleanerModule for DevCachesModule {
     }
 
     fn description(&self) -> &'static str {
-        "Clears Nix evaluation, thumbnail, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
+        match HostPlatform::current() {
+            HostPlatform::Linux => {
+                "Clears Nix evaluation, thumbnail, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
+            }
+            HostPlatform::MacOs => {
+                "Clears Nix evaluation, Homebrew, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
+            }
+        }
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -673,5 +744,67 @@ mod tests {
             .expect("clean");
         assert!(report.actions.is_empty());
         assert!(precious_file.exists());
+    }
+
+    #[test]
+    fn macos_discovers_library_caches_and_homebrew_while_skipping_linux_thumbnails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+
+        let pip_file = home.join("Library/Caches/pip/wheels/foo.whl");
+        let uv_file = home.join("Library/Caches/uv/archive/bar.tar.gz");
+        let go_file = home.join("Library/Caches/go-build/00/001");
+        let yarn_file = home.join("Library/Caches/Yarn/v6/pkg.tgz");
+        let pnpm_file = home.join("Library/pnpm/store/v3/files/00/123");
+        let brew_file = home.join("Library/Caches/Homebrew/downloads/bottle.tar.gz");
+        let linux_thumb = home.join(".cache/thumbnails/normal/keep.png");
+
+        for (p, sz) in [
+            (&pip_file, 100usize),
+            (&uv_file, 200),
+            (&go_file, 300),
+            (&yarn_file, 400),
+            (&pnpm_file, 500),
+            (&brew_file, 600),
+            (&linux_thumb, 777),
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, vec![0u8; sz]).unwrap();
+        }
+
+        let scan_ctx =
+            ScanContext::for_macos_home(Arc::new(MockCommandRunner::new()), home.clone());
+        let module = DevCachesModule::new();
+        let scan = module.scan(&scan_ctx).expect("scan");
+
+        assert!(!scan.items.iter().any(|i| i.id == "dev_caches:thumbnails"));
+        for (id, expected) in [
+            ("dev_caches:pip", 100u64),
+            ("dev_caches:uv", 200),
+            ("dev_caches:go", 300),
+            ("dev_caches:yarn", 400),
+            ("dev_caches:pnpm", 500),
+            ("dev_caches:homebrew", 600),
+        ] {
+            let item = scan
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap_or_else(|| panic!("missing macOS cache item {id}"));
+            assert_eq!(item.size_bytes, expected, "unexpected size for {id}");
+        }
+
+        let report = module
+            .clean(&CleanContext::new(scan_ctx), false)
+            .expect("clean");
+        assert!(report.errors.is_empty());
+        assert_eq!(report.bytes_reclaimed, 100 + 200 + 300 + 400 + 500 + 600);
+        assert!(!pip_file.exists());
+        assert!(!uv_file.exists());
+        assert!(!go_file.exists());
+        assert!(!yarn_file.exists());
+        assert!(!pnpm_file.exists());
+        assert!(!brew_file.exists());
+        assert!(linux_thumb.exists());
     }
 }

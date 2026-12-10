@@ -1,4 +1,6 @@
+use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
+use crate::core::sys::primary_disk_label;
 use crate::core::types::RiskLevel;
 use crate::gui::app::{App, AppPhase, Message, NavPage};
 use crate::gui::theme;
@@ -16,17 +18,21 @@ pub fn risk_badge<'a>(risk: RiskLevel) -> Element<'a, Message> {
         .into()
 }
 
-pub fn pkexec_badge<'a>() -> Element<'a, Message> {
-    container(text("pkexec").size(11).color(theme::ACCENT_BLUE))
-        .padding([3, 8])
-        .style(|_| {
-            theme::badge_container_style(
-                theme::ACCENT_BLUE,
-                theme::ACCENT_BLUE_TINT,
-                theme::ACCENT_BLUE,
-            )
-        })
-        .into()
+pub fn privilege_badge<'a>() -> Element<'a, Message> {
+    container(
+        text(HostPlatform::current().gui_privilege_badge())
+            .size(11)
+            .color(theme::ACCENT_BLUE),
+    )
+    .padding([3, 8])
+    .style(|_| {
+        theme::badge_container_style(
+            theme::ACCENT_BLUE,
+            theme::ACCENT_BLUE_TINT,
+            theme::ACCENT_BLUE,
+        )
+    })
+    .into()
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -65,9 +71,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let disk_section: Element<'_, Message> = if let Some(du) = app.disk_usage {
         column![
             row![
-                text("Root Filesystem (/)")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
+                text(primary_disk_label()).size(12).color(theme::TEXT_MUTED),
                 space::horizontal(),
                 text(format!(
                     "{} used / {} ({:.1}% — {} free)",
@@ -87,7 +91,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .spacing(6)
         .into()
     } else {
-        text("Root filesystem usage unavailable")
+        text("System disk usage unavailable")
             .size(12)
             .color(theme::TEXT_MUTED)
             .into()
@@ -105,7 +109,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     format_bytes(selected_bytes),
                     selected_count,
                     if app.selected_requires_root() {
-                        " · pkexec required"
+                        HostPlatform::current().gui_privilege_required_suffix()
                     } else {
                         ""
                     }
@@ -192,7 +196,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
             let mut badges = row![risk_badge(report.risk_level)].spacing(6);
             if report.requires_root_for(selected_set) {
-                badges = badges.push(pkexec_badge());
+                badges = badges.push(privilege_badge());
             }
 
             let status_sub = if !report.available {

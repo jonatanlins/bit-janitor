@@ -135,8 +135,152 @@ jobs:
           name: release-cli-${{ matrix.arch }}
           path: dist/*.tar.gz
 
+  build-macos-gui:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            file_arch: arm64
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            file_arch: x86_64
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SVG renderer for .icns generation
+        run: brew install librsvg
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-gui-${{ matrix.target }}
+
+      - name: Build macOS GUI + CLI release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify Mach-O target architecture
+        run: |
+          BIN="target/${{ matrix.target }}/release/bit-janitor"
+          file "$BIN"
+          file "$BIN" | grep -q "${{ matrix.file_arch }}"
+
+      - name: Assemble, sign, and package BitJanitor.app
+        env:
+          APPLE_SIGNING_CERTIFICATE_P12: ${{ secrets.APPLE_SIGNING_CERTIFICATE_P12 }}
+          APPLE_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_API_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCH="${{ matrix.arch }}"
+          APP="dist/stage/BitJanitor.app"
+          CONTENTS="$APP/Contents"
+          mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
+
+          cp "target/${{ matrix.target }}/release/bit-janitor" "$CONTENTS/MacOS/bit-janitor"
+          cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
+          sh packaging/macos/make-icns.sh assets/bit-janitor.svg "$CONTENTS/Resources/BitJanitor.icns"
+
+          if [ -n "${APPLE_SIGNING_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="ci-temp-keychain"
+            CERT_P12="$RUNNER_TEMP/cert.p12"
+            printf '%s' "$APPLE_SIGNING_CERTIFICATE_P12" | base64 --decode > "$CERT_P12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_P12" -P "${APPLE_SIGNING_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+
+            if [ -n "${APPLE_NOTARY_API_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
+              KEY_P8="$RUNNER_TEMP/AuthKey.p8"
+              printf '%s' "$APPLE_NOTARY_API_KEY" | base64 --decode > "$KEY_P8"
+              ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
+              xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+                --key "$KEY_P8" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID" \
+                --wait
+              xcrun stapler staple "$APP"
+            fi
+          else
+            codesign --force --deep --sign - "$APP"
+          fi
+
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --keepParent "$APP" "dist/bit-janitor-${TAG}-${ARCH}-macos.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-gui-${{ matrix.arch }}
+          path: dist/*.zip
+
+  build-macos-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            file_arch: arm64
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            file_arch: x86_64
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-cli-${{ matrix.target }}
+
+      - name: Build macOS headless CLI release binary
+        run: cargo build --release --locked --no-default-features --target ${{ matrix.target }}
+
+      - name: Verify Mach-O target architecture
+        run: |
+          BIN="target/${{ matrix.target }}/release/bit-janitor"
+          file "$BIN"
+          file "$BIN" | grep -q "${{ matrix.file_arch }}"
+
+      - name: Sign and package macOS headless CLI artifact
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCH="${{ matrix.arch }}"
+          NAME="bit-janitor-cli-${TAG}-${ARCH}-macos"
+          STAGE="dist/${NAME}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/bit-janitor" "$STAGE/bit-janitor"
+          codesign --force --sign - "$STAGE/bit-janitor"
+          cp LICENSE README.md "$STAGE/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-cli-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
   publish-release:
-    needs: [build-gui, build-cli-musl]
+    needs: [build-gui, build-cli-musl, build-macos-gui, build-macos-cli]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -147,7 +291,7 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -155,4 +299,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/SHA256SUMS.txt

@@ -16,12 +16,60 @@ const FORBIDDEN_EXACT_DIRS: &[&str] = &[
     "/boot",
     "/var",
     "/var/lib",
+    "/var/folders",
     "/proc",
     "/sys",
     "/dev",
     "/run",
     "/tmp",
     "/var/tmp",
+    // macOS system roots and canonical `/private/*` paths
+    "/System",
+    "/System/Library",
+    "/System/Applications",
+    "/System/Volumes",
+    "/System/Volumes/Data",
+    "/Library",
+    "/Applications",
+    "/Users",
+    "/Volumes",
+    "/cores",
+    "/opt",
+    "/private",
+    "/private/tmp",
+    "/private/var",
+    "/private/var/tmp",
+    "/private/var/folders",
+    "/private/etc",
+];
+
+const FORBIDDEN_PREFIXES: &[(&str, &str)] = &[
+    (
+        "/nix/store",
+        "direct deletion inside /nix/store is forbidden; use nix-collect-garbage",
+    ),
+    (
+        "/nix/var/nix/profiles",
+        "direct deletion inside /nix/var/nix/profiles is forbidden; use nix-env --delete-generations",
+    ),
+    (
+        "/System/Library",
+        "direct deletion inside macOS SIP-protected /System/Library is forbidden",
+    ),
+    (
+        "/System/Applications",
+        "direct deletion inside macOS SIP-protected /System/Applications is forbidden",
+    ),
+];
+
+const PROTECTED_HOME_SUBDIRS: &[&str] = &[
+    "Library",
+    "Library/Caches",
+    "Library/Application Support",
+    "Library/Preferences",
+    "Desktop",
+    "Documents",
+    "Downloads",
 ];
 
 fn normalize_lexical(path: &Path) -> Result<PathBuf> {
@@ -55,25 +103,83 @@ fn normalize_lexical(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn check_normalized_forbidden(normalized: &Path, original: &Path) -> Result<()> {
-    if normalized.starts_with("/nix/store") {
-        return Err(CleanerError::UnsafePath {
-            path: original.to_path_buf(),
-            reason: "direct deletion inside /nix/store is forbidden; use nix-collect-garbage"
-                .to_string(),
-        });
+fn component_eq(a: &Component<'_>, b: &Component<'_>, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
     }
+    match (a, b) {
+        (Component::Normal(sa), Component::Normal(sb)) => sa
+            .to_str()
+            .zip(sb.to_str())
+            .map_or(sa == sb, |(x, y)| x.eq_ignore_ascii_case(y)),
+        _ => a == b,
+    }
+}
 
-    if normalized.starts_with("/nix/var/nix/profiles") {
-        return Err(CleanerError::UnsafePath {
-            path: original.to_path_buf(),
-            reason: "direct deletion inside /nix/var/nix/profiles is forbidden; use nix-env --delete-generations"
-                .to_string(),
-        });
+fn path_matches_exact(path: &Path, exact: &str, case_insensitive: bool) -> bool {
+    let target = Path::new(exact);
+    if !case_insensitive {
+        return path == target;
+    }
+    let mut a = path.components();
+    let mut b = target.components();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(ca), Some(cb)) if component_eq(&ca, &cb, true) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn path_matches_prefix(path: &Path, prefix: &str, case_insensitive: bool) -> bool {
+    let target = Path::new(prefix);
+    if !case_insensitive {
+        return path.starts_with(target);
+    }
+    let mut a = path.components();
+    for cb in target.components() {
+        let Some(ca) = a.next() else {
+            return false;
+        };
+        if !component_eq(&ca, &cb, true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn paths_equal(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (Some(x), Some(y)) if component_eq(&x, &y, true) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+pub(crate) fn check_normalized_forbidden_with_case(
+    normalized: &Path,
+    original: &Path,
+    case_insensitive: bool,
+) -> Result<()> {
+    for (prefix, reason) in FORBIDDEN_PREFIXES {
+        if path_matches_prefix(normalized, prefix, case_insensitive) {
+            return Err(CleanerError::UnsafePath {
+                path: original.to_path_buf(),
+                reason: (*reason).to_string(),
+            });
+        }
     }
 
     for forbidden in FORBIDDEN_EXACT_DIRS {
-        if normalized == Path::new(forbidden) {
+        if path_matches_exact(normalized, forbidden, case_insensitive) {
             return Err(CleanerError::UnsafePath {
                 path: original.to_path_buf(),
                 reason: format!("direct deletion of system directory `{forbidden}` is forbidden"),
@@ -84,12 +190,24 @@ fn check_normalized_forbidden(normalized: &Path, original: &Path) -> Result<()> 
     Ok(())
 }
 
+fn check_normalized_forbidden(normalized: &Path, original: &Path) -> Result<()> {
+    check_normalized_forbidden_with_case(normalized, original, cfg!(target_os = "macos"))
+}
+
+/// Returns `fs::canonicalize(path)` when resolvable, falling back to lexical normalization.
+pub fn canonical_or_normalized(path: &Path) -> PathBuf {
+    fs::canonicalize(path)
+        .or_else(|_| normalize_lexical(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Validates that `path` is safe for direct filesystem removal.
 ///
-/// Rejects relative paths, `..` traversal, anything inside `/nix/store` or
-/// `/nix/var/nix/profiles`, and critical root/system directories such as `/` or `/tmp`.
+/// Rejects relative paths, `..` traversal, anything inside `/nix/store`,
+/// `/nix/var/nix/profiles`, `/System/Library`, or `/System/Applications`, and
+/// critical root/system directories such as `/`, `/tmp`, `/System`, or `/private/tmp`.
 /// For non-symlinks, also verifies the canonical target does not resolve inside
-/// protected Nix directories.
+/// protected directories.
 pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
     let normalized = normalize_lexical(path)?;
     check_normalized_forbidden(&normalized, path)?;
@@ -104,28 +222,58 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Validates that `path` is safe for direct user cache cleanup, additionally forbidding `home_dir`.
+/// Validates that `path` is safe for direct user cache cleanup, additionally forbidding `home_dir`
+/// and protected top-level user directories (`~/Library`, `~/Library/Caches`, `~/Documents`, etc.).
 pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
     assert_safe_direct_delete(path)?;
 
+    let case_insensitive = cfg!(target_os = "macos");
     let normalized_path = normalize_lexical(path)?;
     let normalized_home = normalize_lexical(home_dir)?;
-    if normalized_path == normalized_home {
+
+    if paths_equal(&normalized_path, &normalized_home, case_insensitive) {
         return Err(CleanerError::UnsafePath {
             path: path.to_path_buf(),
             reason: "direct deletion of the user home directory is forbidden".to_string(),
         });
     }
 
-    if let (Ok(canon_path), Ok(canon_home)) = (
-        fs::canonicalize(&normalized_path),
-        fs::canonicalize(&normalized_home),
-    ) && canon_path == canon_home
+    let canon_path = fs::canonicalize(&normalized_path).ok();
+    let canon_home = fs::canonicalize(&normalized_home).ok();
+    if let (Some(cp), Some(ch)) = (&canon_path, &canon_home)
+        && paths_equal(cp, ch, case_insensitive)
     {
         return Err(CleanerError::UnsafePath {
             path: path.to_path_buf(),
             reason: "direct deletion of the user home directory is forbidden".to_string(),
         });
+    }
+
+    for sub in PROTECTED_HOME_SUBDIRS {
+        let protected_lex = normalized_home.join(sub);
+        if paths_equal(&normalized_path, &protected_lex, case_insensitive) {
+            return Err(CleanerError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "direct deletion of protected user directory `~/{sub}` is forbidden"
+                ),
+            });
+        }
+        if let Some(cp) = &canon_path {
+            let protected_canon = fs::canonicalize(&protected_lex)
+                .ok()
+                .or_else(|| canon_home.as_ref().map(|ch| ch.join(sub)));
+            if let Some(pc) = protected_canon
+                && paths_equal(cp, &pc, case_insensitive)
+            {
+                return Err(CleanerError::UnsafePath {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "direct deletion of protected user directory `~/{sub}` is forbidden"
+                    ),
+                });
+            }
+        }
     }
 
     Ok(())
@@ -294,5 +442,97 @@ mod tests {
         assert_safe_user_clean_dir(&cache, &home).expect("nested cache dir should be safe");
         assert_safe_user_clean_dir(Path::new("/custom/cache/npm"), &home)
             .expect("custom absolute cache dir should be safe");
+    }
+
+    #[test]
+    fn rejects_macos_system_roots_private_paths_and_sip_prefixes() {
+        for forbidden in [
+            "/System",
+            "/System/Library",
+            "/System/Library/CoreServices/Finder.app",
+            "/System/Applications",
+            "/System/Applications/Safari.app",
+            "/System/Volumes",
+            "/System/Volumes/Data",
+            "/Library",
+            "/Applications",
+            "/Users",
+            "/Volumes",
+            "/cores",
+            "/opt",
+            "/private",
+            "/private/tmp",
+            "/private/var",
+            "/private/var/tmp",
+            "/private/var/folders",
+            "/private/etc",
+            "/var/folders",
+        ] {
+            assert!(
+                matches!(
+                    assert_safe_direct_delete(Path::new(forbidden)),
+                    Err(CleanerError::UnsafePath { .. })
+                ),
+                "expected {forbidden} to be rejected"
+            );
+        }
+
+        // Writable user/temp children under `/System/Volumes/Data` and `/private/tmp` remain valid
+        assert_safe_direct_delete(Path::new("/System/Volumes/Data/Users/alice/.cache/uv"))
+            .expect("writable child under /System/Volumes/Data must be permitted");
+        assert_safe_direct_delete(Path::new("/private/tmp/stale-file"))
+            .expect("child inside /private/tmp must be permitted");
+    }
+
+    #[test]
+    fn case_insensitive_apfs_check_rejects_mixed_case_protected_paths() {
+        for mixed in [
+            "/NIX/STORE/abc-pkg",
+            "/nix/Var/Nix/Profiles/system-1-link",
+            "/SYSTEM/library/CoreServices",
+            "/System/APPLICATIONS/Mail.app",
+            "/Private/Tmp",
+            "/library",
+        ] {
+            let p = Path::new(mixed);
+            assert!(
+                matches!(
+                    check_normalized_forbidden_with_case(p, p, true),
+                    Err(CleanerError::UnsafePath { .. })
+                ),
+                "expected case-insensitive APFS check to reject {mixed}"
+            );
+        }
+
+        // Boundary check: `/nix/store2` must not match `/nix/store` prefix
+        let store2 = Path::new("/nix/store2/item");
+        assert!(check_normalized_forbidden_with_case(store2, store2, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_protected_user_home_subdirs_in_cache_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        for sub in PROTECTED_HOME_SUBDIRS {
+            fs::create_dir_all(home.join(sub)).unwrap();
+        }
+        let pip_cache = home.join("Library/Caches/pip");
+        let pnpm_store = home.join("Library/pnpm/store");
+        fs::create_dir_all(&pip_cache).unwrap();
+        fs::create_dir_all(&pnpm_store).unwrap();
+
+        for sub in PROTECTED_HOME_SUBDIRS {
+            let candidate = home.join(sub);
+            assert!(
+                matches!(
+                    assert_safe_user_clean_dir(&candidate, &home),
+                    Err(CleanerError::UnsafePath { .. })
+                ),
+                "expected ~/{sub} to be protected"
+            );
+        }
+
+        assert_safe_user_clean_dir(&pip_cache, &home).expect("Library/Caches/pip should be safe");
+        assert_safe_user_clean_dir(&pnpm_store, &home).expect("Library/pnpm/store should be safe");
     }
 }

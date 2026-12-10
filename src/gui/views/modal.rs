@@ -1,3 +1,4 @@
+use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::gui::app::{App, Message};
 use crate::gui::theme;
@@ -45,7 +46,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.dry_run_mode {
         notices = notices.push(
             container(
-                text("Dry-Run mode is enabled: no files will be deleted and no pkexec prompt will occur.")
+                text("Dry-Run mode is enabled: no files will be deleted and no privilege escalation prompt will occur.")
                     .size(12)
                     .color(theme::RISK_SAFE_FG),
             )
@@ -62,7 +63,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else if needs_root {
         notices = notices.push(
             container(
-                text("Privilege Escalation: Root authentication via Polkit (pkexec) will be requested once for root-required actions.")
+                text(HostPlatform::current().gui_privilege_modal_notice())
                     .size(12)
                     .color(theme::RISK_MODERATE_FG),
             )

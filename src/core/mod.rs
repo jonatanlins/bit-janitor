@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_queued_privileged_actions_failed_when_pkexec_fails() {
+    fn marks_queued_privileged_actions_failed_when_escalation_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sys_dir = dir.path().join("profiles");
         fs::create_dir_all(&sys_dir).unwrap();

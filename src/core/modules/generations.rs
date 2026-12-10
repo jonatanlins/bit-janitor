@@ -1,4 +1,4 @@
-use crate::core::command::{CommandSpec, resolve_nix_bin};
+use crate::core::command::{CommandSpec, HostPlatform, resolve_nix_bin};
 use crate::core::error::{CleanerError, Result};
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
@@ -287,7 +287,9 @@ impl GenerationsModule {
         ];
 
         let switch_bin = &ctx.switch_to_configuration_bin;
-        if switch_bin.exists() || ctx.runner.command_exists(&switch_bin.to_string_lossy()) {
+        if !switch_bin.as_os_str().is_empty()
+            && (switch_bin.exists() || ctx.runner.command_exists(&switch_bin.to_string_lossy()))
+        {
             cmds.push(CommandSpec::new(
                 switch_bin.to_string_lossy().into_owned(),
                 ["boot"],
@@ -298,16 +300,21 @@ impl GenerationsModule {
         cmds
     }
 
-    fn append_daemon_hint_if_needed(err: &CleanerError) -> String {
+    fn append_daemon_hint_if_needed(err: &CleanerError, platform: HostPlatform) -> String {
         let msg = err.to_string();
         let lower = msg.to_ascii_lowercase();
         if lower.contains("daemon-socket")
             || lower.contains("cannot connect to socket")
             || (lower.contains("permission denied") && lower.contains("/nix/var/nix"))
         {
-            format!(
-                "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
-            )
+            match platform {
+                HostPlatform::Linux => format!(
+                    "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
+                ),
+                HostPlatform::MacOs => format!(
+                    "{msg} Hint: multi-user Nix daemon may not be running (check: launchctl print system/org.nixos.nix-daemon; Determinate Nix uses systems.determinate.nix-daemon)."
+                ),
+            }
         } else {
             msg
         }
@@ -320,11 +327,11 @@ impl CleanerModule for GenerationsModule {
     }
 
     fn name(&self) -> &'static str {
-        "NixOS & Home Manager Generations"
+        "NixOS / nix-darwin & Home Manager Generations"
     }
 
     fn description(&self) -> &'static str {
-        "Removes old NixOS system and Home Manager profile generations (refreshes boot menu on NixOS)"
+        "Removes old NixOS / nix-darwin system and Home Manager profile generations (refreshes boot menu on NixOS)"
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -374,9 +381,9 @@ impl CleanerModule for GenerationsModule {
                 .is_some();
 
             let reason = if has_nix {
-                "No NixOS system or Home Manager profiles found on this host"
+                "No NixOS / nix-darwin system or Home Manager profiles found on this host"
             } else {
-                "Nix is not installed (no NixOS system or Home Manager profiles found)"
+                "Nix is not installed (no NixOS / nix-darwin system or Home Manager profiles found)"
             };
 
             return Ok(ScanReport {
@@ -578,7 +585,8 @@ impl CleanerModule for GenerationsModule {
                                 }
                             }
                             Err(err) => {
-                                let msg = Self::append_daemon_hint_if_needed(&err);
+                                let msg =
+                                    Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
                                 errors.push(msg.clone());
                                 for (_, item) in &selected_hm {
                                     actions.push(CleanActionResult {
@@ -594,7 +602,7 @@ impl CleanerModule for GenerationsModule {
                         }
                     }
                     Err(err) => {
-                        let msg = Self::append_daemon_hint_if_needed(&err);
+                        let msg = Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
                         errors.push(msg.clone());
                         for (_, item) in &selected_hm {
                             actions.push(CleanActionResult {
@@ -641,14 +649,25 @@ impl CleanerModule for GenerationsModule {
                     });
                 }
             } else if let Some(queue) = &ctx.privileged_queue {
+                let has_switch = cmds
+                    .iter()
+                    .any(|c| c.program.ends_with("switch-to-configuration"));
+                let task_desc = if has_switch {
+                    format!(
+                        "Delete {} system generation(s), run system GC, and refresh boot menu",
+                        selected_sys.len()
+                    )
+                } else {
+                    format!(
+                        "Delete {} system generation(s) and run system GC",
+                        selected_sys.len()
+                    )
+                };
                 let mut q = queue.lock().expect("lock privileged queue");
                 q.push(PrivilegedTask {
                     module_id: self.id().to_string(),
                     item_id: "generations:system:batch".to_string(),
-                    description: format!(
-                        "Delete {} system generation(s), run system GC, and refresh boot menu",
-                        selected_sys.len()
-                    ),
+                    description: task_desc,
                     estimated_bytes: sys_est_bytes,
                     commands: cmds,
                 });
@@ -876,7 +895,7 @@ mod tests {
         assert!(report.items.is_empty());
         assert_eq!(
             report.unavailable_reason.as_deref(),
-            Some("No NixOS system or Home Manager profiles found on this host")
+            Some("No NixOS / nix-darwin system or Home Manager profiles found on this host")
         );
     }
 
@@ -972,5 +991,80 @@ mod tests {
         assert!(report.unavailable_reason.is_none());
         assert!(!report.requires_root);
         assert!(report.items.is_empty());
+    }
+
+    #[test]
+    fn supports_nix_darwin_system_generations_without_switch_to_configuration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_dir = dir.path().join("profiles");
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let s1 = sys_dir.join("system-1-link");
+        let s2 = sys_dir.join("system-2-link");
+        symlink("/nix/store/aaaa-darwin1", &s1).unwrap();
+        symlink("/nix/store/bbbb-darwin2", &s2).unwrap();
+        symlink("system-2-link", sys_dir.join("system")).unwrap();
+
+        let nix_bin = "/run/current-system/sw/bin/nix";
+        let nix_env_bin = "/run/current-system/sw/bin/nix-env";
+        let nix_gc_bin = "/run/current-system/sw/bin/nix-collect-garbage";
+        let runner = Arc::new(
+            MockCommandRunner::new()
+                .with_available_all([nix_bin, nix_env_bin, nix_gc_bin])
+                .on_command(
+                    nix_bin,
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &s1.to_string_lossy(),
+                    ],
+                    Ok(CommandOutput::ok("/nix/store/darwin1-only\t90000\n")),
+                )
+                .on_command(
+                    nix_bin,
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &s2.to_string_lossy(),
+                    ],
+                    Ok(CommandOutput::ok("/nix/store/darwin2-only\t120000\n")),
+                ),
+        );
+
+        let mut ctx = ScanContext::for_macos_home(runner.clone(), dir.path().to_path_buf());
+        ctx.system_profiles_dir = sys_dir.clone();
+        ctx.retention = RetentionPolicy {
+            keep_generations: Some(1),
+            older_than_days: None,
+        };
+
+        let module = GenerationsModule::new();
+        let scan = module.scan(&ctx).expect("scan");
+        assert!(scan.available);
+        assert!(scan.requires_root);
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].id, "generations:system:1");
+        assert_eq!(scan.items[0].size_bytes, 90000);
+
+        let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+        assert!(clean.errors.is_empty());
+        assert_eq!(clean.bytes_reclaimed, 90000);
+
+        let batches = runner.recorded_privileged_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[0][0].program, nix_env_bin);
+        assert_eq!(batches[0][1].program, nix_gc_bin);
+        assert!(
+            !batches[0]
+                .iter()
+                .any(|c| c.program.contains("switch-to-configuration"))
+        );
     }
 }

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Full macOS (`aarch64-darwin` and `x86_64-darwin`) support for both the Iced GUI and headless CLI (`--no-default-features`), documented in `docs/adr/0003-macos-support-and-cross-platform-privileges.md`:
+  - 64-bit `libc::statfs` disk metrics querying `/System/Volumes/Data` (with `/` fallback) and conservative non-purgeable APFS capacity reporting.
+  - Cross-platform `HostPlatform` privilege escalation: macOS GUI single-prompt SecurityAgent elevation via `osascript ... with administrator privileges` (strict POSIX + AppleScript quoting and root-owned Nix `PATH`), `--elevator osascript` CLI option, `sudo` default under `--elevator auto` on macOS, and Finder/Spotlight unprivileged `PATH` resolution.
+  - macOS path safety guards (`/System`, `/System/Library`, `/System/Applications`, `/Library`, `/Applications`, `/Users`, `/Volumes`, `/private/*`, `/var/folders`, protected user folders like `~/Library` and `~/Documents`, plus case-insensitive APFS matching).
+  - TCC-hygienic `nix_store` GC-root scanning (pruning top-level TCC-guarded `$HOME` directories and opaque `.app`/bundle trees, graceful `EPERM` warning aggregation, and `launchctl` daemon diagnostics).
+  - `nix-darwin` support in `generations` (`/nix/var/nix/profiles/system` without requiring `switch-to-configuration` and `launchctl` daemon hints).
+  - macOS `dev_caches` (`~/Library/Caches/{pip,uv,go-build,Yarn,pnpm}`, `~/Library/pnpm/store`, and macOS-only `~/Library/Caches/Homebrew`, skipping Linux `~/.cache/thumbnails`), `$TMPDIR` cleanup with Apple runtime entry exclusions (`com.apple.*`, `TemporaryItems`, `Cleanup At Startup`), and flat `~/.Trash` cleanup with actionable Full Disk Access `EPERM` reporting.
+  - macOS packaging and automation: `flake.nix` Darwin outputs (`aarch64-darwin` `BitJanitor.app` bundle + `darwinModules.default`), `packaging/macos/{Info.plist,make-icns.sh}`, Homebrew Formula & Cask templates (`packaging/homebrew/`), and `macos-15` CI + macOS release workflows.
 - Cross-distro Linux support across all 6 existing cleaner modules (`generations`, `nix_store`, `containers`, `dev_caches`, `system_temp`, `trash`) for Fedora, openSUSE Tumbleweed, Arch Linux, Ubuntu, and other distributions.
 - Graceful Nix availability detection in `generations` and `nix_store` (reporting `available: false` with actionable `unavailable_reason` when Nix or profiles are absent), standalone Nix / Home Manager discovery across standard profile `bin` directories, `--extra-experimental-features nix-command` support, and multi-user `nix-daemon` socket diagnostics.
 - Full XDG and toolchain environment variable resolution in `ScanContext` and `dev_caches` (`$XDG_CACHE_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, `$CARGO_HOME`, `$GOPATH`, `$GOCACHE`, and `$NPM_CONFIG_CACHE` / `$npm_config_cache`) guarded by `safety::assert_safe_user_clean_dir`.

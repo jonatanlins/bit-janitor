@@ -17,7 +17,9 @@ fn main() {
             {
                 if bit_janitor::core::sys::is_running_as_root() {
                     eprintln!(
-                        "Error: Refusing to launch the BitJanitor GUI as root. Run as your regular user; privileged actions use Polkit (pkexec) on demand."
+                        "{}",
+                        bit_janitor::core::command::HostPlatform::current()
+                            .root_gui_refusal_message()
                     );
                     process::exit(1);
                 }

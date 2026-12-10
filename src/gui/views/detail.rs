@@ -1,7 +1,7 @@
 use crate::core::format::format_bytes;
 use crate::gui::app::{App, Message, NavPage};
 use crate::gui::theme;
-use crate::gui::views::overview::{pkexec_badge, risk_badge};
+use crate::gui::views::overview::{privilege_badge, risk_badge};
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 use std::collections::HashSet;
@@ -151,7 +151,7 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
 
             let mut pills = row![risk_badge(item.risk_level)].spacing(6);
             if item.requires_root {
-                pills = pills.push(pkexec_badge());
+                pills = pills.push(privilege_badge());
             }
 
             let size_label = if item.size_bytes == 0 && item.size_estimated {

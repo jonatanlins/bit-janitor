@@ -1,7 +1,9 @@
-use crate::core::command::CommandSpec;
+use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::format::{format_bytes, parse_human_size};
-use crate::core::safety::{measure_path_bytes, safe_remove_dir_all, safe_remove_file};
+use crate::core::safety::{
+    canonical_or_normalized, measure_path_bytes, safe_remove_dir_all, safe_remove_file,
+};
 use crate::core::sys::current_uid;
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
@@ -12,7 +14,15 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-const PROTECTED_TMP_PREFIXES: &[&str] = &["systemd-private-", "ssh-", "tmux-"];
+const PROTECTED_TMP_PREFIXES: &[&str] = &[
+    "systemd-private-",
+    "ssh-",
+    "tmux-",
+    "com.apple.",
+    "launch-",
+    "launchd-",
+];
+const PROTECTED_TMP_EXACT_NAMES: &[&str] = &["TemporaryItems", "Cleanup At Startup"];
 
 /// Cleaner module for systemd journal logs and stale temporary files (`system_temp`).
 #[derive(Debug, Default)]
@@ -37,9 +47,10 @@ impl SystemTempModule {
         if name.starts_with('.') {
             return true;
         }
-        PROTECTED_TMP_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        PROTECTED_TMP_EXACT_NAMES.contains(&name)
+            || PROTECTED_TMP_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
     }
 
     fn scan_tmp_dir(
@@ -118,11 +129,21 @@ impl CleanerModule for SystemTempModule {
     }
 
     fn name(&self) -> &'static str {
-        "System Logs & Temp Files"
+        match HostPlatform::current() {
+            HostPlatform::Linux => "System Logs & Temp Files",
+            HostPlatform::MacOs => "Temporary Files",
+        }
     }
 
     fn description(&self) -> &'static str {
-        "Vacuums systemd journal logs above target size and removes old user-owned files from /tmp and /var/tmp"
+        match HostPlatform::current() {
+            HostPlatform::Linux => {
+                "Vacuums systemd journal logs above target size and removes old user-owned files from /tmp and /var/tmp"
+            }
+            HostPlatform::MacOs => {
+                "Removes stale user-owned temporary files from /tmp, /var/tmp, and $TMPDIR"
+            }
+        }
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -130,7 +151,7 @@ impl CleanerModule for SystemTempModule {
     }
 
     fn requires_root(&self) -> bool {
-        true
+        HostPlatform::current() == HostPlatform::Linux
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
@@ -276,9 +297,13 @@ impl CleanerModule for SystemTempModule {
             } else if item.id.starts_with("system_temp:tmp:")
                 && let Some(path) = &item.path
             {
-                let parent_allowed = path
-                    .parent()
-                    .is_some_and(|p| ctx.scan.tmp_dirs.iter().any(|allowed| allowed == p));
+                let parent_allowed = path.parent().is_some_and(|p| {
+                    let canon_p = canonical_or_normalized(p);
+                    ctx.scan
+                        .tmp_dirs
+                        .iter()
+                        .any(|allowed| allowed == p || canonical_or_normalized(allowed) == canon_p)
+                });
                 if !parent_allowed {
                     let msg = format!(
                         "Refusing to remove tmp item outside configured tmp_dirs: {}",
@@ -375,6 +400,65 @@ mod tests {
         assert!(SystemTempModule::is_skipped_tmp_name("systemd-private-abc"));
         assert!(SystemTempModule::is_skipped_tmp_name("ssh-123"));
         assert!(SystemTempModule::is_skipped_tmp_name("tmux-1000"));
+        assert!(SystemTempModule::is_skipped_tmp_name(
+            "com.apple.launchd.abc"
+        ));
+        assert!(SystemTempModule::is_skipped_tmp_name("launch-123"));
+        assert!(SystemTempModule::is_skipped_tmp_name("launchd-456"));
+        assert!(SystemTempModule::is_skipped_tmp_name("TemporaryItems"));
+        assert!(SystemTempModule::is_skipped_tmp_name("Cleanup At Startup"));
         assert!(!SystemTempModule::is_skipped_tmp_name("old-build-dir"));
+    }
+
+    #[test]
+    fn cleans_macos_tmpdir_without_journalctl_or_root() {
+        use crate::core::command::MockCommandRunner;
+        use std::fs::File;
+        use std::sync::Arc;
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let tmpdir = dir.path().join("var_folders/ab/cdef/T");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&tmpdir).unwrap();
+
+        let stale = tmpdir.join("stale-artifact.log");
+        let fresh = tmpdir.join("active-session.log");
+        let apple_tmp = tmpdir.join("TemporaryItems");
+        let launchd_sock = tmpdir.join("com.apple.launchd.xyz");
+        fs::write(&stale, vec![0u8; 1024]).unwrap();
+        fs::write(&fresh, vec![0u8; 256]).unwrap();
+        fs::create_dir_all(&apple_tmp).unwrap();
+        fs::create_dir_all(&launchd_sock).unwrap();
+
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(10 * 24 * 3600);
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let runner = Arc::new(MockCommandRunner::new());
+        let mut ctx = ScanContext::for_macos_home(runner.clone(), home);
+        ctx.tmp_dirs = vec![tmpdir];
+
+        let module = SystemTempModule::new();
+        let scan = module.scan(&ctx).expect("scan");
+        assert!(scan.available);
+        assert!(!scan.requires_root);
+        assert!(scan.warnings.is_empty());
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].path.as_deref(), Some(stale.as_path()));
+
+        let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+        assert!(clean.errors.is_empty());
+        assert_eq!(clean.bytes_reclaimed, 1024);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(apple_tmp.exists());
+        assert!(launchd_sock.exists());
+        assert!(runner.recorded_privileged_batches().is_empty());
     }
 }

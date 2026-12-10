@@ -1,6 +1,6 @@
 # ADR-0002: Cross-Distro Linux Support, CLI Privilege Escalation, and Native Packaging
 
-- **Status:** Accepted (amends Decision #3 and #4 of [ADR-0001](./0001-initial-architecture.md))
+- **Status:** Accepted (amends Decision #3 and #4 of [ADR-0001](./0001-initial-architecture.md); extended for macOS by [ADR-0003](./0003-macos-support-and-cross-platform-privileges.md))
 - **Date:** 2026-12-09
 
 ## Context

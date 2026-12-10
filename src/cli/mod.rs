@@ -4,19 +4,18 @@ use crate::core::Engine;
 use crate::core::command::{CommandRunner, PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_bytes;
-use crate::core::sys::disk_usage;
+use crate::core::sys::primary_disk_usage;
 use crate::core::types::{CleanContext, RetentionPolicy, ScanContext};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
 use std::sync::Arc;
 
-/// BitJanitor — Nix-first disk-cleaning and maintenance application for NixOS and Linux.
+/// BitJanitor — Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS.
 #[derive(Debug, Parser)]
 #[command(
     name = "bit-janitor",
     version,
-    about = "Nix-first disk-cleaning and maintenance application for NixOS and Linux"
+    about = "Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -26,11 +25,13 @@ pub struct Cli {
 /// Supported privilege escalation backends for `bit-janitor clean`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ElevatorArg {
-    /// Automatically pick `root`, `pkexec` (desktop sessions), or `sudo` (headless/missing `pkexec`).
+    /// Automatically pick `root`, `pkexec` (Linux desktop), or `sudo` (macOS / headless / missing `pkexec`).
     #[default]
     Auto,
-    /// Require Polkit (`pkexec`).
+    /// Require Polkit (`pkexec`, Linux only).
     Pkexec,
+    /// Require macOS administrator authentication (`osascript`, macOS only).
+    Osascript,
     /// Require `sudo` (or direct root if already UID 0).
     Sudo,
 }
@@ -40,6 +41,7 @@ impl From<ElevatorArg> for PrivilegeEscalator {
         match value {
             ElevatorArg::Auto => Self::Auto,
             ElevatorArg::Pkexec => Self::Pkexec,
+            ElevatorArg::Osascript => Self::Osascript,
             ElevatorArg::Sudo => Self::Sudo,
         }
     }
@@ -81,7 +83,7 @@ pub struct ScanArgs {
     #[arg(long, default_value = "200M")]
     pub journal_size: String,
 
-    /// Minimum age in days for stale /tmp and /var/tmp items.
+    /// Minimum age in days for stale `/tmp`, `/var/tmp`, and macOS `$TMPDIR` items.
     #[arg(long, default_value_t = 7)]
     pub tmp_days: u64,
 }
@@ -117,7 +119,7 @@ pub struct CleanArgs {
     #[arg(long, default_value = "200M")]
     pub journal_size: String,
 
-    /// Minimum age in days for stale /tmp and /var/tmp items.
+    /// Minimum age in days for stale `/tmp`, `/var/tmp`, and macOS `$TMPDIR` items.
     #[arg(long, default_value_t = 7)]
     pub tmp_days: u64,
 
@@ -201,7 +203,7 @@ pub fn run(command: Commands) -> Result<()> {
                 args.journal_size,
                 args.tmp_days,
             )?;
-            let du = disk_usage(Path::new("/")).ok();
+            let du = primary_disk_usage().ok();
             let reports = engine.scan_all(&ctx, filter)?;
 
             if args.json {
@@ -347,6 +349,7 @@ mod tests {
         for (flag, expected) in [
             ("auto", ElevatorArg::Auto),
             ("pkexec", ElevatorArg::Pkexec),
+            ("osascript", ElevatorArg::Osascript),
             ("sudo", ElevatorArg::Sudo),
         ] {
             let parsed = Cli::try_parse_from(["bit-janitor", "clean", "--elevator", flag])

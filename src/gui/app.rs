@@ -1,7 +1,7 @@
 use crate::core::Engine;
-use crate::core::command::SystemCommandRunner;
+use crate::core::command::{HostPlatform, SystemCommandRunner};
 use crate::core::format::format_bytes;
-use crate::core::sys::{DiskUsage, disk_usage};
+use crate::core::sys::{DiskUsage, primary_disk_usage};
 use crate::core::types::{
     CleanContext, CleanReport, RetentionPolicy, RiskLevel, ScanContext, ScanReport,
 };
@@ -12,7 +12,6 @@ use iced::keyboard::{self, key};
 use iced::widget::{column, container, row, stack};
 use iced::{Element, Fill, Subscription, Task, Theme};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +86,7 @@ impl App {
             engine: Arc::new(Engine::default_modules()),
             active_page: NavPage::Overview,
             phase: AppPhase::Idle,
-            disk_usage: disk_usage(Path::new("/")).ok(),
+            disk_usage: primary_disk_usage().ok(),
             reports: Vec::new(),
             selected_items: HashMap::new(),
             keep_generations: 5,
@@ -174,7 +173,7 @@ impl App {
                         keep_generations: Some(keep),
                         older_than_days: None,
                     };
-                    let du = disk_usage(Path::new("/")).ok();
+                    let du = primary_disk_usage().ok();
                     let reports = engine.scan_all(&ctx, None).map_err(|e| e.to_string())?;
                     Ok(ScanOutcome {
                         disk_usage: du,
@@ -358,7 +357,9 @@ impl App {
                 self.status_message = if self.dry_run_mode {
                     "Running dry-run preview...".to_string()
                 } else if self.selected_requires_root() {
-                    "Cleaning selected items (Polkit pkexec prompt may appear)...".to_string()
+                    HostPlatform::current()
+                        .gui_cleaning_prompt_status()
+                        .to_string()
                 } else {
                     "Cleaning selected items...".to_string()
                 };

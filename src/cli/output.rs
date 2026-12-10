@@ -1,5 +1,5 @@
 use crate::core::format::format_bytes;
-use crate::core::sys::DiskUsage;
+use crate::core::sys::{DiskUsage, primary_disk_label};
 use crate::core::types::{ActionStatus, CleanReport, RiskLevel, ScanReport};
 use serde::Serialize;
 use std::io::Write;
@@ -58,7 +58,8 @@ pub fn write_scan_human(
     if let Some(du) = disk_usage {
         writeln!(
             out,
-            "Root filesystem (/): {} used / {} total ({:.1}% used, {} free)",
+            "{}: {} used / {} total ({:.1}% used, {} free)",
+            primary_disk_label(),
             format_bytes(du.used_bytes),
             format_bytes(du.total_bytes),
             du.used_percent(),

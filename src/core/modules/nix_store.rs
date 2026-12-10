@@ -1,4 +1,4 @@
-use crate::core::command::{CommandSpec, resolve_nix_bin};
+use crate::core::command::{CommandSpec, HostPlatform, resolve_nix_bin};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::safety::safe_remove_file;
@@ -9,6 +9,7 @@ use crate::core::types::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use walkdir::{DirEntry, WalkDir};
@@ -22,6 +23,36 @@ const PRUNED_DIR_NAMES: &[&str] = &[
     ".local",
     ".nix-profile",
     ".nix-defexpr",
+    ".Trash",
+];
+
+/// Top-level `$HOME` directories guarded by macOS TCC or containing large Apple app data.
+/// Pruned only at depth 1 directly under `$HOME` so project subdirectories like `~/Projects/app/Library` are unaffected.
+const MACOS_TCC_TOP_LEVEL_PRUNED_DIRS: &[&str] = &[
+    "Library",
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Applications",
+    ".Trash",
+];
+
+/// Opaque macOS bundle directories pruned at any depth during `$HOME` GC-root traversal.
+const MACOS_PRUNED_BUNDLE_SUFFIXES: &[&str] = &[
+    ".app",
+    ".framework",
+    ".photoslibrary",
+    ".musiclibrary",
+    ".tvlibrary",
+    ".bundle",
+    ".xcodeproj",
+    ".xcworkspace",
+    ".utm",
+    ".vmwarevm",
 ];
 
 /// Cleaner module for orphan `result*` Nix GC root symlinks, `nix-collect-garbage`, and `nix store optimise`.
@@ -33,7 +64,7 @@ impl NixStoreModule {
         Self
     }
 
-    fn should_descend(entry: &DirEntry, root: &Path) -> bool {
+    fn should_descend(entry: &DirEntry, root: &Path, platform: HostPlatform) -> bool {
         if entry.path() == root {
             return true;
         }
@@ -41,25 +72,61 @@ impl NixStoreModule {
             return true;
         }
         let name = entry.file_name().to_string_lossy();
-        !PRUNED_DIR_NAMES.contains(&name.as_ref())
+        if PRUNED_DIR_NAMES.contains(&name.as_ref()) {
+            return false;
+        }
+        if platform == HostPlatform::MacOs {
+            if entry.depth() == 1
+                && MACOS_TCC_TOP_LEVEL_PRUNED_DIRS
+                    .iter()
+                    .any(|d| name.eq_ignore_ascii_case(d))
+            {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            if MACOS_PRUNED_BUNDLE_SUFFIXES
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+            {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`.
-    pub fn find_result_symlinks(root: &Path, max_depth: usize) -> Vec<(PathBuf, PathBuf, bool)> {
+    /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`
+    /// using platform-aware directory pruning (e.g., avoiding macOS TCC prompts under `$HOME`).
+    ///
+    /// Returns `(discovered_symlinks, permission_denied_count)`.
+    pub fn find_result_symlinks_for_platform(
+        root: &Path,
+        max_depth: usize,
+        platform: HostPlatform,
+    ) -> (Vec<(PathBuf, PathBuf, bool)>, usize) {
         if !root.exists() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
 
         let mut found = Vec::new();
+        let mut permission_denied_count = 0usize;
         let walker = WalkDir::new(root)
             .max_depth(max_depth)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| Self::should_descend(e, root));
+            .filter_entry(|e| Self::should_descend(e, root, platform));
 
         for entry_res in walker {
-            let Ok(entry) = entry_res else {
-                continue;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if err
+                        .io_error()
+                        .is_some_and(|io_err| io_err.kind() == ErrorKind::PermissionDenied)
+                    {
+                        permission_denied_count += 1;
+                    }
+                    continue;
+                }
             };
             if !entry.file_type().is_symlink() {
                 continue;
@@ -79,7 +146,12 @@ impl NixStoreModule {
         }
 
         found.sort_by(|a, b| a.0.cmp(&b.0));
-        found
+        (found, permission_denied_count)
+    }
+
+    /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`.
+    pub fn find_result_symlinks(root: &Path, max_depth: usize) -> Vec<(PathBuf, PathBuf, bool)> {
+        Self::find_result_symlinks_for_platform(root, max_depth, HostPlatform::Linux).0
     }
 
     fn query_closure_sizes(
@@ -144,16 +216,21 @@ impl NixStoreModule {
             && fs::symlink_metadata(&ctx.nix_daemon_socket).is_err()
     }
 
-    fn append_daemon_hint_if_needed(err: &CleanerError) -> String {
+    fn append_daemon_hint_if_needed(err: &CleanerError, platform: HostPlatform) -> String {
         let msg = err.to_string();
         let lower = msg.to_ascii_lowercase();
         if lower.contains("daemon-socket")
             || lower.contains("cannot connect to socket")
             || (lower.contains("permission denied") && lower.contains("/nix/var/nix"))
         {
-            format!(
-                "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
-            )
+            match platform {
+                HostPlatform::Linux => format!(
+                    "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
+                ),
+                HostPlatform::MacOs => format!(
+                    "{msg} Hint: multi-user Nix daemon may not be running (check: launchctl print system/org.nixos.nix-daemon; Determinate Nix uses systems.determinate.nix-daemon)."
+                ),
+            }
         } else {
             msg
         }
@@ -254,13 +331,28 @@ impl CleanerModule for NixStoreModule {
         }
 
         if Self::is_multi_user_daemon_missing(ctx) {
+            let start_hint = match ctx.platform {
+                HostPlatform::Linux => "sudo systemctl start nix-daemon.socket",
+                HostPlatform::MacOs => {
+                    "sudo launchctl kickstart -k system/org.nixos.nix-daemon (or systems.determinate.nix-daemon)"
+                }
+            };
             warnings.push(format!(
-                "Multi-user Nix store detected, but nix-daemon socket ({}) is missing; ensure nix-daemon is running (e.g. sudo systemctl start nix-daemon.socket).",
+                "Multi-user Nix store detected, but nix-daemon socket ({}) is missing; ensure nix-daemon is running (e.g. {start_hint}).",
                 ctx.nix_daemon_socket.display()
             ));
         }
 
-        let symlinks = Self::find_result_symlinks(&ctx.home_dir, ctx.gc_root_max_depth);
+        let (symlinks, permission_denied_count) = Self::find_result_symlinks_for_platform(
+            &ctx.home_dir,
+            ctx.gc_root_max_depth,
+            ctx.platform,
+        );
+        if permission_denied_count > 0 {
+            warnings.push(format!(
+                "Skipped {permission_denied_count} unreadable directory(ies) while scanning for GC roots (permission denied)"
+            ));
+        }
         let live_targets: Vec<PathBuf> = symlinks
             .iter()
             .filter(|(_, _, exists)| *exists)
@@ -501,7 +593,7 @@ impl CleanerModule for NixStoreModule {
                         });
                     }
                     Err(err) => {
-                        let msg = Self::append_daemon_hint_if_needed(&err);
+                        let msg = Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
                         errors.push(msg.clone());
                         actions.push(CleanActionResult {
                             item_id: gc_item_id,
@@ -561,7 +653,7 @@ impl CleanerModule for NixStoreModule {
                         });
                     }
                     Err(err) => {
-                        let msg = Self::append_daemon_hint_if_needed(&err);
+                        let msg = Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
                         errors.push(msg.clone());
                         actions.push(CleanActionResult {
                             item_id: opt_item.id,
@@ -797,5 +889,138 @@ mod tests {
         let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
         assert_eq!(clean.errors.len(), 1);
         assert!(clean.errors[0].contains("systemctl status nix-daemon.socket"));
+    }
+
+    #[test]
+    fn macos_prunes_tcc_top_level_dirs_and_app_bundles_without_hiding_nested_project_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+
+        for tcc in [
+            "Library",
+            "Documents",
+            "Desktop",
+            "Downloads",
+            "Pictures",
+            "Music",
+            "Movies",
+            "Public",
+            "Applications",
+            ".Trash",
+        ] {
+            let p = home.join(tcc);
+            fs::create_dir_all(&p).unwrap();
+            symlink("/nix/store/1111-tcc", p.join("result")).unwrap();
+        }
+
+        // Opaque .app bundle at depth 2 should also be pruned
+        let app_bundle = home.join("Tools/MyApp.app");
+        fs::create_dir_all(&app_bundle).unwrap();
+        symlink("/nix/store/2222-bundle", app_bundle.join("result")).unwrap();
+
+        // Legitimate project dirs, including a nested `Library/` inside a project, MUST be found
+        let proj_link = home.join("Projects/flake/result");
+        let nested_lib_link = home.join("Projects/app/Library/result");
+        fs::create_dir_all(proj_link.parent().unwrap()).unwrap();
+        fs::create_dir_all(nested_lib_link.parent().unwrap()).unwrap();
+        symlink("/nix/store/3333-proj", &proj_link).unwrap();
+        symlink("/nix/store/4444-nested-lib", &nested_lib_link).unwrap();
+
+        let (found_mac, denied) =
+            NixStoreModule::find_result_symlinks_for_platform(home, 4, HostPlatform::MacOs);
+        assert_eq!(denied, 0);
+        let paths: Vec<PathBuf> = found_mac.into_iter().map(|(p, _, _)| p).collect();
+        assert_eq!(paths, vec![nested_lib_link, proj_link]);
+
+        // Contrast: Linux does NOT prune `Documents` or `Library`
+        let found_linux = NixStoreModule::find_result_symlinks(home, 4);
+        assert!(
+            found_linux
+                .iter()
+                .any(|(p, _, _)| p == &home.join("Documents/result"))
+        );
+        assert!(
+            !found_linux
+                .iter()
+                .any(|(p, _, _)| p == &home.join(".Trash/result"))
+        );
+    }
+
+    #[test]
+    fn handles_permission_denied_directories_gracefully_with_single_warning() {
+        use crate::core::sys::is_running_as_root;
+        use std::os::unix::fs::PermissionsExt;
+
+        if is_running_as_root() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let locked = home.join("Projects/secret");
+        let visible = home.join("Projects/visible/result");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(visible.parent().unwrap()).unwrap();
+        symlink("/nix/store/1111-vis", &visible).unwrap();
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let runner = Arc::new(MockCommandRunner::new().with_available("nix-collect-garbage"));
+        let mut ctx = ScanContext::for_macos_home(runner, home.clone());
+        fs::create_dir_all(&ctx.nix_store_dir).unwrap();
+        ctx.gc_root_max_depth = 4;
+
+        let report = NixStoreModule::new()
+            .scan(&ctx)
+            .expect("scan should not fail on EPERM");
+        // Restore permissions before assertions/cleanup so tempfile drops cleanly
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+        assert!(report.available);
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|i| i.path.as_deref() == Some(visible.as_path()))
+        );
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|w| w.contains("permission denied"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn emits_launchctl_daemon_hint_on_macos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let runner = Arc::new(
+            MockCommandRunner::new().on_program(
+                "nix-collect-garbage",
+                Err("error: cannot connect to socket at '/nix/var/nix/daemon-socket/socket': Connection refused".to_string()),
+            ),
+        );
+        let mut ctx = ScanContext::for_macos_home(runner, home);
+        fs::create_dir_all(&ctx.nix_store_dir).unwrap();
+        let socket_dir = dir.path().join("daemon-socket");
+        fs::create_dir_all(&socket_dir).unwrap();
+        ctx.nix_daemon_socket = socket_dir.join("socket");
+
+        let module = NixStoreModule::new();
+        let scan = module.scan(&ctx).expect("scan");
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|w| w.contains("launchctl kickstart -k system/org.nixos.nix-daemon"))
+        );
+
+        let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+        assert_eq!(clean.errors.len(), 1);
+        assert!(clean.errors[0].contains("launchctl print system/org.nixos.nix-daemon"));
     }
 }

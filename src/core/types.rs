@@ -1,5 +1,6 @@
-use crate::core::command::{CommandRunner, CommandSpec};
+use crate::core::command::{CommandRunner, CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
+use crate::core::safety::{assert_safe_user_clean_dir, canonical_or_normalized};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -94,7 +95,7 @@ impl ScanReport {
         self.items.iter().any(|i| i.size_estimated)
     }
 
-    /// Returns `true` if any selected item in this report requires root escalation (`pkexec`).
+    /// Returns `true` if any selected item in this report requires privilege escalation.
     pub fn requires_root_for(&self, selected_ids: &HashSet<String>) -> bool {
         self.items
             .iter()
@@ -144,7 +145,7 @@ pub struct CleanReport {
     pub errors: Vec<String>,
 }
 
-/// A deferred privileged task queued by a module for single-prompt `pkexec` execution.
+/// A deferred privileged task queued by a module for single-prompt elevated execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivilegedTask {
     pub module_id: String,
@@ -157,6 +158,7 @@ pub struct PrivilegedTask {
 /// Shared read-only execution context passed to [`CleanerModule::scan`].
 #[derive(Clone)]
 pub struct ScanContext {
+    pub platform: HostPlatform,
     pub runner: Arc<dyn CommandRunner>,
     pub home_dir: PathBuf,
     pub xdg_cache_home: PathBuf,
@@ -214,10 +216,54 @@ impl ScanContext {
 
     /// Resolves `$GOCACHE`, rejecting sentinel values such as `off` or relative paths.
     pub fn resolve_gocache(raw: Option<&OsStr>, xdg_cache_home: &Path) -> PathBuf {
-        Self::resolve_optional_abs_dir(raw).unwrap_or_else(|| xdg_cache_home.join("go-build"))
+        Self::resolve_gocache_for_platform(raw, xdg_cache_home, xdg_cache_home, HostPlatform::Linux)
     }
 
-    /// Constructs a hermetic [`ScanContext`] rooted under `home_dir` for unit and integration tests.
+    /// Resolves `$GOCACHE` with platform-appropriate defaults (`~/Library/Caches/go-build` on
+    /// macOS, `$XDG_CACHE_HOME/go-build` on Linux).
+    pub fn resolve_gocache_for_platform(
+        raw: Option<&OsStr>,
+        home: &Path,
+        xdg_cache_home: &Path,
+        platform: HostPlatform,
+    ) -> PathBuf {
+        Self::resolve_optional_abs_dir(raw).unwrap_or_else(|| match platform {
+            HostPlatform::MacOs => home.join("Library/Caches/go-build"),
+            HostPlatform::Linux => xdg_cache_home.join("go-build"),
+        })
+    }
+
+    /// Resolves candidate temporary directories for `system_temp`, appending validated macOS `$TMPDIR`
+    /// and deduplicating canonical equivalents (such as `/tmp` vs `/private/tmp`).
+    pub fn resolve_tmp_dirs(
+        platform: HostPlatform,
+        tmpdir_env: Option<&OsStr>,
+        home: &Path,
+    ) -> Vec<PathBuf> {
+        let mut candidates = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+
+        if platform == HostPlatform::MacOs
+            && let Some(raw_tmp) = Self::resolve_optional_abs_dir(tmpdir_env)
+        {
+            let normalized: PathBuf = raw_tmp.components().collect();
+            if assert_safe_user_clean_dir(&normalized, home).is_ok() {
+                candidates.push(normalized);
+            }
+        }
+
+        let mut deduped = Vec::with_capacity(candidates.len());
+        let mut seen_canonical = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let canon = canonical_or_normalized(&cand);
+            if !seen_canonical.contains(&canon) {
+                seen_canonical.push(canon);
+                deduped.push(cand);
+            }
+        }
+        deduped
+    }
+
+    /// Constructs a hermetic Linux [`ScanContext`] rooted under `home_dir` for unit and integration tests.
     pub fn for_home(runner: Arc<dyn CommandRunner>, home_dir: PathBuf) -> Self {
         let xdg_cache_home = home_dir.join(".cache");
         let xdg_data_home = home_dir.join(".local/share");
@@ -226,6 +272,7 @@ impl ScanContext {
         let go_cache = xdg_cache_home.join("go-build");
 
         Self {
+            platform: HostPlatform::Linux,
             runner,
             xdg_cache_home,
             xdg_data_home,
@@ -250,8 +297,18 @@ impl ScanContext {
         }
     }
 
+    /// Constructs a hermetic macOS [`ScanContext`] rooted under `home_dir` for unit and integration tests.
+    pub fn for_macos_home(runner: Arc<dyn CommandRunner>, home_dir: PathBuf) -> Self {
+        let mut ctx = Self::for_home(runner, home_dir.clone());
+        ctx.platform = HostPlatform::MacOs;
+        ctx.go_cache = home_dir.join("Library/Caches/go-build");
+        ctx.switch_to_configuration_bin = PathBuf::new();
+        ctx
+    }
+
     /// Constructs a [`ScanContext`] targeting the real host environment.
     pub fn from_host(runner: Arc<dyn CommandRunner>) -> Result<Self> {
+        let platform = HostPlatform::current();
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
@@ -283,11 +340,22 @@ impl ScanContext {
         let cargo_home =
             Self::resolve_xdg_dir(env::var_os("CARGO_HOME").as_deref(), &home, ".cargo");
         let go_path = Self::resolve_gopath(env::var_os("GOPATH").as_deref(), &home);
-        let go_cache = Self::resolve_gocache(env::var_os("GOCACHE").as_deref(), &xdg_cache_home);
+        let go_cache = Self::resolve_gocache_for_platform(
+            env::var_os("GOCACHE").as_deref(),
+            &home,
+            &xdg_cache_home,
+            platform,
+        );
         let npm_cache = Self::resolve_optional_abs_dir(env::var_os("NPM_CONFIG_CACHE").as_deref())
             .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
+        let tmp_dirs = Self::resolve_tmp_dirs(platform, env::var_os("TMPDIR").as_deref(), &home);
+        let switch_to_configuration_bin = match platform {
+            HostPlatform::Linux => PathBuf::from("/run/current-system/bin/switch-to-configuration"),
+            HostPlatform::MacOs => PathBuf::new(),
+        };
 
         Ok(Self {
+            platform,
             runner,
             home_dir: home,
             xdg_cache_home,
@@ -298,14 +366,12 @@ impl ScanContext {
             legacy_hm_profiles_dir,
             nix_store_dir: PathBuf::from("/nix/store"),
             nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
-            switch_to_configuration_bin: PathBuf::from(
-                "/run/current-system/bin/switch-to-configuration",
-            ),
+            switch_to_configuration_bin,
             cargo_home,
             go_path,
             go_cache,
             npm_cache,
-            tmp_dirs: vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")],
+            tmp_dirs,
             retention: RetentionPolicy::default(),
             gc_root_max_depth: 4,
             journal_vacuum_size: "200M".to_string(),
@@ -326,7 +392,7 @@ pub struct CleanContext {
     pub include_volumes: bool,
     /// Enables opt-in `nix store optimise` when `selected_item_ids` is `None`.
     pub optimise_store: bool,
-    /// Optional shared queue used by `Engine::clean_all` to batch all privileged commands into one `pkexec` call.
+    /// Optional shared queue used by `Engine::clean_all` to batch all privileged commands into one elevated call.
     pub privileged_queue: Option<Arc<Mutex<Vec<PrivilegedTask>>>>,
 }
 
@@ -471,5 +537,87 @@ mod tests {
             None
         );
         assert_eq!(ScanContext::resolve_optional_abs_dir(None), None);
+    }
+
+    #[test]
+    fn resolves_macos_gocache_and_tmp_dirs_safely() {
+        let mac_home = Path::new("/Users/alice");
+        let xdg_cache = Path::new("/Users/alice/.cache");
+
+        assert_eq!(
+            ScanContext::resolve_gocache_for_platform(
+                None,
+                mac_home,
+                xdg_cache,
+                HostPlatform::MacOs
+            ),
+            PathBuf::from("/Users/alice/Library/Caches/go-build")
+        );
+        assert_eq!(
+            ScanContext::resolve_gocache_for_platform(
+                Some(OsStr::new("/fast/go-build")),
+                mac_home,
+                xdg_cache,
+                HostPlatform::MacOs
+            ),
+            PathBuf::from("/fast/go-build")
+        );
+        assert_eq!(
+            ScanContext::resolve_gocache_for_platform(
+                None,
+                mac_home,
+                xdg_cache,
+                HostPlatform::Linux
+            ),
+            PathBuf::from("/Users/alice/.cache/go-build")
+        );
+
+        // macOS $TMPDIR with trailing slash is normalized & preserved
+        let dirs = ScanContext::resolve_tmp_dirs(
+            HostPlatform::MacOs,
+            Some(OsStr::new("/var/folders/ab/cdef/T/")),
+            mac_home,
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+                PathBuf::from("/var/folders/ab/cdef/T"),
+            ]
+        );
+
+        // Deduplicates TMPDIR pointing to /tmp or canonical /private/tmp
+        let dedup_tmp =
+            ScanContext::resolve_tmp_dirs(HostPlatform::MacOs, Some(OsStr::new("/tmp/")), mac_home);
+        assert_eq!(
+            dedup_tmp,
+            vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        );
+
+        // Rejects unsafe TMPDIR pointing to `/`, `/Users/alice`, or `/Users/alice/Library`
+        for unsafe_tmp in ["/", "/Users/alice", "/Users/alice/Library", "/var/folders"] {
+            let safe = ScanContext::resolve_tmp_dirs(
+                HostPlatform::MacOs,
+                Some(OsStr::new(unsafe_tmp)),
+                mac_home,
+            );
+            assert_eq!(
+                safe,
+                vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")],
+                "unsafe TMPDIR `{unsafe_tmp}` must not be added"
+            );
+        }
+
+        // Linux ignores macOS $TMPDIR
+        let linux_dirs = ScanContext::resolve_tmp_dirs(
+            HostPlatform::Linux,
+            Some(OsStr::new("/var/folders/ab/cdef/T")),
+            mac_home,
+        );
+        assert_eq!(
+            linux_dirs,
+            vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        );
     }
 }

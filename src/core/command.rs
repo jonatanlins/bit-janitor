@@ -66,17 +66,112 @@ impl CommandOutput {
     }
 }
 
+/// Host operating system category used to select platform conventions across core, CLI, and GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPlatform {
+    Linux,
+    MacOs,
+}
+
+impl HostPlatform {
+    /// Returns the compile-time target [`HostPlatform`].
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::Linux
+        }
+    }
+
+    /// Short GUI badge label for items requiring root privilege escalation.
+    pub const fn gui_privilege_badge(self) -> &'static str {
+        match self {
+            Self::Linux => "pkexec",
+            Self::MacOs => "Admin",
+        }
+    }
+
+    /// Overview summary suffix shown when selected items require elevation.
+    pub const fn gui_privilege_required_suffix(self) -> &'static str {
+        match self {
+            Self::Linux => " · pkexec required",
+            Self::MacOs => " · admin authentication required",
+        }
+    }
+
+    /// Confirmation modal notice explaining how privileged tasks escalate.
+    pub const fn gui_privilege_modal_notice(self) -> &'static str {
+        match self {
+            Self::Linux => {
+                "Privilege Escalation: Root authentication via Polkit (pkexec) will be requested once for root-required actions."
+            }
+            Self::MacOs => {
+                "Privilege Escalation: macOS administrator authentication will be requested once for root-required actions."
+            }
+        }
+    }
+
+    /// Status banner shown while running a privileged clean from the GUI.
+    pub const fn gui_cleaning_prompt_status(self) -> &'static str {
+        match self {
+            Self::Linux => "Cleaning selected items (Polkit pkexec prompt may appear)...",
+            Self::MacOs => "Cleaning selected items (macOS administrator prompt may appear)...",
+        }
+    }
+
+    /// Error message printed when someone attempts to launch the GUI as UID 0.
+    pub const fn root_gui_refusal_message(self) -> &'static str {
+        match self {
+            Self::Linux => {
+                "Error: Refusing to launch the BitJanitor GUI as root. Run as your regular user; privileged actions use Polkit (pkexec) on demand."
+            }
+            Self::MacOs => {
+                "Error: Refusing to launch the BitJanitor GUI as root. Run as your regular user; privileged actions request macOS administrator authorization on demand."
+            }
+        }
+    }
+
+    /// Sidebar subtitle shown in the Iced GUI.
+    pub const fn sidebar_subtitle(self) -> &'static str {
+        match self {
+            Self::Linux => "Linux & Nix Maintenance",
+            Self::MacOs => "macOS & Nix Maintenance",
+        }
+    }
+}
+
 /// Strategy for elevating privileged operations in [`SystemCommandRunner`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivilegeEscalator {
-    /// Strictly use Polkit (`pkexec`). Always used by the GUI.
-    #[default]
+    /// Strictly use Polkit (`pkexec`) on Linux.
     Pkexec,
+    /// Strictly use macOS SecurityAgent via `osascript ... with administrator privileges`.
+    Osascript,
     /// Strictly use `sudo` (CLI only).
     Sudo,
-    /// CLI automatic selection: direct `sh` if already root; `pkexec` when graphical session
-    /// and `pkexec` are available; otherwise `sudo` when headless or `pkexec` is absent.
+    /// CLI automatic selection: direct `sh` if already root; on Linux `pkexec` when graphical
+    /// session and `pkexec` are available (otherwise `sudo`); on macOS `sudo` (falling back to
+    /// `osascript` if `sudo` is unavailable).
     Auto,
+}
+
+impl PrivilegeEscalator {
+    /// Returns the graphical escalation policy required by the GUI on the current platform.
+    pub const fn platform_gui() -> Self {
+        match HostPlatform::current() {
+            HostPlatform::Linux => Self::Pkexec,
+            HostPlatform::MacOs => Self::Osascript,
+        }
+    }
+}
+
+impl Default for PrivilegeEscalator {
+    fn default() -> Self {
+        Self::platform_gui()
+    }
 }
 
 /// Concrete elevation mechanism selected for a privileged batch.
@@ -84,6 +179,7 @@ pub enum PrivilegeEscalator {
 pub enum EffectiveEscalator {
     DirectRoot,
     Pkexec,
+    Osascript,
     Sudo,
 }
 
@@ -92,7 +188,7 @@ pub trait CommandRunner: Send + Sync {
     /// Runs an unprivileged command and returns its output.
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
 
-    /// Executes a batch of privileged commands in a single elevation prompt (`pkexec` or `sudo`).
+    /// Executes a batch of privileged commands in a single elevation prompt (`pkexec`, `osascript`, or `sudo`).
     fn run_privileged_batch(&self, commands: &[CommandSpec]) -> Result<CommandOutput>;
 
     /// Returns `true` if `program` is available in `PATH` or as an executable path.
@@ -100,21 +196,36 @@ pub trait CommandRunner: Send + Sync {
 
     /// Human-readable name of the privilege escalation backend used by this runner.
     fn privilege_backend_label(&self) -> &'static str {
-        "pkexec"
+        if cfg!(target_os = "macos") {
+            "osascript"
+        } else {
+            "pkexec"
+        }
     }
 }
 
 /// Determines which privilege escalation backend should execute a privileged batch.
 pub fn resolve_effective_escalator(
+    platform: HostPlatform,
     requested: PrivilegeEscalator,
     is_root: bool,
     has_display: bool,
     has_pkexec: bool,
+    has_osascript: bool,
     has_sudo: bool,
 ) -> Result<EffectiveEscalator> {
     match requested {
         PrivilegeEscalator::Pkexec => {
-            if has_pkexec {
+            if platform == HostPlatform::MacOs {
+                Err(CleanerError::PrivilegeEscalationFailed {
+                    backend: "pkexec".to_string(),
+                    reason: "pkexec (Polkit) is only available on Linux".to_string(),
+                    hint: Some(
+                        "Use `--elevator sudo` in a terminal or `--elevator osascript` for a graphical macOS administrator prompt."
+                            .to_string(),
+                    ),
+                })
+            } else if has_pkexec {
                 Ok(EffectiveEscalator::Pkexec)
             } else {
                 Err(CleanerError::PrivilegeEscalationFailed {
@@ -127,40 +238,88 @@ pub fn resolve_effective_escalator(
                 })
             }
         }
+        PrivilegeEscalator::Osascript => {
+            if platform != HostPlatform::MacOs {
+                Err(CleanerError::PrivilegeEscalationFailed {
+                    backend: "osascript".to_string(),
+                    reason: "osascript administrator prompts are only available on macOS".to_string(),
+                    hint: Some(
+                        "Use `--elevator pkexec` in a Linux desktop session or `--elevator sudo` in a terminal."
+                            .to_string(),
+                    ),
+                })
+            } else if has_osascript {
+                Ok(EffectiveEscalator::Osascript)
+            } else {
+                Err(CleanerError::PrivilegeEscalationFailed {
+                    backend: "osascript".to_string(),
+                    reason: "osascript is not available".to_string(),
+                    hint: Some(
+                        "Run from a terminal with `bit-janitor clean --elevator sudo`.".to_string(),
+                    ),
+                })
+            }
+        }
         PrivilegeEscalator::Sudo => {
             if is_root {
                 Ok(EffectiveEscalator::DirectRoot)
             } else if has_sudo {
                 Ok(EffectiveEscalator::Sudo)
             } else {
+                let hint = match platform {
+                    HostPlatform::Linux => {
+                        "Install `sudo` or run with `--elevator pkexec` in a desktop session with Polkit."
+                    }
+                    HostPlatform::MacOs => {
+                        "Ensure `sudo` is installed or run with `--elevator osascript` for a graphical administrator prompt."
+                    }
+                };
                 Err(CleanerError::PrivilegeEscalationFailed {
                     backend: "sudo".to_string(),
                     reason: "sudo is not installed".to_string(),
-                    hint: Some(
-                        "Install `sudo` or run with `--elevator pkexec` in a desktop session with Polkit."
-                            .to_string(),
-                    ),
+                    hint: Some(hint.to_string()),
                 })
             }
         }
         PrivilegeEscalator::Auto => {
             if is_root {
-                Ok(EffectiveEscalator::DirectRoot)
-            } else if has_display && has_pkexec {
-                Ok(EffectiveEscalator::Pkexec)
-            } else if has_sudo {
-                Ok(EffectiveEscalator::Sudo)
-            } else if has_pkexec {
-                Ok(EffectiveEscalator::Pkexec)
-            } else {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "auto".to_string(),
-                    reason: "neither `pkexec` nor `sudo` is installed".to_string(),
-                    hint: Some(
-                        "Install `polkit` (`pkexec`) or `sudo`, or run the CLI as root for privileged system actions."
-                            .to_string(),
-                    ),
-                })
+                return Ok(EffectiveEscalator::DirectRoot);
+            }
+            match platform {
+                HostPlatform::Linux => {
+                    if has_display && has_pkexec {
+                        Ok(EffectiveEscalator::Pkexec)
+                    } else if has_sudo {
+                        Ok(EffectiveEscalator::Sudo)
+                    } else if has_pkexec {
+                        Ok(EffectiveEscalator::Pkexec)
+                    } else {
+                        Err(CleanerError::PrivilegeEscalationFailed {
+                            backend: "auto".to_string(),
+                            reason: "neither `pkexec` nor `sudo` is installed".to_string(),
+                            hint: Some(
+                                "Install `polkit` (`pkexec`) or `sudo`, or run the CLI as root for privileged system actions."
+                                    .to_string(),
+                            ),
+                        })
+                    }
+                }
+                HostPlatform::MacOs => {
+                    if has_sudo {
+                        Ok(EffectiveEscalator::Sudo)
+                    } else if has_osascript {
+                        Ok(EffectiveEscalator::Osascript)
+                    } else {
+                        Err(CleanerError::PrivilegeEscalationFailed {
+                            backend: "auto".to_string(),
+                            reason: "neither `sudo` nor `osascript` is available".to_string(),
+                            hint: Some(
+                                "Run the CLI via `sudo` or as root for privileged system actions."
+                                    .to_string(),
+                            ),
+                        })
+                    }
+                }
             }
         }
     }
@@ -216,8 +375,61 @@ pub fn classify_pkexec_failure(err: CleanerError) -> CleanerError {
     }
 }
 
+/// Converts macOS `osascript` SecurityAgent failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
+pub fn classify_osascript_failure(err: CleanerError) -> CleanerError {
+    let is_osascript = |prog: &str| prog == "osascript" || prog == "/usr/bin/osascript";
+    match err {
+        CleanerError::CommandNotFound { ref program } if is_osascript(program) => {
+            CleanerError::PrivilegeEscalationFailed {
+                backend: "osascript".to_string(),
+                reason: "osascript is not available".to_string(),
+                hint: Some(
+                    "Run from a terminal with `bit-janitor clean --elevator sudo`.".to_string(),
+                ),
+            }
+        }
+        CleanerError::CommandFailed {
+            ref program,
+            ref stderr,
+            ..
+        } if is_osascript(program) => {
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("(-128)")
+                || lower.contains("user canceled")
+                || lower.contains("user cancelled")
+            {
+                CleanerError::PrivilegeEscalationFailed {
+                    backend: "osascript".to_string(),
+                    reason: "authentication was cancelled by the user".to_string(),
+                    hint: None,
+                }
+            } else if lower.contains("(-1713)")
+                || lower.contains("no user interaction allowed")
+                || lower.contains("user interaction is not allowed")
+                || lower.contains("(-60005)")
+                || lower.contains("(-60006)")
+                || lower.contains("(-60007)")
+                || lower.contains("authorization")
+            {
+                CleanerError::PrivilegeEscalationFailed {
+                    backend: "osascript".to_string(),
+                    reason:
+                        "macOS administrator authentication failed or no interactive GUI session is available"
+                            .to_string(),
+                    hint: Some(
+                        "Run from a terminal with `bit-janitor clean --elevator sudo`.".to_string(),
+                    ),
+                }
+            } else {
+                err
+            }
+        }
+        other => other,
+    }
+}
+
 /// Resolves a Nix CLI executable (`nix`, `nix-env`, `nix-collect-garbage`, etc.) by checking
-/// `PATH` first via [`CommandRunner::command_exists`], then standard standalone Nix profile locations.
+/// `PATH` first via [`CommandRunner::command_exists`], then standard system/standalone Nix profile locations.
 pub fn resolve_nix_bin(
     runner: &dyn CommandRunner,
     home_dir: &Path,
@@ -229,6 +441,7 @@ pub fn resolve_nix_bin(
     }
 
     let candidates = [
+        PathBuf::from("/run/current-system/sw/bin").join(program),
         PathBuf::from("/nix/var/nix/profiles/default/bin").join(program),
         home_dir.join(".nix-profile/bin").join(program),
         xdg_state_home.join("nix/profile/bin").join(program),
@@ -257,16 +470,71 @@ pub fn shell_quote(arg: &str) -> String {
     format!("'{escaped}'")
 }
 
-/// Builds a strict `sh -eu` script executing `commands` sequentially with `LC_ALL=C`.
+/// Escapes a string literal for embedding inside AppleScript double quotes (`"..."`).
+///
+/// Rejects NUL bytes and unsafe ASCII control characters (`< 0x20` other than `\n`, `\r`, `\t`).
+pub fn escape_applescript_string(input: &str) -> Result<String> {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '\0' => {
+                return Err(CleanerError::InvalidConfig(
+                    "interior NUL byte in AppleScript string".to_string(),
+                ));
+            }
+            c if c.is_ascii() && (c as u8) < 0x20 && !matches!(c, '\n' | '\r' | '\t') => {
+                return Err(CleanerError::InvalidConfig(format!(
+                    "unsafe control character (0x{:02x}) in AppleScript string",
+                    c as u8
+                )));
+            }
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a strict `sh -eu` script executing `commands` sequentially with `LC_ALL=C`
+/// and a safe root-owned Nix `PATH` fallback (never including user-writable Homebrew directories).
 pub fn build_privileged_batch_script(commands: &[CommandSpec]) -> String {
-    let mut lines = Vec::with_capacity(commands.len() + 2);
+    let mut lines = Vec::with_capacity(commands.len() + 3);
     lines.push("set -eu".to_string());
     lines.push("export LC_ALL=C".to_string());
+    lines.push(
+        "export PATH=\"${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\""
+            .to_string(),
+    );
     for cmd in commands {
         lines.push(cmd.display_command());
     }
     lines.join("\n")
 }
+
+/// Builds a single AppleScript `do shell script ... with administrator privileges` invocation
+/// wrapping the POSIX-quoted privileged batch inside `/bin/sh -eu -c ...`.
+pub fn build_osascript_privileged_script(commands: &[CommandSpec]) -> Result<String> {
+    let batch = build_privileged_batch_script(commands);
+    let shell_cmd = format!("/bin/sh -eu -c {}", shell_quote(&batch));
+    let escaped = escape_applescript_string(&shell_cmd)?;
+    Ok(format!(
+        "do shell script \"{escaped}\" with prompt \"BitJanitor requires administrator privileges to complete the selected cleanup tasks.\" with administrator privileges without altering line endings"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_UNPRIVILEGED_FALLBACK_PATHS: &[&str] = &[
+    "/run/current-system/sw/bin",
+    "/nix/var/nix/profiles/default/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/opt/podman/bin",
+    "/Applications/Docker.app/Contents/Resources/bin",
+];
 
 /// Production [`CommandRunner`] executing real host binaries and privileged batches.
 #[derive(Debug, Clone)]
@@ -282,10 +550,10 @@ impl Default for SystemCommandRunner {
 }
 
 impl SystemCommandRunner {
-    /// Creates a [`SystemCommandRunner`] strictly using `pkexec` (required for GUI mode).
+    /// Creates a [`SystemCommandRunner`] configured for GUI privilege escalation (`pkexec` on Linux, `osascript` on macOS).
     pub fn new() -> Self {
         Self {
-            escalator: PrivilegeEscalator::Pkexec,
+            escalator: PrivilegeEscalator::platform_gui(),
             non_interactive: false,
         }
     }
@@ -299,17 +567,46 @@ impl SystemCommandRunner {
     }
 
     fn has_graphical_display() -> bool {
-        env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            || env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                || env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        }
+    }
+
+    fn has_osascript(&self) -> bool {
+        Self::is_executable_file(Path::new("/usr/bin/osascript"))
+            || self.command_exists("osascript")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn augmented_macos_path() -> std::ffi::OsString {
+        let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+            .map(|p| env::split_paths(&p).collect())
+            .unwrap_or_default();
+        for extra in MACOS_UNPRIVILEGED_FALLBACK_PATHS {
+            let p = PathBuf::from(extra);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        env::join_paths(dirs)
+            .unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"))
     }
 
     /// Resolves the concrete elevation backend for the current host environment.
     pub fn effective_escalator(&self) -> Result<EffectiveEscalator> {
         resolve_effective_escalator(
+            HostPlatform::current(),
             self.escalator,
             is_running_as_root(),
             Self::has_graphical_display(),
             self.command_exists("pkexec"),
+            self.has_osascript(),
             self.command_exists("sudo"),
         )
     }
@@ -321,6 +618,11 @@ impl SystemCommandRunner {
     }
 
     fn run_sudo_batch(&self, script: &str) -> Result<CommandOutput> {
+        let gui_alt = match HostPlatform::current() {
+            HostPlatform::Linux => "`--elevator pkexec` in a desktop session",
+            HostPlatform::MacOs => "`--elevator osascript` in a desktop session",
+        };
+
         if !self.non_interactive && stdin_is_tty() {
             let child = Command::new("sudo")
                 .args(["--", "sh", "-eu", "-c", script])
@@ -334,10 +636,7 @@ impl SystemCommandRunner {
                         CleanerError::PrivilegeEscalationFailed {
                             backend: "sudo".to_string(),
                             reason: "sudo is not installed".to_string(),
-                            hint: Some(
-                                "Install `sudo` or run with `--elevator pkexec` in a desktop session."
-                                    .to_string(),
-                            ),
+                            hint: Some(format!("Install `sudo` or run with {gui_alt}.")),
                         }
                     } else {
                         CleanerError::io("sudo", e)
@@ -377,7 +676,9 @@ impl SystemCommandRunner {
         match self.run("sudo", &["-n", "--", "sh", "-eu", "-c", script]) {
             Ok(out) => Ok(out),
             Err(CleanerError::CommandFailed { ref stderr, .. })
-                if stderr.to_ascii_lowercase().contains("a password is required")
+                if stderr
+                    .to_ascii_lowercase()
+                    .contains("a password is required")
                     || stderr
                         .to_ascii_lowercase()
                         .contains("a terminal is required") =>
@@ -385,10 +686,9 @@ impl SystemCommandRunner {
                 Err(CleanerError::PrivilegeEscalationFailed {
                     backend: "sudo".to_string(),
                     reason: stderr.clone(),
-                    hint: Some(
-                        "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use `--elevator pkexec` in a desktop session."
-                            .to_string(),
-                    ),
+                    hint: Some(format!(
+                        "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use {gui_alt}."
+                    )),
                 })
             }
             Err(err) => Err(err),
@@ -398,19 +698,21 @@ impl SystemCommandRunner {
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let output = Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
-            .output()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    CleanerError::CommandNotFound {
-                        program: program.to_string(),
-                    }
-                } else {
-                    CleanerError::io(program, e)
+        let mut cmd = Command::new(program);
+        cmd.args(args).env("LC_ALL", "C");
+        #[cfg(target_os = "macos")]
+        {
+            cmd.env("PATH", Self::augmented_macos_path());
+        }
+        let output = cmd.output().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CleanerError::CommandNotFound {
+                    program: program.to_string(),
                 }
-            })?;
+            } else {
+                CleanerError::io(program, e)
+            }
+        })?;
 
         let status_code = output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -441,13 +743,30 @@ impl CommandRunner for SystemCommandRunner {
             return Ok(CommandOutput::ok(""));
         }
 
-        let script = build_privileged_batch_script(commands);
         match self.effective_escalator()? {
-            EffectiveEscalator::DirectRoot => self.run("sh", &["-eu", "-c", &script]),
-            EffectiveEscalator::Pkexec => self
-                .run("pkexec", &["sh", "-eu", "-c", &script])
-                .map_err(classify_pkexec_failure),
-            EffectiveEscalator::Sudo => self.run_sudo_batch(&script),
+            EffectiveEscalator::DirectRoot => {
+                let script = build_privileged_batch_script(commands);
+                self.run("sh", &["-eu", "-c", &script])
+            }
+            EffectiveEscalator::Pkexec => {
+                let script = build_privileged_batch_script(commands);
+                self.run("pkexec", &["sh", "-eu", "-c", &script])
+                    .map_err(classify_pkexec_failure)
+            }
+            EffectiveEscalator::Osascript => {
+                let applescript = build_osascript_privileged_script(commands)?;
+                let osascript_bin = if Self::is_executable_file(Path::new("/usr/bin/osascript")) {
+                    "/usr/bin/osascript"
+                } else {
+                    "osascript"
+                };
+                self.run(osascript_bin, &["-e", &applescript])
+                    .map_err(classify_osascript_failure)
+            }
+            EffectiveEscalator::Sudo => {
+                let script = build_privileged_batch_script(commands);
+                self.run_sudo_batch(&script)
+            }
         }
     }
 
@@ -456,22 +775,39 @@ impl CommandRunner for SystemCommandRunner {
             return Self::is_executable_file(Path::new(program));
         }
 
-        let Some(path_var) = env::var_os("PATH") else {
-            return false;
-        };
+        if let Some(path_var) = env::var_os("PATH")
+            && env::split_paths(&path_var).any(|dir| Self::is_executable_file(&dir.join(program)))
+        {
+            return true;
+        }
 
-        env::split_paths(&path_var).any(|dir| Self::is_executable_file(&dir.join(program)))
+        #[cfg(target_os = "macos")]
+        {
+            if MACOS_UNPRIVILEGED_FALLBACK_PATHS
+                .iter()
+                .any(|dir| Self::is_executable_file(&Path::new(dir).join(program)))
+            {
+                return true;
+            }
+        }
+
+        false
     }
 
     fn privilege_backend_label(&self) -> &'static str {
         match self.effective_escalator() {
             Ok(EffectiveEscalator::DirectRoot) => "root",
             Ok(EffectiveEscalator::Pkexec) => "pkexec",
+            Ok(EffectiveEscalator::Osascript) => "osascript",
             Ok(EffectiveEscalator::Sudo) => "sudo",
             Err(_) => match self.escalator {
                 PrivilegeEscalator::Pkexec => "pkexec",
+                PrivilegeEscalator::Osascript => "osascript",
                 PrivilegeEscalator::Sudo => "sudo",
-                PrivilegeEscalator::Auto => "pkexec/sudo",
+                PrivilegeEscalator::Auto => match HostPlatform::current() {
+                    HostPlatform::Linux => "pkexec/sudo",
+                    HostPlatform::MacOs => "sudo/osascript",
+                },
             },
         }
     }
@@ -698,64 +1034,361 @@ mod tests {
 
     #[test]
     fn resolves_effective_privilege_escalator_for_all_host_environments() {
-        // Strict pkexec (GUI default)
+        // Linux: strict pkexec (GUI default)
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Pkexec, false, true, true, true)
-                .unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Pkexec,
+                false,
+                true,
+                true,
+                false,
+                true
+            )
+            .unwrap(),
             EffectiveEscalator::Pkexec
         );
-        let missing_pkexec =
-            resolve_effective_escalator(PrivilegeEscalator::Pkexec, false, true, false, true)
-                .unwrap_err();
+        let missing_pkexec = resolve_effective_escalator(
+            HostPlatform::Linux,
+            PrivilegeEscalator::Pkexec,
+            false,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap_err();
         assert!(matches!(
             missing_pkexec,
             CleanerError::PrivilegeEscalationFailed { ref backend, .. } if backend == "pkexec"
         ));
+        assert!(matches!(
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Osascript,
+                false,
+                true,
+                true,
+                false,
+                true
+            ),
+            Err(CleanerError::PrivilegeEscalationFailed { ref backend, .. }) if backend == "osascript"
+        ));
 
-        // Explicit sudo
+        // Linux: explicit sudo
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Sudo, false, true, true, true).unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Sudo,
+                false,
+                true,
+                true,
+                false,
+                true
+            )
+            .unwrap(),
             EffectiveEscalator::Sudo
         );
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Sudo, true, false, false, false)
-                .unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Sudo,
+                true,
+                false,
+                false,
+                false,
+                false
+            )
+            .unwrap(),
             EffectiveEscalator::DirectRoot
         );
         assert!(matches!(
-            resolve_effective_escalator(PrivilegeEscalator::Sudo, false, true, true, false),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Sudo,
+                false,
+                true,
+                true,
+                false,
+                false
+            ),
             Err(CleanerError::PrivilegeEscalationFailed { ref backend, .. }) if backend == "sudo"
         ));
 
-        // Auto mode
+        // Linux: Auto mode
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Auto, true, false, false, false)
-                .unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Auto,
+                true,
+                false,
+                false,
+                false,
+                false
+            )
+            .unwrap(),
             EffectiveEscalator::DirectRoot
         );
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Auto, false, true, true, true).unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Auto,
+                false,
+                true,
+                true,
+                false,
+                true
+            )
+            .unwrap(),
             EffectiveEscalator::Pkexec
         );
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Auto, false, false, true, true)
-                .unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Auto,
+                false,
+                false,
+                true,
+                false,
+                true
+            )
+            .unwrap(),
             EffectiveEscalator::Sudo
         );
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Auto, false, true, false, true)
-                .unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Auto,
+                false,
+                true,
+                false,
+                false,
+                true
+            )
+            .unwrap(),
             EffectiveEscalator::Sudo
         );
         assert_eq!(
-            resolve_effective_escalator(PrivilegeEscalator::Auto, false, false, true, false)
-                .unwrap(),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Auto,
+                false,
+                false,
+                true,
+                false,
+                false
+            )
+            .unwrap(),
             EffectiveEscalator::Pkexec
         );
         assert!(matches!(
-            resolve_effective_escalator(PrivilegeEscalator::Auto, false, false, false, false),
+            resolve_effective_escalator(
+                HostPlatform::Linux,
+                PrivilegeEscalator::Auto,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             Err(CleanerError::PrivilegeEscalationFailed { ref backend, .. }) if backend == "auto"
         ));
+
+        // macOS: strict osascript (GUI default), auto prefers sudo, pkexec rejected
+        assert_eq!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Osascript,
+                false,
+                true,
+                false,
+                true,
+                true
+            )
+            .unwrap(),
+            EffectiveEscalator::Osascript
+        );
+        assert!(matches!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Osascript,
+                false,
+                true,
+                false,
+                false,
+                true
+            ),
+            Err(CleanerError::PrivilegeEscalationFailed { ref backend, .. }) if backend == "osascript"
+        ));
+        assert!(matches!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Pkexec,
+                false,
+                true,
+                true,
+                true,
+                true
+            ),
+            Err(CleanerError::PrivilegeEscalationFailed { ref backend, .. }) if backend == "pkexec"
+        ));
+        assert_eq!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Auto,
+                true,
+                true,
+                false,
+                true,
+                true
+            )
+            .unwrap(),
+            EffectiveEscalator::DirectRoot
+        );
+        assert_eq!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Auto,
+                false,
+                true,
+                false,
+                true,
+                true
+            )
+            .unwrap(),
+            EffectiveEscalator::Sudo
+        );
+        assert_eq!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Auto,
+                false,
+                true,
+                false,
+                true,
+                false
+            )
+            .unwrap(),
+            EffectiveEscalator::Osascript
+        );
+        assert!(matches!(
+            resolve_effective_escalator(
+                HostPlatform::MacOs,
+                PrivilegeEscalator::Auto,
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            Err(CleanerError::PrivilegeEscalationFailed { ref backend, .. }) if backend == "auto"
+        ));
+    }
+
+    #[test]
+    fn escapes_applescript_strings_and_builds_safe_osascript_batch() {
+        let escaped =
+            escape_applescript_string("a\"b\\c\nd\te\rf$(whoami)`id` 'quoted' ü").unwrap();
+        assert_eq!(escaped, "a\\\"b\\\\c\\nd\\te\\rf$(whoami)`id` 'quoted' ü");
+
+        assert!(matches!(
+            escape_applescript_string("bad\0nul"),
+            Err(CleanerError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            escape_applescript_string("bad\x07bell"),
+            Err(CleanerError::InvalidConfig(_))
+        ));
+
+        let cmds = vec![CommandSpec::new(
+            "/run/current-system/sw/bin/nix-env",
+            [
+                "--profile",
+                "/nix/var/nix/profiles/system",
+                "--delete-generations",
+                "12",
+                "path with \"quotes\" and 'single' and $(echo nope) and \\slash",
+            ],
+            true,
+        )];
+
+        let batch = build_privileged_batch_script(&cmds);
+        assert!(batch.contains("/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"));
+        assert!(!batch.contains("/opt/homebrew"));
+
+        let script = build_osascript_privileged_script(&cmds).unwrap();
+        assert!(script.starts_with("do shell script \"/bin/sh -eu -c 'set -eu\\n"));
+        assert!(script.ends_with("with administrator privileges without altering line endings"));
+        assert!(script.contains("\\\"quotes\\\""));
+        assert!(script.contains("\\\\slash"));
+    }
+
+    #[test]
+    fn classifies_osascript_failures_with_actionable_diagnostics() {
+        let not_found = classify_osascript_failure(CleanerError::CommandNotFound {
+            program: "/usr/bin/osascript".to_string(),
+        });
+        assert!(matches!(
+            not_found,
+            CleanerError::PrivilegeEscalationFailed {
+                ref backend,
+                hint: Some(ref h),
+                ..
+            } if backend == "osascript" && h.contains("--elevator sudo")
+        ));
+
+        let canceled = classify_osascript_failure(CleanerError::CommandFailed {
+            program: "/usr/bin/osascript".to_string(),
+            args: vec![],
+            status: Some(1),
+            stderr: "execution error: User canceled. (-128)".to_string(),
+        });
+        assert!(matches!(
+            canceled,
+            CleanerError::PrivilegeEscalationFailed {
+                ref backend,
+                ref reason,
+                hint: None,
+            } if backend == "osascript" && reason.contains("cancelled")
+        ));
+
+        let no_gui = classify_osascript_failure(CleanerError::CommandFailed {
+            program: "/usr/bin/osascript".to_string(),
+            args: vec![],
+            status: Some(1),
+            stderr: "execution error: No user interaction allowed. (-1713)".to_string(),
+        });
+        assert!(matches!(
+            no_gui,
+            CleanerError::PrivilegeEscalationFailed {
+                ref backend,
+                hint: Some(ref h),
+                ..
+            } if backend == "osascript" && h.contains("--elevator sudo")
+        ));
+
+        // Inner script failure must not be masked as an authentication cancellation
+        let inner_failure = classify_osascript_failure(CleanerError::CommandFailed {
+            program: "/usr/bin/osascript".to_string(),
+            args: vec![],
+            status: Some(1),
+            stderr: "nix-collect-garbage: unexpected store error (1)".to_string(),
+        });
+        assert!(matches!(inner_failure, CleanerError::CommandFailed { .. }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_osascript_round_trips_escaped_shell_arguments_without_privileges() {
+        let payload = "hello \"world\" 'single' \\back $(safe) `safe`";
+        let shell_cmd = format!("printf '%s' {}", shell_quote(payload));
+        let escaped = escape_applescript_string(&shell_cmd).unwrap();
+        let script = format!("do shell script \"{escaped}\" without altering line endings");
+        let runner = SystemCommandRunner::new();
+        let out = runner
+            .run("/usr/bin/osascript", &["-e", &script])
+            .expect("osascript unprivileged round-trip");
+        assert_eq!(out.stdout, payload);
     }
 
     #[test]
@@ -822,6 +1455,13 @@ mod tests {
         assert_eq!(
             resolve_nix_bin(&path_runner, home, state, "nix").as_deref(),
             Some("nix")
+        );
+
+        let system_sw_runner =
+            MockCommandRunner::new().with_available("/run/current-system/sw/bin/nix");
+        assert_eq!(
+            resolve_nix_bin(&system_sw_runner, home, state, "nix").as_deref(),
+            Some("/run/current-system/sw/bin/nix")
         );
 
         let multi_user_runner =

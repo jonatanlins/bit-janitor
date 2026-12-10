@@ -2,12 +2,12 @@
 name = "bit-janitor"
 version = "0.1.0"
 edition = "2024"
-description = "Nix-first disk-cleaning and maintenance application for NixOS and Linux"
+description = "Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS"
 license = "MIT"
 repository = "https://github.com/jonatanlins/bit-janitor"
 readme = "README.md"
-keywords = ["nix", "nixos", "linux", "cleaner", "iced"]
-categories = ["command-line-utilities", "gui", "os::linux-apis"]
+keywords = ["nix", "nixos", "nix-darwin", "cleaner", "iced"]
+categories = ["command-line-utilities", "gui", "os::linux-apis", "os::macos-apis"]
 
 [features]
 default = ["gui"]

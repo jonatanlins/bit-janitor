@@ -1,15 +1,21 @@
+use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
-use crate::core::safety::{measure_path_bytes, safe_remove_dir_contents, safe_remove_file};
+use crate::core::safety::{
+    assert_safe_direct_delete, measure_path_bytes, safe_remove_dir_all, safe_remove_dir_contents,
+    safe_remove_file,
+};
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
     ScanContext, ScanItem, ScanReport,
 };
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const TRASH_SUBDIRS: &[&str] = &["files", "info", "expunged"];
+const MACOS_TRASH_IGNORED_NAMES: &[&str] = &[".DS_Store", ".localized"];
 
-/// Cleaner module for the Freedesktop user Trash directory (`trash`).
+/// Cleaner module for user Trash (`$XDG_DATA_HOME/Trash` on Linux, `~/.Trash` on macOS).
 #[derive(Debug, Default)]
 pub struct TrashModule;
 
@@ -19,7 +25,10 @@ impl TrashModule {
     }
 
     fn trash_dir(ctx: &ScanContext) -> PathBuf {
-        ctx.xdg_data_home.join("Trash")
+        match ctx.platform {
+            HostPlatform::Linux => ctx.xdg_data_home.join("Trash"),
+            HostPlatform::MacOs => ctx.home_dir.join(".Trash"),
+        }
     }
 
     fn inspect_subdir(sub: &Path, warnings: &mut Vec<String>) -> (usize, u64) {
@@ -133,6 +142,180 @@ impl TrashModule {
             n => format!("{n} items in {} (permanently deleted)", trash_dir.display()),
         }
     }
+
+    fn macos_fda_reason() -> String {
+        "macOS denied access to ~/.Trash (grant Full Disk Access to BitJanitor or your terminal in System Settings -> Privacy & Security -> Full Disk Access to inspect and empty Trash)".to_string()
+    }
+
+    fn scan_macos_trash(&self, trash_dir: &Path) -> ScanReport {
+        let mut items = Vec::new();
+        let mut warnings = Vec::new();
+
+        match fs::symlink_metadata(trash_dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => {
+                warnings.push(format!(
+                    "Skipping Trash directory because {} is a symlink or not a directory",
+                    trash_dir.display()
+                ));
+                return ScanReport {
+                    module_id: self.id().to_string(),
+                    module_name: self.name().to_string(),
+                    module_description: self.description().to_string(),
+                    risk_level: self.risk_level(),
+                    requires_root: self.requires_root(),
+                    available: true,
+                    unavailable_reason: None,
+                    items,
+                    warnings,
+                };
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return ScanReport {
+                    module_id: self.id().to_string(),
+                    module_name: self.name().to_string(),
+                    module_description: self.description().to_string(),
+                    risk_level: self.risk_level(),
+                    requires_root: self.requires_root(),
+                    available: true,
+                    unavailable_reason: None,
+                    items,
+                    warnings,
+                };
+            }
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return ScanReport {
+                    module_id: self.id().to_string(),
+                    module_name: self.name().to_string(),
+                    module_description: self.description().to_string(),
+                    risk_level: self.risk_level(),
+                    requires_root: self.requires_root(),
+                    available: false,
+                    unavailable_reason: Some(Self::macos_fda_reason()),
+                    items,
+                    warnings,
+                };
+            }
+            Err(err) => {
+                warnings.push(format!("Cannot inspect {}: {err}", trash_dir.display()));
+                return ScanReport {
+                    module_id: self.id().to_string(),
+                    module_name: self.name().to_string(),
+                    module_description: self.description().to_string(),
+                    risk_level: self.risk_level(),
+                    requires_root: self.requires_root(),
+                    available: true,
+                    unavailable_reason: None,
+                    items,
+                    warnings,
+                };
+            }
+        }
+
+        let entries = match fs::read_dir(trash_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return ScanReport {
+                    module_id: self.id().to_string(),
+                    module_name: self.name().to_string(),
+                    module_description: self.description().to_string(),
+                    risk_level: self.risk_level(),
+                    requires_root: self.requires_root(),
+                    available: false,
+                    unavailable_reason: Some(Self::macos_fda_reason()),
+                    items,
+                    warnings,
+                };
+            }
+            Err(err) => {
+                warnings.push(format!("Cannot read {}: {err}", trash_dir.display()));
+                return ScanReport {
+                    module_id: self.id().to_string(),
+                    module_name: self.name().to_string(),
+                    module_description: self.description().to_string(),
+                    risk_level: self.risk_level(),
+                    requires_root: self.requires_root(),
+                    available: true,
+                    unavailable_reason: None,
+                    items,
+                    warnings,
+                };
+            }
+        };
+
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let name = entry.file_name();
+            if MACOS_TRASH_IGNORED_NAMES.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            count += 1;
+            total_bytes = total_bytes.saturating_add(measure_path_bytes(&entry.path()));
+        }
+
+        if count > 0 {
+            items.push(ScanItem {
+                id: "trash:user".to_string(),
+                title: "User Trash".to_string(),
+                description: Self::format_item_description(count, trash_dir),
+                path: Some(trash_dir.to_path_buf()),
+                size_bytes: total_bytes,
+                size_estimated: false,
+                risk_level: RiskLevel::Moderate,
+                selected_by_default: true,
+                requires_root: false,
+            });
+        }
+
+        ScanReport {
+            module_id: self.id().to_string(),
+            module_name: self.name().to_string(),
+            module_description: self.description().to_string(),
+            risk_level: self.risk_level(),
+            requires_root: self.requires_root(),
+            available: true,
+            unavailable_reason: None,
+            items,
+            warnings,
+        }
+    }
+
+    fn empty_macos_trash_dir(trash_dir: &Path) -> Result<u64> {
+        let meta = fs::symlink_metadata(trash_dir).map_err(|e| CleanerError::io(trash_dir, e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CleanerError::UnsafePath {
+                path: trash_dir.to_path_buf(),
+                reason: "refusing to empty Trash through a symlink or non-directory".to_string(),
+            });
+        }
+        assert_safe_direct_delete(trash_dir)?;
+
+        let mut freed = 0u64;
+        let entries = fs::read_dir(trash_dir).map_err(|e| CleanerError::io(trash_dir, e))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| CleanerError::io(trash_dir, e))?;
+            if entry.file_name().to_string_lossy() == ".localized" {
+                continue;
+            }
+            let child = entry.path();
+            assert_safe_direct_delete(&child)?;
+            let child_bytes = measure_path_bytes(&child);
+            let child_meta =
+                fs::symlink_metadata(&child).map_err(|e| CleanerError::io(&child, e))?;
+            if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+                safe_remove_dir_all(&child)?;
+            } else {
+                safe_remove_file(&child)?;
+            }
+            freed = freed.saturating_add(child_bytes);
+        }
+
+        Ok(freed)
+    }
 }
 
 impl CleanerModule for TrashModule {
@@ -145,7 +328,12 @@ impl CleanerModule for TrashModule {
     }
 
     fn description(&self) -> &'static str {
-        "Permanently empties the user Trash directory ($XDG_DATA_HOME/Trash or ~/.local/share/Trash)"
+        match HostPlatform::current() {
+            HostPlatform::Linux => {
+                "Permanently empties the user Trash directory ($XDG_DATA_HOME/Trash or ~/.local/share/Trash)"
+            }
+            HostPlatform::MacOs => "Permanently empties the macOS user Trash (~/.Trash)",
+        }
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -157,9 +345,13 @@ impl CleanerModule for TrashModule {
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
+        let trash_dir = Self::trash_dir(ctx);
+        if ctx.platform == HostPlatform::MacOs {
+            return Ok(self.scan_macos_trash(&trash_dir));
+        }
+
         let mut items = Vec::new();
         let mut warnings = Vec::new();
-        let trash_dir = Self::trash_dir(ctx);
 
         let inspect_root = match fs::symlink_metadata(&trash_dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => true,
@@ -249,7 +441,11 @@ impl CleanerModule for TrashModule {
                     status: ActionStatus::DryRun,
                 });
             } else {
-                match Self::empty_trash_dir(&trash_dir) {
+                let empty_res = match ctx.scan.platform {
+                    HostPlatform::Linux => Self::empty_trash_dir(&trash_dir),
+                    HostPlatform::MacOs => Self::empty_macos_trash_dir(&trash_dir),
+                };
+                match empty_res {
                     Ok(freed) => {
                         logs.push(format!("Emptied Trash: {}", trash_dir.display()));
                         bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
@@ -509,5 +705,100 @@ mod tests {
         assert!(sub_report.items.is_empty());
         assert!(!sub_report.warnings.is_empty());
         assert!(target_dir.join("files/keep.txt").exists());
+    }
+
+    #[test]
+    fn macos_scans_and_empties_flat_trash_preserving_dir_and_localized_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let trash = home.join(".Trash");
+        let nested_dir = trash.join("old-folder");
+        let outside_target = root.join("important.txt");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(&outside_target, vec![b'Z'; 4096]).unwrap();
+
+        let trashed_file = trash.join("installer.dmg");
+        let nested_file = nested_dir.join("notes.txt");
+        let localized = trash.join(".localized");
+        let ds_store = trash.join(".DS_Store");
+        let trashed_link = trash.join("alias-to-outside");
+        fs::write(&trashed_file, vec![0u8; 2048]).unwrap();
+        fs::write(&nested_file, vec![0u8; 512]).unwrap();
+        fs::write(&localized, b"").unwrap();
+        fs::write(&ds_store, vec![0u8; 256]).unwrap();
+        symlink(&outside_target, &trashed_link).unwrap();
+
+        let ctx = ScanContext::for_macos_home(Arc::new(MockCommandRunner::new()), home);
+        let module = TrashModule::new();
+
+        let scan = module.scan(&ctx).expect("scan");
+        assert!(scan.available);
+        assert_eq!(scan.items.len(), 1);
+        assert!(scan.items[0].description.contains("3 items in "));
+        // Excludes .DS_Store/.localized and does not follow symlink target (4096 bytes)
+        assert!(scan.items[0].size_bytes >= 2048 + 512);
+        assert!(scan.items[0].size_bytes < 4096);
+
+        let clean_ctx = CleanContext::new(ctx.clone());
+        let dry = module.clean(&clean_ctx, true).expect("dry-run");
+        assert_eq!(dry.actions[0].status, ActionStatus::DryRun);
+        assert!(trashed_file.exists());
+
+        let live = module.clean(&clean_ctx, false).expect("clean");
+        assert!(live.errors.is_empty());
+        assert_eq!(live.actions[0].status, ActionStatus::Cleaned);
+        assert!(trash.is_dir());
+        assert!(localized.exists());
+        assert!(!trashed_file.exists());
+        assert!(!nested_file.exists());
+        assert!(fs::symlink_metadata(&trashed_link).is_err());
+        assert_eq!(fs::read(&outside_target).unwrap().len(), 4096);
+
+        let rescan = module.scan(&ctx).expect("rescan");
+        assert!(rescan.items.is_empty());
+    }
+
+    #[test]
+    fn macos_refuses_symlinked_trash_and_reports_tcc_permission_denied() {
+        use crate::core::sys::is_running_as_root;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let real_target = root.join("keep-dir");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&real_target).unwrap();
+        fs::write(real_target.join("keep.txt"), b"safe").unwrap();
+
+        let trash_path = home.join(".Trash");
+        symlink(&real_target, &trash_path).unwrap();
+
+        let ctx = ScanContext::for_macos_home(Arc::new(MockCommandRunner::new()), home.clone());
+        let module = TrashModule::new();
+        let sym_scan = module.scan(&ctx).expect("scan symlinked ~/.Trash");
+        assert!(sym_scan.available);
+        assert!(sym_scan.items.is_empty());
+        assert!(!sym_scan.warnings.is_empty());
+
+        if !is_running_as_root() {
+            fs::remove_file(&trash_path).unwrap();
+            fs::create_dir_all(&trash_path).unwrap();
+            fs::write(trash_path.join("item.txt"), b"x").unwrap();
+            fs::set_permissions(&trash_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let denied_scan = module.scan(&ctx).expect("scan EPERM ~/.Trash");
+            let _ = fs::set_permissions(&trash_path, fs::Permissions::from_mode(0o755));
+
+            assert!(!denied_scan.available);
+            assert!(
+                denied_scan
+                    .unavailable_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("Full Disk Access")
+            );
+        }
     }
 }

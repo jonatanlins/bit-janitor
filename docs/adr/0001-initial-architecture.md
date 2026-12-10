@@ -1,6 +1,6 @@
 # ADR-0001: Single-Crate Architecture, Privilege Isolation, and Nix Flake Packaging
 
-- **Status:** Accepted (Decision #3 and #4 amended by [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md))
+- **Status:** Accepted (Decision #3 and #4 amended by [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md) and [ADR-0003](./0003-macos-support-and-cross-platform-privileges.md))
 - **Date:** 2026-12-09
 
 ## Context
