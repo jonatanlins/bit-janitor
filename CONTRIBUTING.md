@@ -29,6 +29,6 @@ nix develop --command cargo test --no-default-features
 nix flake check --print-build-logs
 ```
 
-## Commit Style
+## Commit Style & Versioning
 
-Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`) with concise imperative subjects (< 72 characters).
+Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `ci:`, or `feat!:` / `BREAKING CHANGE:`) with concise imperative subjects (< 72 characters). Do not manually bump manifest versions or edit `CHANGELOG.md`; `release-please` automates semantic versioning, changelog generation, and release tagging from Conventional Commits merged to `main`.

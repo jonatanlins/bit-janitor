@@ -38,9 +38,10 @@ nix build --no-link .#default .#cli
    - Always update relevant documentation (`README.md`, `AGENTS.md`, `docs/architecture.md`, `docs/adr/`, or `CHANGELOG.md`) whenever code changes affect architecture, behavior, commands, or structure.
    - Whenever you notice any documentation that is outdated, inaccurate, or contradicts the current codebase—even outside the immediate task—update it (or flag it explicitly if it involves an architectural decision).
 
-## Git & Commits
+## Versioning & Commits
 
-- Follow **Conventional Commits** (`feat:`, `fix:`, `docs:`, `refactor:`, `chore:`, `test:`). Scope when helpful (e.g., `feat(core): ...`, `feat(gui): ...`).
+- **Conventional Commits:** All commits and PR titles must strictly follow **Conventional Commits** (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `ci:`, `test:`, or `feat!:` / `BREAKING CHANGE:`). Scope when helpful (e.g., `feat(core): ...`, `feat(gui): ...`).
+- **Automated Releases:** Agents and developers must **never** manually edit `version` fields in manifests (`Cargo.toml`, `flake.nix`, `packaging/*`) or manually edit `CHANGELOG.md`; all version bumps, changelog updates, and Git tags are managed automatically by `release-please` (`release-please-config.json`, `.release-please-manifest.json`, `.github/workflows/release.yml`).
 - Keep commit messages in English, imperative mood, concise subject line (< 72 chars).
 - Never commit secrets, `.env` files, or local scratch artifacts. Keep `Cargo.lock` and `flake.lock` tracked.
 

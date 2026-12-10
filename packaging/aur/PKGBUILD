@@ -1,6 +1,6 @@
 # Maintainer: Jonatan Lins <https://github.com/jonatanlins>
 pkgname=bit-janitor
-pkgver=0.1.0
+pkgver=0.1.0 # x-release-please-version
 pkgrel=1
 pkgdesc="Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Arch Linux, and Linux"
 arch=('x86_64' 'aarch64')

@@ -168,6 +168,7 @@ environment.systemPackages = [
 ### Option 1: GitHub Release Archives (`aarch64` & `x86_64`)
 
 - **GUI + CLI (`bit-janitor-v*-macos.zip`):** Contains `BitJanitor.app` (with embedded `Contents/MacOS/bit-janitor` CLI binary):
+  <!-- x-release-please-start-version -->
   ```bash
   ditto -xk bit-janitor-v0.1.0-aarch64-macos.zip /Applications/
   # Optional: symlink CLI onto PATH
@@ -178,6 +179,7 @@ environment.systemPackages = [
   tar -xzf bit-janitor-cli-v0.1.0-aarch64-macos.tar.gz
   sudo install -m755 bit-janitor-cli-v0.1.0-aarch64-macos/bit-janitor /usr/local/bin/bit-janitor
   ```
+  <!-- x-release-please-end -->
 
 > **Gatekeeper & macOS Permissions Notes:**
 > - **Gatekeeper (unsigned/ad-hoc releases):** If you see *"BitJanitor cannot be opened because the developer cannot be verified"*, allow it under **System Settings → Privacy & Security** or run `xattr -dr com.apple.quarantine /Applications/BitJanitor.app`.
@@ -209,6 +211,7 @@ To assemble a `.app` bundle locally from `target/release/bit-janitor`, install `
 ### Option 1: GitHub Release Tarballs (`x86_64` & `aarch64`)
 
 Download the latest archive from GitHub Releases:
+<!-- x-release-please-start-version -->
 - **GUI + CLI (`*-linux.tar.gz`, glibc `2.35+`):** Includes `bit-janitor`, `bit-janitor.desktop`, and `bit-janitor.svg`:
   ```bash
   tar -xzf bit-janitor-v0.1.0-x86_64-linux.tar.gz
@@ -222,6 +225,7 @@ Download the latest archive from GitHub Releases:
   tar -xzf bit-janitor-cli-v0.1.0-x86_64-linux-musl.tar.gz
   sudo install -Dm755 bit-janitor-cli-v0.1.0-x86_64-linux-musl/bit-janitor /usr/local/bin/bit-janitor
   ```
+<!-- x-release-please-end -->
 
 ### Option 2: Arch Linux (AUR Metadata)
 
@@ -301,8 +305,10 @@ See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-i
 - `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform.rs`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
 - `src/cli/` (`bit_janitor::cli`) — `clap` CLI (`modules`, `scan`, `clean`) and human/JSON formatters.
 - `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode hardware-instrument GUI (`BITJANITOR · BJ-01`) with dynamic channel sidebar, bento overview + disk meter, category badges, retention/min-age controls, warnings, dynamic Caution confirmation modal, and collapsible execution log drawer.
+- `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
+- `.github/workflows/` & `release-please-config.json` — CI checks (`ci.yml`) and automated semantic versioning, changelog generation, and multi-platform binary release publishing (`release.yml` via `release-please`).
 
-## Development
+## Development & Releases
 
 ```bash
 nix develop --command cargo fmt --all -- --check
@@ -312,6 +318,8 @@ nix develop --command cargo test --all-features
 nix develop --command cargo test --no-default-features
 nix flake check --print-build-logs
 ```
+
+Releases and semantic version bumps are automated via [`release-please`](https://github.com/googleapis/release-please) in [`.github/workflows/release.yml`](./.github/workflows/release.yml) using [Conventional Commits](https://www.conventionalcommits.org/). Merging Conventional Commits to `main` opens or updates a Release PR that bumps `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `flake.nix`, `packaging/`, and `README.md` together; merging that Release PR creates the Git tag, GitHub Release, and cross-platform Linux/macOS binary artifacts.
 
 ## License
 

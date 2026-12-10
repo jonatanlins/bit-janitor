@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "d9aeb78eb97684970677c21c9a32625cc04ae095",
+  "packages": {
+    ".": {
+      "release-type": "rust",
+      "package-name": "bit-janitor",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "flake.nix"
+        },
+        {
+          "type": "generic",
+          "path": "packaging/homebrew/Casks/bit-janitor.rb"
+        },
+        {
+          "type": "generic",
+          "path": "packaging/homebrew/Formula/bit-janitor-cli.rb"
+        },
+        {
+          "type": "generic",
+          "path": "packaging/macos/Info.plist"
+        },
+        {
+          "type": "generic",
+          "path": "packaging/rpm/bit-janitor.spec"
+        },
+        {
+          "type": "generic",
+          "path": "packaging/aur/PKGBUILD"
+        },
+        {
+          "type": "generic",
+          "path": "packaging/aur/cli/PKGBUILD"
+        },
+        {
+          "type": "generic",
+          "path": "README.md"
+        }
+      ]
+    }
+  }
+}
