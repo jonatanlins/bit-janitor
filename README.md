@@ -170,14 +170,14 @@ environment.systemPackages = [
 - **GUI + CLI (`bit-janitor-v*-macos.zip`):** Contains `BitJanitor.app` (with embedded `Contents/MacOS/bit-janitor` CLI binary):
   <!-- x-release-please-start-version -->
   ```bash
-  ditto -xk bit-janitor-v0.1.0-aarch64-macos.zip /Applications/
+  ditto -xk bit-janitor-v0.2.0-macos.zip /Applications/
   # Optional: symlink CLI onto PATH
   sudo ln -sf /Applications/BitJanitor.app/Contents/MacOS/bit-janitor /usr/local/bin/bit-janitor
   ```
 - **Headless CLI (`bit-janitor-cli-v*-macos.tar.gz`):**
   ```bash
-  tar -xzf bit-janitor-cli-v0.1.0-aarch64-macos.tar.gz
-  sudo install -m755 bit-janitor-cli-v0.1.0-aarch64-macos/bit-janitor /usr/local/bin/bit-janitor
+  tar -xzf bit-janitor-cli-v0.2.0-macos.tar.gz
+  sudo install -m755 bit-janitor-cli-v0.2.0-macos/bit-janitor /usr/local/bin/bit-janitor
   ```
   <!-- x-release-please-end -->
 
@@ -214,16 +214,16 @@ Download the latest archive from GitHub Releases:
 <!-- x-release-please-start-version -->
 - **GUI + CLI (`*-linux.tar.gz`, glibc `2.35+`):** Includes `bit-janitor`, `bit-janitor.desktop`, and `bit-janitor.svg`:
   ```bash
-  tar -xzf bit-janitor-v0.1.0-x86_64-linux.tar.gz
-  cd bit-janitor-v0.1.0-x86_64-linux
+  tar -xzf bit-janitor-v0.2.0-linux.tar.gz
+  cd bit-janitor-v0.2.0-linux
   install -Dm755 bit-janitor ~/.local/bin/bit-janitor
   install -Dm644 bit-janitor.desktop ~/.local/share/applications/bit-janitor.desktop
   install -Dm644 bit-janitor.svg ~/.local/share/icons/hicolor/scalable/apps/bit-janitor.svg
   ```
 - **Headless CLI (`*-linux-musl.tar.gz`, statically linked):** Zero runtime dependencies; works on any Linux distro including Alpine and minimal servers:
   ```bash
-  tar -xzf bit-janitor-cli-v0.1.0-x86_64-linux-musl.tar.gz
-  sudo install -Dm755 bit-janitor-cli-v0.1.0-x86_64-linux-musl/bit-janitor /usr/local/bin/bit-janitor
+  tar -xzf bit-janitor-cli-v0.2.0-linux-musl.tar.gz
+  sudo install -Dm755 bit-janitor-cli-v0.2.0-linux-musl/bit-janitor /usr/local/bin/bit-janitor
   ```
 <!-- x-release-please-end -->
 

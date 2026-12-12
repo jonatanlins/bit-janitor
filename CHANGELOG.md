@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/jonatanlins/bit-janitor/compare/bit-janitor-v0.1.0...bit-janitor-v0.2.0) (2026-12-12)
+
+
+### Features
+
+* add macOS (aarch64-darwin and x86_64-darwin) support ([b1df176](https://github.com/jonatanlins/bit-janitor/commit/b1df176745a121303cc5f95d18e54d64b1d41e33))
+* add multi-OS capability registry and native OS cleaners ([ead69c9](https://github.com/jonatanlins/bit-janitor/commit/ead69c982dc8e84a9eb2e621c3d9986db74df3c0))
+* add user trash cleaner module and yarn cache target ([c883415](https://github.com/jonatanlins/bit-janitor/commit/c8834152d80f8358691c2c06496a3cbf6bd73adf))
+* **ci:** add automated semantic versioning with release-please ([4318d44](https://github.com/jonatanlins/bit-janitor/commit/4318d447e09b02fbaab8db43fc6279f40515e6cf))
+* **core,cli,gui:** support non-NixOS Linux, env vars, and CLI --elevator ([b5fdec6](https://github.com/jonatanlins/bit-janitor/commit/b5fdec6c6f0aedc1a434311e2e57198932969e92))
+* initial implementation of nix-cleaner ([41d08de](https://github.com/jonatanlins/bit-janitor/commit/41d08de52e15368f87f1796f429ee9cb7ff3464f))
+* **nix:** add flake overlays, NixOS module, and named package outputs ([43a8dcb](https://github.com/jonatanlins/bit-janitor/commit/43a8dcbeb347b946f19592ebb92175738c6955b1))
+
 ## [Unreleased]
 
 ### Added
