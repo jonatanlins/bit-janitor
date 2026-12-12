@@ -80,21 +80,35 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     if has_caution {
-        notices = notices.push(
-            container(
-                text("Caution: One or more Caution-level items (such as unused container volumes) are selected and cannot be recovered once pruned.")
-                    .size(12)
-                    .color(theme::RISK_CAUTION_FG),
+        let caution_titles = app.selected_caution_titles();
+        let preview_items: Vec<&str> = caution_titles.iter().take(3).map(String::as_str).collect();
+        let extra = caution_titles.len().saturating_sub(3);
+        let caution_copy = if preview_items.is_empty() {
+            "Caution: One or more Caution-level items are selected and cannot be recovered once removed."
+                .to_string()
+        } else if extra > 0 {
+            format!(
+                "Caution: Caution-level items selected ({}, +{extra} more). Review carefully before confirming.",
+                preview_items.join(", ")
             )
-            .padding(10)
-            .width(Fill)
-            .style(|_| {
-                theme::badge_container_style(
-                    theme::RISK_CAUTION_FG,
-                    theme::RISK_CAUTION_BG,
-                    theme::RISK_CAUTION_BORDER,
-                )
-            }),
+        } else {
+            format!(
+                "Caution: Caution-level items selected ({}). Review carefully before confirming.",
+                preview_items.join(", ")
+            )
+        };
+
+        notices = notices.push(
+            container(text(caution_copy).size(12).color(theme::RISK_CAUTION_FG))
+                .padding(10)
+                .width(Fill)
+                .style(|_| {
+                    theme::badge_container_style(
+                        theme::RISK_CAUTION_FG,
+                        theme::RISK_CAUTION_BG,
+                        theme::RISK_CAUTION_BORDER,
+                    )
+                }),
         );
     }
 

@@ -4,8 +4,8 @@ use crate::core::format::parse_human_size;
 use crate::core::safety::safe_remove_file;
 use crate::core::sys::current_uid;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
-    ScanContext, ScanItem, ScanReport,
+    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
+    RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -276,8 +276,16 @@ impl CleanerModule for NixStoreModule {
         "Nix Store & Orphan GC Roots"
     }
 
+    fn short_name(&self) -> &'static str {
+        "Nix Store & Roots"
+    }
+
     fn description(&self) -> &'static str {
         "Finds forgotten result* GC root symlinks in your home directory and runs Nix garbage collection / store optimisation"
+    }
+
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::Nix
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -321,6 +329,8 @@ impl CleanerModule for NixStoreModule {
                 module_id: self.id().to_string(),
                 module_name: self.name().to_string(),
                 module_description: self.description().to_string(),
+                category: self.category(),
+                retention_mode: self.retention_mode(),
                 risk_level: self.risk_level(),
                 requires_root: self.requires_root(),
                 available: false,
@@ -420,6 +430,8 @@ impl CleanerModule for NixStoreModule {
             module_id: self.id().to_string(),
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
+            category: self.category(),
+            retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
             requires_root: self.requires_root(),
             available: true,

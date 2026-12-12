@@ -1,6 +1,6 @@
 # ADR-0003: macOS Support, Cross-Platform Privilege Escalation, APFS Metrics, and Distribution
 
-- **Status:** Accepted (amends Decision #3 and #4 of [ADR-0001](./0001-initial-architecture.md) and Decision #3 of [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md))
+- **Status:** Accepted (amends Decision #3 and #4 of [ADR-0001](./0001-initial-architecture.md) and Decision #3 of [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md); extended by [ADR-0004](./0004-multi-os-module-registry-and-resilient-batching.md))
 - **Date:** 2026-12-09
 
 ## Context

@@ -5,8 +5,8 @@ use crate::core::safety::{
     safe_remove_dir_contents,
 };
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
-    ScanContext, ScanItem, ScanReport,
+    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
+    RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use std::path::PathBuf;
 
@@ -14,7 +14,6 @@ use std::path::PathBuf;
 enum TargetPlatform {
     All,
     LinuxOnly,
-    MacOsOnly,
 }
 
 impl TargetPlatform {
@@ -22,7 +21,6 @@ impl TargetPlatform {
         match self {
             Self::All => true,
             Self::LinuxOnly => host == HostPlatform::Linux,
-            Self::MacOsOnly => host == HostPlatform::MacOs,
         }
     }
 }
@@ -172,14 +170,6 @@ const CACHE_TARGETS: &[CacheTarget] = &[
         dirs: &[CacheDir::MacOsCache("pip"), CacheDir::XdgCache("pip")],
         native_cmd: Some((&["pip", "pip3"], &["cache", "purge"])),
     },
-    CacheTarget {
-        id_suffix: "homebrew",
-        title: "Homebrew download cache",
-        description: "Downloaded Homebrew bottles and cask archives (~/Library/Caches/Homebrew; preserves installed formulae and casks)",
-        platform: TargetPlatform::MacOsOnly,
-        dirs: &[CacheDir::MacOsCache("Homebrew")],
-        native_cmd: None,
-    },
 ];
 
 /// Cleaner module for user & developer caches (`dev_caches`).
@@ -246,15 +236,23 @@ impl CleanerModule for DevCachesModule {
         "Developer & User Caches"
     }
 
+    fn short_name(&self) -> &'static str {
+        "Dev Caches"
+    }
+
     fn description(&self) -> &'static str {
         match HostPlatform::current() {
             HostPlatform::Linux => {
                 "Clears Nix evaluation, thumbnail, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
             }
             HostPlatform::MacOs => {
-                "Clears Nix evaluation, Homebrew, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
+                "Clears Nix evaluation, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
             }
         }
+    }
+
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::Developer
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -297,6 +295,8 @@ impl CleanerModule for DevCachesModule {
             module_id: self.id().to_string(),
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
+            category: self.category(),
+            retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
             requires_root: self.requires_root(),
             available: true,
@@ -747,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_discovers_library_caches_and_homebrew_while_skipping_linux_thumbnails() {
+    fn macos_discovers_library_caches_without_homebrew_or_linux_thumbnails() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");
 
@@ -778,13 +778,13 @@ mod tests {
         let scan = module.scan(&scan_ctx).expect("scan");
 
         assert!(!scan.items.iter().any(|i| i.id == "dev_caches:thumbnails"));
+        assert!(!scan.items.iter().any(|i| i.id == "dev_caches:homebrew"));
         for (id, expected) in [
             ("dev_caches:pip", 100u64),
             ("dev_caches:uv", 200),
             ("dev_caches:go", 300),
             ("dev_caches:yarn", 400),
             ("dev_caches:pnpm", 500),
-            ("dev_caches:homebrew", 600),
         ] {
             let item = scan
                 .items
@@ -798,13 +798,14 @@ mod tests {
             .clean(&CleanContext::new(scan_ctx), false)
             .expect("clean");
         assert!(report.errors.is_empty());
-        assert_eq!(report.bytes_reclaimed, 100 + 200 + 300 + 400 + 500 + 600);
+        assert_eq!(report.bytes_reclaimed, 100 + 200 + 300 + 400 + 500);
         assert!(!pip_file.exists());
         assert!(!uv_file.exists());
         assert!(!go_file.exists());
         assert!(!yarn_file.exists());
         assert!(!pnpm_file.exists());
-        assert!(!brew_file.exists());
+        // Homebrew graduated into dedicated `homebrew` module
+        assert!(brew_file.exists());
         assert!(linux_thumb.exists());
     }
 }

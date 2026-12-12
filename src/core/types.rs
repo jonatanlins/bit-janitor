@@ -1,5 +1,6 @@
 use crate::core::command::{CommandRunner, CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
+use crate::core::platform::{CapabilityProbePaths, HostCapabilities};
 use crate::core::safety::{assert_safe_user_clean_dir, canonical_or_normalized};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -29,12 +30,67 @@ impl fmt::Display for RiskLevel {
     }
 }
 
-/// Retention settings governing which old Nix / Home Manager generations may be removed.
+/// Functional category grouping for cleaner modules in CLI and GUI listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleCategory {
+    Nix,
+    #[default]
+    System,
+    PackageManager,
+    Developer,
+    User,
+}
+
+impl ModuleCategory {
+    /// Short badge label displayed in GUI cards and detail headers.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nix => "Nix",
+            Self::System => "System",
+            Self::PackageManager => "Packages",
+            Self::Developer => "Developer",
+            Self::User => "User",
+        }
+    }
+}
+
+/// Noun unit used for retention controls in UIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionUnit {
+    Generations,
+    Snapshots,
+}
+
+impl RetentionUnit {
+    pub const fn plural_label(self) -> &'static str {
+        match self {
+            Self::Generations => "generations",
+            Self::Snapshots => "snapshots",
+        }
+    }
+}
+
+/// Retention policy capabilities supported by a [`CleanerModule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionMode {
+    #[default]
+    None,
+    GenerationsAndAge {
+        unit: RetentionUnit,
+    },
+    PackageVersions,
+}
+
+/// Retention settings governing which old Nix / Home Manager generations, Btrfs snapshots,
+/// or Pacman package cache versions may be removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
-    /// Keep at least the newest `N` generations (active generation is always kept).
+    /// Keep at least the newest `N` generations, snapshots, or package versions.
     pub keep_generations: Option<usize>,
-    /// Only delete generations older than `D` days (when combined with `keep_generations`, both protections apply).
+    /// Only delete generations/snapshots older than `D` days (combined conservatively with `keep_generations`).
     pub older_than_days: Option<u64>,
 }
 
@@ -67,6 +123,10 @@ pub struct ScanReport {
     pub module_id: String,
     pub module_name: String,
     pub module_description: String,
+    #[serde(default)]
+    pub category: ModuleCategory,
+    #[serde(default)]
+    pub retention_mode: RetentionMode,
     pub risk_level: RiskLevel,
     pub requires_root: bool,
     pub available: bool,
@@ -150,6 +210,8 @@ pub struct CleanReport {
 pub struct PrivilegedTask {
     pub module_id: String,
     pub item_id: String,
+    #[serde(default)]
+    pub item_ids: Vec<String>,
     pub description: String,
     pub estimated_bytes: u64,
     pub commands: Vec<CommandSpec>,
@@ -159,6 +221,7 @@ pub struct PrivilegedTask {
 #[derive(Clone)]
 pub struct ScanContext {
     pub platform: HostPlatform,
+    pub capabilities: HostCapabilities,
     pub runner: Arc<dyn CommandRunner>,
     pub home_dir: PathBuf,
     pub xdg_cache_home: PathBuf,
@@ -170,6 +233,14 @@ pub struct ScanContext {
     pub nix_store_dir: PathBuf,
     pub nix_daemon_socket: PathBuf,
     pub switch_to_configuration_bin: PathBuf,
+    pub ostree_booted_path: PathBuf,
+    pub dnf4_cache_dir: PathBuf,
+    pub dnf5_cache_dir: PathBuf,
+    pub rpm_ostree_cache_dir: PathBuf,
+    pub pacman_cache_dir: PathBuf,
+    pub zypper_cache_dir: PathBuf,
+    pub coredump_dir: PathBuf,
+    pub homebrew_cache_dir: PathBuf,
     pub cargo_home: PathBuf,
     pub go_path: PathBuf,
     pub go_cache: PathBuf,
@@ -270,9 +341,13 @@ impl ScanContext {
         let xdg_state_home = home_dir.join(".local/state");
         let hm_profiles_dir = xdg_state_home.join("nix/profiles");
         let go_cache = xdg_cache_home.join("go-build");
+        let probes = CapabilityProbePaths::for_home(HostPlatform::Linux, home_dir.clone());
+        let capabilities =
+            HostCapabilities::detect(HostPlatform::Linux, None, runner.as_ref(), &probes);
 
         Self {
             platform: HostPlatform::Linux,
+            capabilities,
             runner,
             xdg_cache_home,
             xdg_data_home,
@@ -283,6 +358,14 @@ impl ScanContext {
             nix_store_dir: home_dir.join("nix_store"),
             nix_daemon_socket: home_dir.join("nix_daemon_socket"),
             switch_to_configuration_bin: home_dir.join("switch-to-configuration"),
+            ostree_booted_path: probes.ostree_booted,
+            dnf4_cache_dir: home_dir.join("var_cache_dnf"),
+            dnf5_cache_dir: home_dir.join("var_cache_libdnf5"),
+            rpm_ostree_cache_dir: home_dir.join("var_cache_rpm_ostree"),
+            pacman_cache_dir: home_dir.join("var_cache_pacman_pkg"),
+            zypper_cache_dir: home_dir.join("var_cache_zypp"),
+            coredump_dir: probes.coredump_dir,
+            homebrew_cache_dir: probes.homebrew_cache_dir,
             cargo_home: home_dir.join(".cargo"),
             go_path: home_dir.join("go"),
             go_cache,
@@ -300,9 +383,15 @@ impl ScanContext {
     /// Constructs a hermetic macOS [`ScanContext`] rooted under `home_dir` for unit and integration tests.
     pub fn for_macos_home(runner: Arc<dyn CommandRunner>, home_dir: PathBuf) -> Self {
         let mut ctx = Self::for_home(runner, home_dir.clone());
+        let probes = CapabilityProbePaths::for_home(HostPlatform::MacOs, home_dir.clone());
         ctx.platform = HostPlatform::MacOs;
+        ctx.capabilities =
+            HostCapabilities::detect(HostPlatform::MacOs, None, ctx.runner.as_ref(), &probes);
         ctx.go_cache = home_dir.join("Library/Caches/go-build");
         ctx.switch_to_configuration_bin = PathBuf::new();
+        ctx.ostree_booted_path = PathBuf::new();
+        ctx.coredump_dir = PathBuf::new();
+        ctx.homebrew_cache_dir = probes.homebrew_cache_dir;
         ctx
     }
 
@@ -353,9 +442,12 @@ impl ScanContext {
             HostPlatform::Linux => PathBuf::from("/run/current-system/bin/switch-to-configuration"),
             HostPlatform::MacOs => PathBuf::new(),
         };
+        let capabilities = HostCapabilities::from_host(runner.as_ref(), &home, &xdg_state_home);
+        let homebrew_cache_dir = home.join("Library/Caches/Homebrew");
 
         Ok(Self {
             platform,
+            capabilities,
             runner,
             home_dir: home,
             xdg_cache_home,
@@ -367,6 +459,14 @@ impl ScanContext {
             nix_store_dir: PathBuf::from("/nix/store"),
             nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
             switch_to_configuration_bin,
+            ostree_booted_path: PathBuf::from("/run/ostree-booted"),
+            dnf4_cache_dir: PathBuf::from("/var/cache/dnf"),
+            dnf5_cache_dir: PathBuf::from("/var/cache/libdnf5"),
+            rpm_ostree_cache_dir: PathBuf::from("/var/cache/rpm-ostree"),
+            pacman_cache_dir: PathBuf::from("/var/cache/pacman/pkg"),
+            zypper_cache_dir: PathBuf::from("/var/cache/zypp"),
+            coredump_dir: PathBuf::from("/var/lib/systemd/coredump"),
+            homebrew_cache_dir,
             cargo_home,
             go_path,
             go_cache,
@@ -392,6 +492,16 @@ pub struct CleanContext {
     pub include_volumes: bool,
     /// Enables opt-in `nix store optimise` when `selected_item_ids` is `None`.
     pub optimise_store: bool,
+    /// Enables opt-in `dnf autoremove` (Caution) when `selected_item_ids` is `None`.
+    pub include_autoremove: bool,
+    /// Enables opt-in `pacman -Rns` orphan package removal (Caution) when `selected_item_ids` is `None`.
+    pub include_orphans: bool,
+    /// Enables opt-in Xcode `Archives` removal (Caution) when `selected_item_ids` is `None`.
+    pub include_xcode_archives: bool,
+    /// Enables opt-in APFS local Time Machine snapshot deletion when `selected_item_ids` is `None`.
+    pub include_apfs_snapshots: bool,
+    /// Enables opt-in `rpm-ostree cleanup --rollback` (Caution) when `selected_item_ids` is `None`.
+    pub include_ostree_rollback: bool,
     /// Optional shared queue used by `Engine::clean_all` to batch all privileged commands into one elevated call.
     pub privileged_queue: Option<Arc<Mutex<Vec<PrivilegedTask>>>>,
 }
@@ -404,6 +514,11 @@ impl CleanContext {
             selected_item_ids: None,
             include_volumes: false,
             optimise_store: false,
+            include_autoremove: false,
+            include_orphans: false,
+            include_xcode_archives: false,
+            include_apfs_snapshots: false,
+            include_ostree_rollback: false,
             privileged_queue: None,
         }
     }
@@ -422,6 +537,21 @@ impl CleanContext {
         if self.optimise_store && item.id == "nix_store:optimise" {
             return true;
         }
+        if self.include_autoremove && item.id == "fedora_dnf:autoremove" {
+            return true;
+        }
+        if self.include_orphans && item.id == "arch_pacman:orphans" {
+            return true;
+        }
+        if self.include_xcode_archives && item.id == "xcode:archives" {
+            return true;
+        }
+        if self.include_apfs_snapshots && item.id.starts_with("apfs_snapshots:tm:") {
+            return true;
+        }
+        if self.include_ostree_rollback && item.id == "fedora_dnf:ostree_rollback" {
+            return true;
+        }
         false
     }
 }
@@ -430,7 +560,16 @@ impl CleanContext {
 pub trait CleanerModule: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
+    fn short_name(&self) -> &'static str {
+        self.name()
+    }
     fn description(&self) -> &'static str;
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::System
+    }
+    fn retention_mode(&self) -> RetentionMode {
+        RetentionMode::None
+    }
     fn risk_level(&self) -> RiskLevel;
     fn requires_root(&self) -> bool;
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport>;

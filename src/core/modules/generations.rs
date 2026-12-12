@@ -1,8 +1,9 @@
 use crate::core::command::{CommandSpec, HostPlatform, resolve_nix_bin};
 use crate::core::error::{CleanerError, Result};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
-    RetentionPolicy, RiskLevel, ScanContext, ScanItem, ScanReport,
+    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
+    PrivilegedTask, RetentionMode, RetentionPolicy, RetentionUnit, RiskLevel, ScanContext,
+    ScanItem, ScanReport,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{HashMap, HashSet};
@@ -330,8 +331,22 @@ impl CleanerModule for GenerationsModule {
         "NixOS / nix-darwin & Home Manager Generations"
     }
 
+    fn short_name(&self) -> &'static str {
+        "Generations"
+    }
+
     fn description(&self) -> &'static str {
         "Removes old NixOS / nix-darwin system and Home Manager profile generations (refreshes boot menu on NixOS)"
+    }
+
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::Nix
+    }
+
+    fn retention_mode(&self) -> RetentionMode {
+        RetentionMode::GenerationsAndAge {
+            unit: RetentionUnit::Generations,
+        }
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -390,6 +405,8 @@ impl CleanerModule for GenerationsModule {
                 module_id: self.id().to_string(),
                 module_name: self.name().to_string(),
                 module_description: self.description().to_string(),
+                category: self.category(),
+                retention_mode: self.retention_mode(),
                 risk_level: self.risk_level(),
                 requires_root: false,
                 available: false,
@@ -461,6 +478,8 @@ impl CleanerModule for GenerationsModule {
             module_id: self.id().to_string(),
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
+            category: self.category(),
+            retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
             requires_root: has_sys_profiles,
             available: true,
@@ -663,10 +682,13 @@ impl CleanerModule for GenerationsModule {
                         selected_sys.len()
                     )
                 };
+                let sys_item_ids: Vec<String> =
+                    selected_sys.iter().map(|(_, i)| i.id.clone()).collect();
                 let mut q = queue.lock().expect("lock privileged queue");
                 q.push(PrivilegedTask {
                     module_id: self.id().to_string(),
                     item_id: "generations:system:batch".to_string(),
+                    item_ids: sys_item_ids,
                     description: task_desc,
                     estimated_bytes: sys_est_bytes,
                     commands: cmds,

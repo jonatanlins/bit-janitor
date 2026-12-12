@@ -4,18 +4,20 @@ use crate::core::Engine;
 use crate::core::command::{CommandRunner, PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_bytes;
+use crate::core::platform::HostCapabilities;
 use crate::core::sys::primary_disk_usage;
 use crate::core::types::{CleanContext, RetentionPolicy, ScanContext};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-/// BitJanitor — Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS.
+/// BitJanitor — Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, Arch, openSUSE, Linux, and macOS.
 #[derive(Debug, Parser)]
 #[command(
     name = "bit-janitor",
     version,
-    about = "Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS"
+    about = "Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, Arch, openSUSE, Linux, and macOS"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -54,6 +56,20 @@ pub enum Commands {
     Scan(ScanArgs),
     /// Clean selected categories (supports --dry-run and retention policies).
     Clean(CleanArgs),
+    /// List cleaner modules detected for this host (or all built-in modules with --all).
+    Modules(ModulesArgs),
+}
+
+/// Arguments for `bit-janitor modules`.
+#[derive(Debug, Args, Clone)]
+pub struct ModulesArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Include all built-in cleaner modules regardless of detected OS/distro.
+    #[arg(long)]
+    pub all: bool,
 }
 
 /// Arguments for `bit-janitor scan`.
@@ -63,15 +79,19 @@ pub struct ScanArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Keep the newest N generations (default: 5).
+    /// Include all built-in cleaner modules regardless of detected OS/distro.
+    #[arg(long)]
+    pub all_modules: bool,
+
+    /// Keep the newest N generations, snapshots, or cached package versions (default: 5).
     #[arg(long, default_value_t = 5)]
     pub keep: usize,
 
-    /// Only target generations older than N days.
+    /// Only target generations or snapshots older than N days.
     #[arg(long)]
     pub days: Option<u64>,
 
-    /// Restrict operation to specific module ID(s) (repeatable).
+    /// Restrict operation to specific module ID(s) (repeatable; run `bit-janitor modules` to list IDs).
     #[arg(short = 'm', long = "module")]
     pub modules: Vec<String>,
 
@@ -99,15 +119,15 @@ pub struct CleanArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Keep the newest N generations (default: 5).
+    /// Keep the newest N generations, snapshots, or cached package versions (default: 5).
     #[arg(long, default_value_t = 5)]
     pub keep: usize,
 
-    /// Only target generations older than N days.
+    /// Only target generations or snapshots older than N days.
     #[arg(long)]
     pub days: Option<u64>,
 
-    /// Restrict operation to specific module ID(s) (repeatable).
+    /// Restrict operation to specific module ID(s) (repeatable; run `bit-janitor modules` to list IDs).
     #[arg(short = 'm', long = "module")]
     pub modules: Vec<String>,
 
@@ -130,6 +150,26 @@ pub struct CleanArgs {
     /// Opt in to running `nix store optimise` (hard-link deduplication).
     #[arg(long)]
     pub optimise_store: bool,
+
+    /// Opt in to removing unneeded Fedora packages via `dnf autoremove` (Caution).
+    #[arg(long)]
+    pub include_autoremove: bool,
+
+    /// Opt in to removing Arch Linux orphan packages via `pacman -Rns` (Caution).
+    #[arg(long)]
+    pub include_orphans: bool,
+
+    /// Opt in to clearing Xcode Archives (.xcarchive) on macOS (Caution).
+    #[arg(long)]
+    pub include_xcode_archives: bool,
+
+    /// Opt in to purging APFS local Time Machine snapshots on macOS (Moderate).
+    #[arg(long)]
+    pub include_apfs_snapshots: bool,
+
+    /// Opt in to pruning non-booted/unpinned rpm-ostree rollback deployments (Caution).
+    #[arg(long)]
+    pub include_ostree_rollback: bool,
 
     /// Privilege escalation backend for root-required actions.
     #[arg(long, value_enum, default_value_t = ElevatorArg::Auto)]
@@ -187,13 +227,50 @@ fn confirm_prompt(total_bytes: u64, privilege_backend: Option<&str>) -> Result<b
 
 /// Executes a parsed CLI command against the real host system.
 pub fn run(command: Commands) -> Result<()> {
-    let engine = Engine::default_modules();
-
     match command {
-        Commands::Scan(args) => {
-            let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
-            engine.validate_module_filter(filter)?;
+        Commands::Modules(args) => {
+            let runner = SystemCommandRunner::new();
+            let caps = HostCapabilities::from_host_env(&runner);
+            let active_ids: HashSet<String> = Engine::for_capabilities(&caps)
+                .modules()
+                .iter()
+                .map(|m| m.id().to_string())
+                .collect();
+            let all_engine = Engine::all_modules();
+            let descriptors: Vec<output::ModuleDescriptor> = all_engine
+                .modules()
+                .iter()
+                .filter_map(|m| {
+                    let active = active_ids.contains(m.id());
+                    if !args.all && !active {
+                        return None;
+                    }
+                    Some(output::ModuleDescriptor {
+                        id: m.id().to_string(),
+                        short_name: m.short_name().to_string(),
+                        name: m.name().to_string(),
+                        category: m.category(),
+                        risk_level: m.risk_level(),
+                        requires_root: m.requires_root(),
+                        retention_mode: m.retention_mode(),
+                        active_on_host: active,
+                        description: m.description().to_string(),
+                    })
+                })
+                .collect();
 
+            if args.json {
+                let json = output::render_modules_json(&caps, &descriptors)
+                    .map_err(|e| CleanerError::ParseError(e.to_string()))?;
+                println!("{json}");
+            } else {
+                let mut stdout = io::stdout().lock();
+                output::write_modules_human(&mut stdout, &caps, &descriptors, args.all)
+                    .map_err(|e| CleanerError::io("stdout", e))?;
+            }
+            Ok(())
+        }
+        Commands::Scan(args) => {
             let runner = Arc::new(SystemCommandRunner::new());
             let ctx = build_scan_context(
                 runner,
@@ -203,6 +280,14 @@ pub fn run(command: Commands) -> Result<()> {
                 args.journal_size,
                 args.tmp_days,
             )?;
+            let engine = if args.all_modules {
+                Engine::all_modules()
+            } else {
+                Engine::for_capabilities(&ctx.capabilities)
+            };
+            let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
+            engine.validate_module_filter(filter)?;
+
             let du = primary_disk_usage().ok();
             let reports = engine.scan_all(&ctx, filter)?;
 
@@ -218,9 +303,6 @@ pub fn run(command: Commands) -> Result<()> {
             Ok(())
         }
         Commands::Clean(args) => {
-            let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
-            engine.validate_module_filter(filter)?;
-
             let runner = Arc::new(SystemCommandRunner::with_escalator(
                 args.elevator.into(),
                 args.json,
@@ -233,9 +315,18 @@ pub fn run(command: Commands) -> Result<()> {
                 args.journal_size,
                 args.tmp_days,
             )?;
+            let engine = Engine::for_capabilities(&scan_ctx.capabilities);
+            let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
+            engine.validate_module_filter(filter)?;
+
             let mut clean_ctx = CleanContext::new(scan_ctx.clone());
             clean_ctx.include_volumes = args.include_volumes;
             clean_ctx.optimise_store = args.optimise_store;
+            clean_ctx.include_autoremove = args.include_autoremove;
+            clean_ctx.include_orphans = args.include_orphans;
+            clean_ctx.include_xcode_archives = args.include_xcode_archives;
+            clean_ctx.include_apfs_snapshots = args.include_apfs_snapshots;
+            clean_ctx.include_ostree_rollback = args.include_ostree_rollback;
 
             if !args.dry_run && !args.yes && !args.json {
                 let preview = engine.scan_all(&scan_ctx, filter)?;
@@ -330,6 +421,11 @@ mod tests {
             "7",
             "--include-volumes",
             "--optimise-store",
+            "--include-autoremove",
+            "--include-orphans",
+            "--include-xcode-archives",
+            "--include-apfs-snapshots",
+            "--include-ostree-rollback",
             "-y",
         ])
         .expect("parse clean");
@@ -340,10 +436,32 @@ mod tests {
                 assert_eq!(c.keep, 7);
                 assert!(c.include_volumes);
                 assert!(c.optimise_store);
+                assert!(c.include_autoremove);
+                assert!(c.include_orphans);
+                assert!(c.include_xcode_archives);
+                assert!(c.include_apfs_snapshots);
+                assert!(c.include_ostree_rollback);
                 assert_eq!(c.elevator, ElevatorArg::Auto);
                 assert!(c.yes);
             }
             _ => panic!("expected Clean"),
+        }
+
+        let scan_all = Cli::try_parse_from(["bit-janitor", "scan", "--all-modules"])
+            .expect("parse scan --all-modules");
+        match scan_all.command {
+            Some(Commands::Scan(s)) => assert!(s.all_modules),
+            _ => panic!("expected Scan"),
+        }
+
+        let mods = Cli::try_parse_from(["bit-janitor", "modules", "--all", "--json"])
+            .expect("parse modules");
+        match mods.command {
+            Some(Commands::Modules(m)) => {
+                assert!(m.all);
+                assert!(m.json);
+            }
+            _ => panic!("expected Modules"),
         }
 
         for (flag, expected) in [

@@ -4,21 +4,39 @@
 
 ## Features
 
-- **Six modular cleaners (Nix-first across Linux & macOS):**
-  1. **NixOS / `nix-darwin` & Home Manager Generations (`generations`)** — Lists old system (`/nix/var/nix/profiles/system-*-link`) and Home Manager (`$XDG_STATE_HOME/nix/profiles/home-manager-*-link` or legacy per-user profile) generations, protects the active generation, supports retention rules (`--keep <N>`, `--days <N>`), runs `nix-collect-garbage`, and refreshes the boot menu via `/run/current-system/bin/switch-to-configuration boot` on NixOS (skipped cleanly on `nix-darwin`). Works unprivileged for standalone Home Manager, and gracefully reports `Unavailable` when neither system nor Home Manager profiles exist.
-  2. **Nix Store & Orphan GC Roots (`nix_store`)** — Scans `$HOME` (configurable `--depth`, default `4`) for forgotten `result*` symlinks pointing to `/nix/store/*`, runs `nix-collect-garbage`, and supports optional `nix store optimise` hard-link deduplication (works with NixOS, `nix-darwin`, and standalone single-/multi-user Nix, or reports `Unavailable` when Nix is not installed). On macOS, automatically prunes TCC-protected top-level folders (`~/Library`, `~/Desktop`, `~/Documents`, `~/Downloads`, etc.) and opaque `.app` bundles to avoid permission popup storms.
-  3. **Containers (`containers`)** — Detects Docker and/or Podman, estimates reclaimable space from unused images, stopped containers, and build cache, and keeps volume pruning strictly opt-in (`Caution`).
-  4. **Developer & User Caches (`dev_caches`)** — Measures and clears Nix (`$XDG_CACHE_HOME/nix`), desktop thumbnails (`$XDG_CACHE_HOME/thumbnails`, Linux only), Homebrew download cache (`~/Library/Caches/Homebrew`, macOS only, preserving installed formulae/casks), `uv`, `npm` (`$NPM_CONFIG_CACHE`, `~/.npm`, `$XDG_CACHE_HOME/npm`), `pnpm`, Yarn Classic/Berry (`~/Library/Caches/Yarn` on macOS, `$XDG_CACHE_HOME/yarn`, `~/.yarn/berry/cache`, `$XDG_DATA_HOME/yarn/berry/cache`), Cargo (`$CARGO_HOME/registry/{cache,src}`, `$CARGO_HOME/git`, preserving `$CARGO_HOME/bin`), Go (`$GOCACHE` defaulting to `~/Library/Caches/go-build` on macOS, `$GOPATH/pkg/mod/cache`), and `pip` caches.
-  5. **System Logs & Temporary Files (`system_temp`)** — On Linux, checks `journalctl --disk-usage` and vacuums systemd journals (`--vacuum-size=200M`). Across Linux and macOS, cleans stale user-owned items in `/tmp`, `/var/tmp`, and macOS `$TMPDIR` (`/var/folders/...`) while protecting active Apple/session entries (`com.apple.*`, `TemporaryItems`, `Cleanup At Startup`, `ssh-`, `tmux-`, `systemd-private-`).
-  6. **User Trash (`trash`)** — Scans and permanently empties the Freedesktop user Trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`) on Linux, or `~/.Trash` on macOS (showing an actionable Full Disk Access notice if macOS TCC denies access).
+- **16 capability-aware modular cleaners across NixOS, Linux, and macOS:**
+  - Automatically detects the host OS, `/etc/os-release` distro family, and installed tools (`Engine::for_capabilities`) so only platform-relevant cleaners appear by default (`bit-janitor modules` lists active modules; `--all` / `--all-modules` reveals the full catalog):
+  - **Nix (shown on NixOS or when Nix / profiles are detected):**
+    1. **NixOS / `nix-darwin` & Home Manager Generations (`generations`)** — Lists old system (`/nix/var/nix/profiles/system-*-link`) and Home Manager (`$XDG_STATE_HOME/nix/profiles/home-manager-*-link` or legacy per-user profile) generations, protects the active generation, supports retention rules (`--keep <N>`, `--days <N>`), runs `nix-collect-garbage`, and refreshes the boot menu via `/run/current-system/bin/switch-to-configuration boot` on NixOS (skipped cleanly on `nix-darwin`). Works unprivileged for standalone Home Manager.
+    2. **Nix Store & Orphan GC Roots (`nix_store`)** — Scans `$HOME` (configurable `--depth`, default `4`) for forgotten `result*` symlinks pointing to `/nix/store/*`, runs `nix-collect-garbage`, and supports optional `nix store optimise` hard-link deduplication (pruning TCC-protected `$HOME` dirs and opaque `.app` bundles on macOS).
+  - **Fedora & Derivatives (`fedora_dnf`):**
+    3. **Fedora Packages (DNF4 / DNF5 / `rpm-ostree`) (`fedora_dnf`)** — Cleans DNF4 (`/var/cache/dnf`) and Fedora 41+ DNF5 (`/var/cache/libdnf5`) caches, keeps `dnf autoremove` strictly opt-in (`Caution`, `--include-autoremove`), and supports atomic Silverblue/Kinoite `rpm-ostree cleanup --base --repomd` while protecting booted/pinned/staged deployments (`--rollback` opt-in `Caution`).
+  - **Arch Linux & Derivatives (`arch_pacman`):**
+    4. **Arch Linux Packages (Pacman & AUR) (`arch_pacman`)** — Safely prunes `/var/cache/pacman/pkg` via `paccache -r -k <N>` (retention clamped to `>= 1`; never wipes `/var/cache/pacman/pkg` directly) and uninstalled packages (`paccache -r -u -k 0`), clears `yay` / `paru` caches while preserving `vcs.json` / `devel.toml`, and keeps `pacman -Rns` orphan removal strictly opt-in (`Caution`, `--include-orphans`).
+  - **openSUSE Tumbleweed / Leap (`opensuse_zypper`, `snapper`):**
+    5. **openSUSE Packages (`opensuse_zypper`)** — Clears Zypper caches (`zypper clean --all`) and purges superseded multiversion kernels (`zypper purge-kernels`).
+    6. **Btrfs Snapper Snapshots (`snapper`)** — Parses `snapper --utc --csvout` + `btrfs subvolume get-default /` to prune old snapshots using explicit snapshot IDs (`snapper -c <cfg> delete --sync <id>...`), strictly protecting `#0`, active, default, `important=yes`, and atomic pre/post pairs while enforcing `--keep >= 1` and conservative `--days` filtering.
+  - **Cross-Distro Linux (`flatpak`, `coredumps`):**
+    7. **Flatpak Unused Runtimes (`flatpak`)** — Detects and uninstalls unused `--user` and `--system` runtimes safely via `flatpak uninstall --unused --noninteractive`.
+    8. **Systemd Coredumps (`coredumps`)** — Measures regular `core.*` crash dumps in `/var/lib/systemd/coredump` (with `coredumpctl` fallback) and removes them safely.
+  - **macOS Native (`homebrew`, `xcode`, `apfs_snapshots`, `macos_caches`):**
+    9. **Homebrew Cache & Cleanup (`homebrew`)** — Graduated out of `dev_caches`; runs unprivileged `brew cleanup -s` (with `~/Library/Caches/Homebrew` fallback).
+    10. **Xcode Artifacts & Simulators (`xcode`)** — Clears `~/Library/Developer/Xcode/DerivedData` and unavailable simulators (`xcrun simctl delete unavailable`), keeps `Archives` strictly opt-in (`Caution`, `--include-xcode-archives`), and handles CLT-only Macs gracefully.
+    11. **APFS Local Time Machine Snapshots (`apfs_snapshots`)** — Lists and optionally purges `com.apple.TimeMachine.<timestamp>` snapshots via `tmutil deletelocalsnapshots` (`Moderate`, opt-in via `--include-apfs-snapshots`), strictly ignoring `com.apple.os.update-*` system snapshots.
+    12. **macOS App Caches & Logs (`macos_caches`)** — Cleans only a static compile-time allowlist of browser/IDE/app/log caches (never blanket `~/Library/Caches/*` or `~/Library/Logs/*`, never Safari TCC data, refuses symlinks).
+  - **Cross-Platform Core (always active):**
+    13. **Containers (`containers`)** — Detects Docker and/or Podman, estimates reclaimable space from unused images, stopped containers, and build cache, and keeps volume pruning strictly opt-in (`Caution`).
+    14. **Developer & User Caches (`dev_caches`)** — Clears Nix (`$XDG_CACHE_HOME/nix`), desktop thumbnails (Linux), `uv`, `npm`, `pnpm`, Yarn Classic/Berry, Cargo (preserving `$CARGO_HOME/bin`), Go, and `pip` caches.
+    15. **System Logs & Temporary Files (`system_temp`)** — Vacuums systemd journals on Linux (`--vacuum-size=200M`) and cleans stale user-owned items in `/tmp`, `/var/tmp`, and macOS `$TMPDIR` while protecting active Apple/session entries.
+    16. **User Trash (`trash`)** — Empties Freedesktop Trash (Linux) or `~/.Trash` (macOS, with actionable Full Disk Access notice on `EPERM`).
 - **Single-Binary Dual Mode:** Launches the native Iced GUI when invoked with no arguments (from a `.desktop` launcher on Linux or `BitJanitor.app` on macOS), or runs the CLI when invoked with subcommands/flags.
 - **Headless CLI Build (`packages.cli` / `*-linux-musl` / `*-macos.tar.gz`):** Compiles with `--no-default-features` for servers and terminal-only workflows without GUI dependencies.
 
 ## Safety Guarantees
 
 - **Never runs the GUI as `root`:** `bit-janitor` explicitly refuses to start the Iced interface under UID `0`.
-- **Hard Path Guards:** Refuses direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, SIP-protected `/System/Library` and `/System/Applications`, system roots (`/`, `/root`, `/etc`, `/tmp`, `/System`, `/Library`, `/Applications`, `/Users`, `/Volumes`, `/private/*`, ...), `$HOME` itself, and protected user folders (`~/Library`, `~/Library/Caches`, `~/Documents`, `~/Desktop`, `~/Downloads`, etc.) with case-insensitive checks on macOS APFS. All store reclamation delegates to official Nix tools.
-- **Single-Prompt Privilege Escalation:** Root-required actions across all selected modules are batched into at most **one** elevated invocation per clean run:
+- **Hard Path Guards:** Refuses direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, package/system databases (`/var/lib/rpm`, `/var/lib/dnf`, `/var/lib/pacman`, `/var/cache/pacman/pkg`, `/var/lib/flatpak`), SIP-protected `/System/Library` and `/System/Applications`, system roots (`/`, `/root`, `/etc`, `/var/cache`, `/var/cache/dnf`, `/var/cache/libdnf5`, `/var/cache/zypp`, `/var/lib/systemd`, `/tmp`, `/System`, `/Library`, `/Applications`, `/Users`, `/Volumes`, `/private/*`, ...), `$HOME` itself, and protected user folders (`~/Library`, `~/Library/Caches`, `~/Library/Logs`, `~/Library/Developer`, `~/Library/Developer/Xcode`, `~/Documents`, `~/Desktop`, `~/Downloads`, etc.) with case-insensitive checks on macOS APFS. Store/DB/snapshot reclamation always delegates to official platform tools.
+- **Single-Prompt, Task-Resilient Privilege Escalation:** Root-required actions across all selected modules execute inside at most **one** elevated invocation per clean run (`pkexec` / `osascript` / `sudo` / direct `sh`). Independent privileged tasks are nonce-delimited so a failure in one package manager never aborts unrelated tasks or masks already-cleaned modules.
   - **Linux GUI:** Uses Polkit (`pkexec`) and provides actionable diagnostics if `pkexec` or a Polkit authentication agent is missing.
   - **macOS GUI:** Uses a single native macOS SecurityAgent prompt (`osascript ... with administrator privileges`, supporting Touch ID and password) with strict POSIX + AppleScript quoting and root-owned Nix `PATH` hygiene.
   - **CLI:** Supports `--elevator <auto|pkexec|osascript|sudo>` (default `auto`: runs directly when already `root`; uses `pkexec` in graphical Linux sessions when available, or `sudo` on macOS, headless/SSH sessions, and when `pkexec` is absent).
@@ -250,13 +268,15 @@ cargo build --release --locked --no-default-features
 ## CLI Usage
 
 ```bash
-# Scan all categories
-bit-janitor scan
+# List cleaner modules detected on this host (add --all for the full 16-module catalog)
+bit-janitor modules
+bit-janitor modules --all --json
 
-# Machine-readable JSON scan output
+# Scan host-active categories (add --all-modules to scan every built-in module)
+bit-janitor scan
 bit-janitor scan --json
 
-# Preview cleanup keeping the newest 3 generations or anything newer than 14 days
+# Preview cleanup keeping the newest 3 generations/snapshots/package versions or items older than 14 days
 bit-janitor clean --dry-run --keep 3 --days 14
 
 # Clean specific modules non-interactively
@@ -267,17 +287,20 @@ bit-janitor clean --elevator sudo
 bit-janitor clean --elevator pkexec      # Linux desktop
 bit-janitor clean --elevator osascript   # macOS SecurityAgent prompt
 
-# Opt in to container volume pruning and store hard-link deduplication
+# Explicit opt-in flags for higher-impact cleanup targets
 bit-janitor clean --include-volumes --optimise-store
+bit-janitor clean --include-autoremove --include-ostree-rollback  # Fedora
+bit-janitor clean --include-orphans                               # Arch Linux
+bit-janitor clean --include-xcode-archives --include-apfs-snapshots  # macOS
 ```
 
 ## Architecture
 
-See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-initial-architecture.md), [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md), and [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md):
+See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-initial-architecture.md), [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md), and [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md):
 
-- `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 6 cleaner modules.
-- `src/cli/` (`bit_janitor::cli`) — `clap` CLI and human/JSON formatters.
-- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode GUI with async `tokio` scanning/cleaning, category cards, item inspection views, confirmation modal, and collapsible execution log drawer.
+- `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform.rs`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
+- `src/cli/` (`bit_janitor::cli`) — `clap` CLI (`modules`, `scan`, `clean`) and human/JSON formatters.
+- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode hardware-instrument GUI (`BITJANITOR · BJ-01`) with dynamic channel sidebar, bento overview + disk meter, category badges, retention/min-age controls, warnings, dynamic Caution confirmation modal, and collapsible execution log drawer.
 
 ## Development
 

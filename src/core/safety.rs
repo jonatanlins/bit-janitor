@@ -15,7 +15,12 @@ const FORBIDDEN_EXACT_DIRS: &[&str] = &[
     "/usr",
     "/boot",
     "/var",
+    "/var/cache",
+    "/var/cache/dnf",
+    "/var/cache/libdnf5",
+    "/var/cache/zypp",
     "/var/lib",
+    "/var/lib/systemd",
     "/var/folders",
     "/proc",
     "/sys",
@@ -53,6 +58,26 @@ const FORBIDDEN_PREFIXES: &[(&str, &str)] = &[
         "direct deletion inside /nix/var/nix/profiles is forbidden; use nix-env --delete-generations",
     ),
     (
+        "/var/lib/rpm",
+        "direct deletion inside /var/lib/rpm is forbidden; use dnf or rpm-ostree",
+    ),
+    (
+        "/var/lib/dnf",
+        "direct deletion inside /var/lib/dnf is forbidden; use dnf",
+    ),
+    (
+        "/var/lib/pacman",
+        "direct deletion inside /var/lib/pacman is forbidden; use pacman",
+    ),
+    (
+        "/var/cache/pacman/pkg",
+        "direct deletion inside /var/cache/pacman/pkg is forbidden; use paccache",
+    ),
+    (
+        "/var/lib/flatpak",
+        "direct deletion inside /var/lib/flatpak is forbidden; use flatpak uninstall --unused",
+    ),
+    (
         "/System/Library",
         "direct deletion inside macOS SIP-protected /System/Library is forbidden",
     ),
@@ -65,8 +90,11 @@ const FORBIDDEN_PREFIXES: &[(&str, &str)] = &[
 const PROTECTED_HOME_SUBDIRS: &[&str] = &[
     "Library",
     "Library/Caches",
+    "Library/Logs",
     "Library/Application Support",
     "Library/Preferences",
+    "Library/Developer",
+    "Library/Developer/Xcode",
     "Desktop",
     "Documents",
     "Downloads",
@@ -534,5 +562,47 @@ mod tests {
 
         assert_safe_user_clean_dir(&pip_cache, &home).expect("Library/Caches/pip should be safe");
         assert_safe_user_clean_dir(&pnpm_store, &home).expect("Library/pnpm/store should be safe");
+    }
+
+    #[test]
+    fn rejects_distro_pkg_databases_and_allows_explicit_safe_leaves() {
+        for forbidden in [
+            "/var/cache",
+            "/var/lib/systemd",
+            "/var/cache/dnf",
+            "/var/cache/libdnf5",
+            "/var/cache/zypp",
+            "/var/lib/rpm",
+            "/var/lib/rpm/rpmdb.sqlite",
+            "/var/lib/dnf",
+            "/var/lib/dnf/history.sqlite",
+            "/var/lib/pacman",
+            "/var/lib/pacman/local",
+            "/var/cache/pacman/pkg",
+            "/var/cache/pacman/pkg/linux-6.12.tar.zst",
+            "/var/lib/flatpak",
+            "/var/lib/flatpak/repo",
+        ] {
+            assert!(
+                matches!(
+                    assert_safe_direct_delete(Path::new(forbidden)),
+                    Err(CleanerError::UnsafePath { .. })
+                ),
+                "expected {forbidden} to be rejected"
+            );
+        }
+
+        // Legitimate safe leaf directories remain permitted
+        assert_safe_direct_delete(Path::new("/var/lib/systemd/coredump"))
+            .expect("systemd coredump directory should be allowed");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join("Library/Logs/Homebrew")).unwrap();
+        fs::create_dir_all(home.join("Library/Developer/Xcode/DerivedData")).unwrap();
+        assert_safe_user_clean_dir(&home.join("Library/Logs/Homebrew"), &home)
+            .expect("explicit Library/Logs/Homebrew should be allowed");
+        assert_safe_user_clean_dir(&home.join("Library/Developer/Xcode/DerivedData"), &home)
+            .expect("explicit DerivedData should be allowed");
     }
 }

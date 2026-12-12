@@ -1,7 +1,8 @@
 use crate::core::format::format_bytes;
+use crate::core::types::{RetentionMode, RetentionUnit};
 use crate::gui::app::{App, Message, NavPage};
 use crate::gui::theme;
-use crate::gui::views::overview::{privilege_badge, risk_badge};
+use crate::gui::views::overview::{category_badge, privilege_badge, risk_badge};
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 use std::collections::HashSet;
@@ -55,6 +56,7 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
             text(&report.module_name)
                 .size(20)
                 .color(theme::TEXT_PRIMARY),
+            category_badge(report.category),
             risk_badge(report.risk_level),
             space::horizontal(),
             text(format!("Selected: ~{}", format_bytes(selected_bytes)))
@@ -72,33 +74,121 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
     ]
     .spacing(10);
 
-    if module_id == "generations" && report.available {
-        let mut minus_btn = button(text("-").size(13))
-            .padding([4, 10])
-            .style(theme::secondary_button);
-        let mut plus_btn = button(text("+").size(13))
-            .padding([4, 10])
-            .style(theme::secondary_button);
-        if !busy {
-            minus_btn = minus_btn.on_press(Message::AdjustKeepGenerations(-1));
-            plus_btn = plus_btn.on_press(Message::AdjustKeepGenerations(1));
-        }
+    if report.available {
+        match report.retention_mode {
+            RetentionMode::GenerationsAndAge { unit } => {
+                let mut minus_btn = button(text("-").size(13))
+                    .padding([4, 10])
+                    .style(theme::secondary_button);
+                let mut plus_btn = button(text("+").size(13))
+                    .padding([4, 10])
+                    .style(theme::secondary_button);
+                if !busy {
+                    minus_btn = minus_btn.on_press(Message::AdjustKeepGenerations(-1));
+                    plus_btn = plus_btn.on_press(Message::AdjustKeepGenerations(1));
+                }
 
-        header_col = header_col.push(
-            row![
-                text("Retention policy:").size(12).color(theme::TEXT_MUTED),
-                minus_btn,
-                text(format!("Keep newest {} generations", app.keep_generations))
-                    .size(13)
-                    .color(theme::TEXT_PRIMARY),
-                plus_btn,
-                text("(Active generation is always protected)")
+                let protection_note = match unit {
+                    RetentionUnit::Generations => "(Active generation is always protected)",
+                    RetentionUnit::Snapshots => {
+                        "(#0, active, default & important snapshots always protected)"
+                    }
+                };
+
+                let mut age_buttons = row![].spacing(4);
+                for (preset, label) in [
+                    (None, "Off"),
+                    (Some(7), "7d"),
+                    (Some(14), "14d"),
+                    (Some(30), "30d"),
+                    (Some(90), "90d"),
+                ] {
+                    let active = app.older_than_days == preset;
+                    let mut btn = button(text(label).size(11))
+                        .padding([4, 8])
+                        .style(if active {
+                            theme::primary_button
+                        } else {
+                            theme::secondary_button
+                        });
+                    if !busy {
+                        btn = btn.on_press(Message::AdjustOlderThanDays(preset));
+                    }
+                    age_buttons = age_buttons.push(btn);
+                }
+
+                header_col = header_col.push(
+                    row![
+                        text("Retention policy:").size(12).color(theme::TEXT_MUTED),
+                        minus_btn,
+                        text(format!(
+                            "Keep newest {} {}",
+                            app.keep_generations,
+                            unit.plural_label()
+                        ))
+                        .size(13)
+                        .color(theme::TEXT_PRIMARY),
+                        plus_btn,
+                        text("Min age:").size(12).color(theme::TEXT_MUTED),
+                        age_buttons,
+                        text(protection_note).size(12).color(theme::RISK_SAFE_FG),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            RetentionMode::PackageVersions => {
+                let mut minus_btn = button(text("-").size(13))
+                    .padding([4, 10])
+                    .style(theme::secondary_button);
+                let mut plus_btn = button(text("+").size(13))
+                    .padding([4, 10])
+                    .style(theme::secondary_button);
+                if !busy {
+                    minus_btn = minus_btn.on_press(Message::AdjustKeepGenerations(-1));
+                    plus_btn = plus_btn.on_press(Message::AdjustKeepGenerations(1));
+                }
+
+                header_col = header_col.push(
+                    row![
+                        text("Retention policy:").size(12).color(theme::TEXT_MUTED),
+                        minus_btn,
+                        text(format!(
+                            "Keep newest {} cached version(s)",
+                            app.keep_generations
+                        ))
+                        .size(13)
+                        .color(theme::TEXT_PRIMARY),
+                        plus_btn,
+                        text("(Installed versions are preserved via paccache)")
+                            .size(12)
+                            .color(theme::RISK_SAFE_FG),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            RetentionMode::None => {}
+        }
+    }
+
+    if !report.warnings.is_empty() {
+        let mut warn_col = column![].spacing(4);
+        for warning in &report.warnings {
+            warn_col = warn_col.push(
+                text(format!("Warning: {warning}"))
                     .size(12)
-                    .color(theme::RISK_SAFE_FG),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
+                    .color(theme::RISK_MODERATE_FG),
+            );
+        }
+        header_col =
+            header_col.push(container(warn_col).padding([8, 12]).width(Fill).style(|_| {
+                theme::badge_container_style(
+                    theme::RISK_MODERATE_FG,
+                    theme::RISK_MODERATE_BG,
+                    theme::RISK_MODERATE_BORDER,
+                )
+            }));
     }
 
     let header_card = container(header_col)

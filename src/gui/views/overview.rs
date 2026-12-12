@@ -1,7 +1,7 @@
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::core::sys::primary_disk_label;
-use crate::core::types::RiskLevel;
+use crate::core::types::{ModuleCategory, RiskLevel};
 use crate::gui::app::{App, AppPhase, Message, NavPage};
 use crate::gui::theme;
 use iced::widget::{
@@ -9,6 +9,23 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill};
 use std::collections::HashSet;
+
+pub fn category_badge<'a>(category: ModuleCategory) -> Element<'a, Message> {
+    container(
+        text(category.label())
+            .size(11)
+            .color(theme::CATEGORY_BADGE_FG),
+    )
+    .padding([3, 8])
+    .style(|_| {
+        theme::badge_container_style(
+            theme::CATEGORY_BADGE_FG,
+            theme::CATEGORY_BADGE_BG,
+            theme::CATEGORY_BADGE_BORDER,
+        )
+    })
+    .into()
+}
 
 pub fn risk_badge<'a>(risk: RiskLevel) -> Element<'a, Message> {
     let (fg, bg, border) = theme::risk_colors(risk);
@@ -194,7 +211,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .on_toggle(move |val| Message::ToggleCategory(mod_id_for_toggle.clone(), val));
             }
 
-            let mut badges = row![risk_badge(report.risk_level)].spacing(6);
+            let mut badges = row![
+                category_badge(report.category),
+                risk_badge(report.risk_level)
+            ]
+            .spacing(6);
             if report.requires_root_for(selected_set) {
                 badges = badges.push(privilege_badge());
             }

@@ -2,11 +2,11 @@
 Type=Application
 Version=1.5
 Name=BitJanitor
-GenericName=Linux & Nix Disk Cleaner
-Comment=Nix-first disk-cleaning and maintenance application for NixOS and Linux
+GenericName=Multi-OS & Nix Disk Cleaner
+Comment=Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, Arch, openSUSE, and Linux
 Exec=bit-janitor
 Icon=bit-janitor
 Terminal=false
 Categories=System;Utility;
-Keywords=nix;nixos;linux;cleaner;garbage;disk;
+Keywords=nix;nixos;fedora;arch;opensuse;linux;cleaner;garbage;disk;
 StartupWMClass=bit-janitor

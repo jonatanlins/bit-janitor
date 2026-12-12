@@ -2,8 +2,8 @@ use crate::core::command::{CommandRunner, CommandSpec};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
-    ScanContext, ScanItem, ScanReport,
+    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
+    RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -235,8 +235,16 @@ impl CleanerModule for ContainersModule {
         "Containers (Docker / Podman)"
     }
 
+    fn short_name(&self) -> &'static str {
+        "Containers"
+    }
+
     fn description(&self) -> &'static str {
         "Reclaims space from unused container images, stopped containers, build cache, and optional volumes"
+    }
+
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::Developer
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -277,6 +285,8 @@ impl CleanerModule for ContainersModule {
             module_id: self.id().to_string(),
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
+            category: self.category(),
+            retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
             requires_root: self.requires_root(),
             available,

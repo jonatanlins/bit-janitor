@@ -2,7 +2,7 @@
 pkgname=bit-janitor-cli
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Headless CLI for BitJanitor — Nix-first disk-cleaning and maintenance for NixOS and Linux"
+pkgdesc="Headless CLI for BitJanitor — Nix-first multi-OS disk-cleaning and maintenance for NixOS, Arch Linux, and Linux"
 arch=('x86_64' 'aarch64')
 url="https://github.com/jonatanlins/bit-janitor"
 license=('MIT')
@@ -11,6 +11,8 @@ makedepends=('cargo')
 optdepends=(
   'sudo: terminal privilege escalation via --elevator sudo/auto'
   'polkit: Polkit privilege escalation via --elevator pkexec'
+  'pacman-contrib: safe Pacman cache pruning via paccache (required for arch_pacman cache pruning)'
+  'flatpak: unused Flatpak runtime cleanup'
   'docker: Docker image, container, build cache, and volume cleanup'
   'podman: Podman image, container, build cache, and volume cleanup'
   'nix: Nix store garbage collection, optimisation, and Home Manager generations'

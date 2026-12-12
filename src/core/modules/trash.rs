@@ -5,8 +5,8 @@ use crate::core::safety::{
     safe_remove_file,
 };
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, RiskLevel,
-    ScanContext, ScanItem, ScanReport,
+    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
+    RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -147,6 +147,28 @@ impl TrashModule {
         "macOS denied access to ~/.Trash (grant Full Disk Access to BitJanitor or your terminal in System Settings -> Privacy & Security -> Full Disk Access to inspect and empty Trash)".to_string()
     }
 
+    fn scan_report(
+        &self,
+        available: bool,
+        unavailable_reason: Option<String>,
+        items: Vec<ScanItem>,
+        warnings: Vec<String>,
+    ) -> ScanReport {
+        ScanReport {
+            module_id: self.id().to_string(),
+            module_name: self.name().to_string(),
+            module_description: self.description().to_string(),
+            category: self.category(),
+            retention_mode: self.retention_mode(),
+            risk_level: self.risk_level(),
+            requires_root: self.requires_root(),
+            available,
+            unavailable_reason,
+            items,
+            warnings,
+        }
+    }
+
     fn scan_macos_trash(&self, trash_dir: &Path) -> ScanReport {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
@@ -158,88 +180,28 @@ impl TrashModule {
                     "Skipping Trash directory because {} is a symlink or not a directory",
                     trash_dir.display()
                 ));
-                return ScanReport {
-                    module_id: self.id().to_string(),
-                    module_name: self.name().to_string(),
-                    module_description: self.description().to_string(),
-                    risk_level: self.risk_level(),
-                    requires_root: self.requires_root(),
-                    available: true,
-                    unavailable_reason: None,
-                    items,
-                    warnings,
-                };
+                return self.scan_report(true, None, items, warnings);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ScanReport {
-                    module_id: self.id().to_string(),
-                    module_name: self.name().to_string(),
-                    module_description: self.description().to_string(),
-                    risk_level: self.risk_level(),
-                    requires_root: self.requires_root(),
-                    available: true,
-                    unavailable_reason: None,
-                    items,
-                    warnings,
-                };
+                return self.scan_report(true, None, items, warnings);
             }
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return ScanReport {
-                    module_id: self.id().to_string(),
-                    module_name: self.name().to_string(),
-                    module_description: self.description().to_string(),
-                    risk_level: self.risk_level(),
-                    requires_root: self.requires_root(),
-                    available: false,
-                    unavailable_reason: Some(Self::macos_fda_reason()),
-                    items,
-                    warnings,
-                };
+                return self.scan_report(false, Some(Self::macos_fda_reason()), items, warnings);
             }
             Err(err) => {
                 warnings.push(format!("Cannot inspect {}: {err}", trash_dir.display()));
-                return ScanReport {
-                    module_id: self.id().to_string(),
-                    module_name: self.name().to_string(),
-                    module_description: self.description().to_string(),
-                    risk_level: self.risk_level(),
-                    requires_root: self.requires_root(),
-                    available: true,
-                    unavailable_reason: None,
-                    items,
-                    warnings,
-                };
+                return self.scan_report(true, None, items, warnings);
             }
         }
 
         let entries = match fs::read_dir(trash_dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return ScanReport {
-                    module_id: self.id().to_string(),
-                    module_name: self.name().to_string(),
-                    module_description: self.description().to_string(),
-                    risk_level: self.risk_level(),
-                    requires_root: self.requires_root(),
-                    available: false,
-                    unavailable_reason: Some(Self::macos_fda_reason()),
-                    items,
-                    warnings,
-                };
+                return self.scan_report(false, Some(Self::macos_fda_reason()), items, warnings);
             }
             Err(err) => {
                 warnings.push(format!("Cannot read {}: {err}", trash_dir.display()));
-                return ScanReport {
-                    module_id: self.id().to_string(),
-                    module_name: self.name().to_string(),
-                    module_description: self.description().to_string(),
-                    risk_level: self.risk_level(),
-                    requires_root: self.requires_root(),
-                    available: true,
-                    unavailable_reason: None,
-                    items,
-                    warnings,
-                };
+                return self.scan_report(true, None, items, warnings);
             }
         };
 
@@ -271,17 +233,7 @@ impl TrashModule {
             });
         }
 
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            risk_level: self.risk_level(),
-            requires_root: self.requires_root(),
-            available: true,
-            unavailable_reason: None,
-            items,
-            warnings,
-        }
+        self.scan_report(true, None, items, warnings)
     }
 
     fn empty_macos_trash_dir(trash_dir: &Path) -> Result<u64> {
@@ -327,6 +279,10 @@ impl CleanerModule for TrashModule {
         "User Trash"
     }
 
+    fn short_name(&self) -> &'static str {
+        "User Trash"
+    }
+
     fn description(&self) -> &'static str {
         match HostPlatform::current() {
             HostPlatform::Linux => {
@@ -334,6 +290,10 @@ impl CleanerModule for TrashModule {
             }
             HostPlatform::MacOs => "Permanently empties the macOS user Trash (~/.Trash)",
         }
+    }
+
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::User
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -401,17 +361,7 @@ impl CleanerModule for TrashModule {
             }
         }
 
-        Ok(ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            risk_level: self.risk_level(),
-            requires_root: self.requires_root(),
-            available: true,
-            unavailable_reason: None,
-            items,
-            warnings,
-        })
+        Ok(self.scan_report(true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {

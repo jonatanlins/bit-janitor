@@ -1,6 +1,7 @@
 use bit_janitor::core::Engine;
 use bit_janitor::core::command::{CommandOutput, MockCommandRunner};
 use bit_janitor::core::error::CleanerError;
+use bit_janitor::core::platform::{HostCapabilities, LinuxDistro};
 use bit_janitor::core::types::{
     ActionStatus, CleanContext, RetentionPolicy, RiskLevel, ScanContext,
 };
@@ -203,7 +204,7 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
         older_than_days: None,
     };
 
-    let engine = Engine::default_modules();
+    let engine = Engine::for_capabilities(&HostCapabilities::nixos());
 
     // 1. Scan all 6 modules
     let scan_reports = engine.scan_all(&scan_ctx, None).expect("scan_all");
@@ -466,7 +467,7 @@ fn non_nixos_host_without_nix_gracefully_cleans_generic_modules() {
     scan_ctx.npm_cache = Some(custom_npm);
     scan_ctx.tmp_dirs = vec![tmp_dir];
 
-    let engine = Engine::default_modules();
+    let engine = Engine::for_capabilities(&HostCapabilities::nixos());
     let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
 
     let gen_report = scans.iter().find(|r| r.module_id == "generations").unwrap();
@@ -607,7 +608,9 @@ fn non_nixos_host_with_standalone_nix_and_home_manager() {
         older_than_days: None,
     };
 
-    let engine = Engine::default_modules();
+    let mut caps = HostCapabilities::linux(LinuxDistro::Fedora);
+    caps.has_nix = true;
+    let engine = Engine::for_capabilities(&caps);
     let filter = vec!["generations".to_string(), "nix_store".to_string()];
     let scans = engine.scan_all(&scan_ctx, Some(&filter)).expect("scan_all");
 
@@ -676,7 +679,7 @@ fn missing_pkexec_produces_clear_diagnostic_and_preserves_unprivileged_results()
     let mut scan_ctx = ScanContext::for_home(runner, home);
     scan_ctx.tmp_dirs = vec![tmp_dir];
 
-    let engine = Engine::default_modules();
+    let engine = Engine::for_capabilities(&HostCapabilities::linux(LinuxDistro::Other));
     let filter = vec!["dev_caches".to_string(), "system_temp".to_string()];
     let reports = engine
         .clean_all(&CleanContext::new(scan_ctx), Some(&filter), false)
@@ -885,9 +888,12 @@ fn macos_nix_darwin_end_to_end_scan_dry_run_and_clean() {
         older_than_days: None,
     };
 
-    let engine = Engine::default_modules();
+    let mut caps = HostCapabilities::macos();
+    caps.has_nix = true;
+    caps.has_homebrew = true;
+    let engine = Engine::for_capabilities(&caps);
     let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
-    assert_eq!(scans.len(), 6);
+    assert_eq!(scans.len(), 8);
 
     let store_report = scans.iter().find(|r| r.module_id == "nix_store").unwrap();
     assert!(
@@ -914,8 +920,13 @@ fn macos_nix_darwin_end_to_end_scan_dry_run_and_clean() {
             .iter()
             .any(|i| i.id == "dev_caches:thumbnails")
     );
-    assert!(dev_rep.items.iter().any(|i| i.id == "dev_caches:homebrew"));
+    assert!(!dev_rep.items.iter().any(|i| i.id == "dev_caches:homebrew"));
     assert!(dev_rep.items.iter().any(|i| i.id == "dev_caches:pip"));
+
+    let brew_rep = scans.iter().find(|r| r.module_id == "homebrew").unwrap();
+    assert!(brew_rep.available);
+    assert!(!brew_rep.requires_root);
+    assert!(brew_rep.items.iter().any(|i| i.id == "homebrew:cache_dir"));
 
     let temp_rep = scans.iter().find(|r| r.module_id == "system_temp").unwrap();
     assert!(!temp_rep.requires_root);
@@ -1026,7 +1037,9 @@ fn macos_standalone_nix_without_nix_darwin_requires_zero_root() {
         older_than_days: None,
     };
 
-    let engine = Engine::default_modules();
+    let mut caps = HostCapabilities::macos();
+    caps.has_nix = true;
+    let engine = Engine::for_capabilities(&caps);
     let filter = vec!["generations".to_string(), "nix_store".to_string()];
     let scans = engine.scan_all(&scan_ctx, Some(&filter)).expect("scan_all");
     let gen_rep = scans.iter().find(|r| r.module_id == "generations").unwrap();
@@ -1038,4 +1051,628 @@ fn macos_standalone_nix_without_nix_darwin_requires_zero_root() {
         .expect("clean_all");
     assert!(cleans.iter().all(|r| r.errors.is_empty()));
     assert!(runner.recorded_privileged_batches().is_empty());
+}
+
+#[test]
+fn cross_distro_linux_cleans_flatpak_and_coredumps_in_single_privileged_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let home = root.join("home");
+    let coredump_dir = home.join("var_lib_systemd_coredump");
+    fs::create_dir_all(&coredump_dir).unwrap();
+    write_sized_file(&coredump_dir.join("core.app.1000.zst"), 8192);
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("flatpak")
+            .on_command_status(
+                "flatpak",
+                &["uninstall", "--user", "--unused"],
+                CommandOutput {
+                    status_code: 1,
+                    stdout: " 1. org.freedesktop.Platform 23.08 r\nProceed? [Y/n]: n\n".to_string(),
+                    stderr: String::new(),
+                },
+            )
+            .on_command(
+                "flatpak",
+                &[
+                    "list",
+                    "--user",
+                    "--runtime",
+                    "--columns=application,branch,size",
+                ],
+                Ok(CommandOutput::ok(
+                    "org.freedesktop.Platform\t23.08\t400 MB\n",
+                )),
+            )
+            .on_command_status(
+                "flatpak",
+                &["uninstall", "--system", "--unused"],
+                CommandOutput {
+                    status_code: 1,
+                    stdout: " 1. org.kde.Platform 6.7 r\nProceed? [Y/n]: n\n".to_string(),
+                    stderr: String::new(),
+                },
+            )
+            .on_command(
+                "flatpak",
+                &[
+                    "list",
+                    "--system",
+                    "--runtime",
+                    "--columns=application,branch,size",
+                ],
+                Ok(CommandOutput::ok("org.kde.Platform\t6.7\t750 MB\n")),
+            ),
+    );
+
+    let mut caps = HostCapabilities::linux(LinuxDistro::DebianUbuntu);
+    caps.has_flatpak = true;
+    caps.has_systemd_coredump = true;
+
+    let scan_ctx = ScanContext::for_home(runner.clone(), home);
+    let engine = Engine::for_capabilities(&caps);
+    let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
+    assert!(!scans.iter().any(|r| r.module_id == "generations"));
+    assert!(
+        scans
+            .iter()
+            .any(|r| r.module_id == "flatpak" && r.available)
+    );
+    assert!(
+        scans
+            .iter()
+            .any(|r| r.module_id == "coredumps" && r.available)
+    );
+
+    let clean_ctx = CleanContext::new(scan_ctx);
+    let dry = engine.clean_all(&clean_ctx, None, true).expect("dry_run");
+    assert!(dry.iter().all(|r| r.errors.is_empty()));
+    assert!(runner.recorded_privileged_batches().is_empty());
+
+    let live = engine
+        .clean_all(&clean_ctx, None, false)
+        .expect("clean_all");
+    assert!(live.iter().all(|r| r.errors.is_empty()));
+
+    let batches = runner.recorded_privileged_batches();
+    assert_eq!(batches.len(), 1);
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "flatpak" && c.args.contains(&"--system".to_string()))
+    );
+    assert!(batches[0].iter().any(|c| c.program == "find"));
+}
+
+#[test]
+fn fedora_workstation_and_silverblue_end_to_end_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    // 1. Fedora 41 Workstation (DNF5 + Flatpak + Coredumps)
+    let ws_home = root.join("workstation");
+    write_sized_file(&ws_home.join("var_cache_libdnf5/updates/pkg.rpm"), 16_384);
+    write_sized_file(
+        &ws_home.join("var_lib_systemd_coredump/core.gnome.1000.zst"),
+        4096,
+    );
+
+    let ws_runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available_all(["dnf5", "flatpak"])
+            .on_command(
+                "dnf5",
+                &[
+                    "--cacheonly",
+                    "repoquery",
+                    "--unneeded",
+                    "--queryformat",
+                    "%{name}\\t%{installsize}\\n",
+                ],
+                Ok(CommandOutput::ok("orphan-dep\t102400\n")),
+            )
+            .on_command_status(
+                "flatpak",
+                &["uninstall", "--system", "--unused"],
+                CommandOutput {
+                    status_code: 1,
+                    stdout: " 1. org.fedoraproject.Platform 41 r\nProceed? [Y/n]: n\n".to_string(),
+                    stderr: String::new(),
+                },
+            )
+            .on_command(
+                "flatpak",
+                &[
+                    "list",
+                    "--system",
+                    "--runtime",
+                    "--columns=application,branch,size",
+                ],
+                Ok(CommandOutput::ok(
+                    "org.fedoraproject.Platform\t41\t600 MB\n",
+                )),
+            ),
+    );
+
+    let mut ws_caps = HostCapabilities::linux(LinuxDistro::Fedora);
+    ws_caps.has_dnf = true;
+    ws_caps.has_flatpak = true;
+    ws_caps.has_systemd_coredump = true;
+    let ws_engine = Engine::for_capabilities(&ws_caps);
+
+    let ws_ctx = ScanContext::for_home(ws_runner.clone(), ws_home);
+    let ws_live = ws_engine
+        .clean_all(&CleanContext::new(ws_ctx), None, false)
+        .expect("fedora ws clean");
+    assert!(ws_live.iter().all(|r| r.errors.is_empty()));
+    let ws_batches = ws_runner.recorded_privileged_batches();
+    assert_eq!(ws_batches.len(), 1);
+    assert!(
+        ws_batches[0]
+            .iter()
+            .any(|c| c.program == "dnf5" && c.args == ["clean", "all"])
+    );
+    assert!(
+        !ws_batches[0]
+            .iter()
+            .any(|c| c.args.contains(&"autoremove".to_string()))
+    );
+    assert!(
+        ws_batches[0]
+            .iter()
+            .any(|c| c.program == "flatpak" && c.args.contains(&"--system".to_string()))
+    );
+    assert!(ws_batches[0].iter().any(|c| c.program == "find"));
+
+    // 2. Fedora Silverblue (rpm-ostree + Flatpak)
+    let sb_home = root.join("silverblue");
+    write_sized_file(&sb_home.join("var_cache_rpm_ostree/repo/summary"), 8192);
+    let sb_runner = Arc::new(MockCommandRunner::new().with_available("rpm-ostree").on_command(
+        "rpm-ostree",
+        &["status", "--json"],
+        Ok(CommandOutput::ok(
+            r#"{"deployments":[{"booted":true,"pinned":false,"staged":false,"version":"41.1"}]}"#,
+        )),
+    ));
+    let mut sb_caps = HostCapabilities::linux(LinuxDistro::Fedora);
+    sb_caps.is_ostree = true;
+    sb_caps.has_rpm_ostree = true;
+    let sb_engine = Engine::for_capabilities(&sb_caps);
+    let sb_ctx = ScanContext::for_home(sb_runner.clone(), sb_home);
+    let sb_live = sb_engine
+        .clean_all(&CleanContext::new(sb_ctx), None, false)
+        .expect("silverblue clean");
+    assert!(sb_live.iter().all(|r| r.errors.is_empty()));
+    let sb_batches = sb_runner.recorded_privileged_batches();
+    assert_eq!(sb_batches.len(), 1);
+    assert!(
+        sb_batches[0]
+            .iter()
+            .any(|c| c.program == "rpm-ostree" && c.args == ["cleanup", "--base", "--repomd"])
+    );
+}
+
+#[test]
+fn arch_linux_end_to_end_paccache_aur_coredumps_and_opt_in_orphans() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("arch-home");
+    write_sized_file(&home.join(".cache/yay/pkg-git/src.tar.gz"), 4096);
+    write_sized_file(&home.join(".cache/yay/vcs.json"), 64);
+    write_sized_file(&home.join(".cache/paru/clone/pkg.tar.zst"), 2048);
+    write_sized_file(&home.join(".cache/paru/devel.toml"), 32);
+    write_sized_file(
+        &home.join("var_lib_systemd_coredump/core.zsh.1000.zst"),
+        1024,
+    );
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("pacman")
+            .on_command(
+                "paccache",
+                &["-d", "-k", "3"],
+                Ok(CommandOutput::ok(
+                    "==> finished dry run: 8 candidates (disk space saved: 250.0 MiB)\n",
+                )),
+            )
+            .on_command(
+                "paccache",
+                &["-d", "-u", "-k", "0"],
+                Ok(CommandOutput::ok(
+                    "==> finished dry run: 2 candidates (disk space saved: 30.0 MiB)\n",
+                )),
+            )
+            .on_command(
+                "pacman",
+                &["-Qtdq"],
+                Ok(CommandOutput::ok("orphan-helper\n")),
+            )
+            .on_command(
+                "pacman",
+                &["-Qi", "orphan-helper"],
+                Ok(CommandOutput::ok("Installed Size : 12.00 MiB\n")),
+            ),
+    );
+
+    let mut caps = HostCapabilities::linux(LinuxDistro::Arch);
+    caps.has_pacman = true;
+    caps.has_paccache = true;
+    caps.has_systemd_coredump = true;
+    let engine = Engine::for_capabilities(&caps);
+
+    let mut scan_ctx = ScanContext::for_home(runner.clone(), home.clone());
+    scan_ctx.retention = RetentionPolicy {
+        keep_generations: Some(3),
+        older_than_days: None,
+    };
+
+    let live = engine
+        .clean_all(&CleanContext::new(scan_ctx.clone()), None, false)
+        .expect("arch clean");
+    assert!(live.iter().all(|r| r.errors.is_empty()));
+    assert!(home.join(".cache/yay/vcs.json").exists());
+    assert!(!home.join(".cache/yay/pkg-git").exists());
+    assert!(home.join(".cache/paru/devel.toml").exists());
+    assert!(!home.join(".cache/paru/clone").exists());
+
+    let batches = runner.recorded_privileged_batches();
+    assert_eq!(batches.len(), 1);
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "paccache" && c.args == ["-r", "-k", "3"])
+    );
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "paccache" && c.args == ["-r", "-u", "-k", "0"])
+    );
+    assert!(batches[0].iter().any(|c| c.program == "find"));
+    assert!(
+        !batches[0]
+            .iter()
+            .any(|c| c.program == "pacman" && c.args.contains(&"-Rns".to_string()))
+    );
+
+    // Opt-in orphans
+    let mut opt_ctx = CleanContext::new(scan_ctx);
+    opt_ctx.include_orphans = true;
+    engine
+        .clean_all(&opt_ctx, Some(&["arch_pacman".to_string()]), false)
+        .expect("arch orphans opt-in");
+    let batches2 = runner.recorded_privileged_batches();
+    assert_eq!(batches2.len(), 2);
+    assert!(
+        batches2[1]
+            .iter()
+            .any(|c| c.program == "pacman" && c.args == ["-Rns", "--noconfirm", "orphan-helper"])
+    );
+}
+
+#[test]
+fn opensuse_tumbleweed_end_to_end_zypper_snapper_and_linux_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("opensuse-home");
+    write_sized_file(&home.join("var_cache_zypp/packages/pkg.rpm"), 16_384);
+    write_sized_file(
+        &home.join("var_lib_systemd_coredump/core.app.1000.zst"),
+        4096,
+    );
+
+    let configs_csv = "config,subvolume\nroot,/\n";
+    let root_csv = "\
+config,subvolume,number,default,active,type,pre-number,date,user,used-space,cleanup,description,userdata
+root,/,0,no,no,single,,,root,0,,current,
+root,/,10,no,no,pre,,2026-10-01 12:00:00,root,1048576,number,zypp pre,
+root,/,11,no,no,post,10,2026-10-01 12:05:00,root,2097152,number,zypp post,
+root,/,42,no,no,single,,2026-12-01 12:00:00,root,4194304,number,btrfs default,
+root,/,50*,yes,yes,single,,2026-12-08 12:00:00,root,8388608,number,active booted,
+";
+    let zypper_dry = "\
+Reading installed packages...
+The following 2 packages are going to be REMOVED:
+  kernel-default-6.11.0-1.1  kernel-default-6.11.1-1.1
+
+2 packages to remove.
+After the operation, 250.0 MiB will be freed.
+";
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available_all(["zypper", "snapper", "btrfs", "flatpak"])
+            .on_command(
+                "zypper",
+                &[
+                    "--non-interactive",
+                    "--no-refresh",
+                    "purge-kernels",
+                    "--dry-run",
+                ],
+                Ok(CommandOutput::ok(zypper_dry)),
+            )
+            .on_command(
+                "snapper",
+                &["--csvout", "list-configs"],
+                Ok(CommandOutput::ok(configs_csv)),
+            )
+            .on_command(
+                "btrfs",
+                &["subvolume", "get-default", "/"],
+                Ok(CommandOutput::ok(
+                    "ID 300 gen 123 top level 256 path @/.snapshots/42/snapshot\n",
+                )),
+            )
+            .on_command(
+                "snapper",
+                &["--utc", "--csvout", "-c", "root", "list"],
+                Ok(CommandOutput::ok(root_csv)),
+            )
+            .on_command_status(
+                "flatpak",
+                &["uninstall", "--system", "--unused"],
+                CommandOutput {
+                    status_code: 1,
+                    stdout: " 1. org.gnome.Platform 47 r\nProceed? [Y/n]: n\n".to_string(),
+                    stderr: String::new(),
+                },
+            )
+            .on_command(
+                "flatpak",
+                &[
+                    "list",
+                    "--system",
+                    "--runtime",
+                    "--columns=application,branch,size",
+                ],
+                Ok(CommandOutput::ok("org.gnome.Platform\t47\t500 MB\n")),
+            ),
+    );
+
+    let mut caps = HostCapabilities::linux(LinuxDistro::OpenSuse);
+    caps.has_zypper = true;
+    caps.has_snapper = true;
+    caps.has_flatpak = true;
+    caps.has_systemd_coredump = true;
+    let engine = Engine::for_capabilities(&caps);
+
+    let mut scan_ctx = ScanContext::for_home(runner.clone(), home);
+    scan_ctx.retention = RetentionPolicy {
+        keep_generations: Some(1),
+        older_than_days: None,
+    };
+
+    let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
+    assert!(!scans.iter().any(|r| r.module_id == "generations"));
+    assert!(!scans.iter().any(|r| r.module_id == "fedora_dnf"));
+    assert!(!scans.iter().any(|r| r.module_id == "arch_pacman"));
+
+    let zypper_rep = scans
+        .iter()
+        .find(|r| r.module_id == "opensuse_zypper")
+        .unwrap();
+    assert!(zypper_rep.available);
+    assert!(
+        zypper_rep
+            .items
+            .iter()
+            .any(|i| i.id == "opensuse_zypper:cache")
+    );
+    assert!(
+        zypper_rep
+            .items
+            .iter()
+            .any(|i| i.id == "opensuse_zypper:purge_kernels")
+    );
+
+    let snapper_rep = scans.iter().find(|r| r.module_id == "snapper").unwrap();
+    assert!(snapper_rep.available);
+    assert_eq!(snapper_rep.items.len(), 1);
+    assert_eq!(snapper_rep.items[0].id, "snapper:root:pair:10:11");
+    assert!(!snapper_rep.items.iter().any(|i| i.id.contains(":0")));
+    assert!(!snapper_rep.items.iter().any(|i| i.id.contains(":42")));
+    assert!(!snapper_rep.items.iter().any(|i| i.id.contains(":50")));
+
+    // Dry-run executes no privileged batches
+    let clean_ctx = CleanContext::new(scan_ctx);
+    let dry = engine.clean_all(&clean_ctx, None, true).expect("dry_run");
+    assert!(dry.iter().all(|r| r.errors.is_empty()));
+    assert!(runner.recorded_privileged_batches().is_empty());
+
+    // Live clean runs all privileged operations in a single batch
+    let live = engine
+        .clean_all(&clean_ctx, None, false)
+        .expect("clean_all");
+    assert!(live.iter().all(|r| r.errors.is_empty()));
+
+    let batches = runner.recorded_privileged_batches();
+    assert_eq!(batches.len(), 1);
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "zypper" && c.args == ["--non-interactive", "clean", "--all"])
+    );
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "zypper" && c.args == ["--non-interactive", "purge-kernels"])
+    );
+    assert!(batches[0].iter().any(
+        |c| c.program == "snapper" && c.args == ["-c", "root", "delete", "--sync", "10", "11"]
+    ));
+    assert!(
+        batches[0]
+            .iter()
+            .filter(|c| c.program == "snapper")
+            .all(|c| !c.args.iter().any(|a| a == "0"
+                || a == "42"
+                || a == "50"
+                || a.contains("..")
+                || a == "10-11"))
+    );
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "flatpak" && c.args.contains(&"--system".to_string()))
+    );
+    assert!(batches[0].iter().any(|c| c.program == "find"));
+}
+
+#[test]
+fn macos_native_non_nix_end_to_end_homebrew_xcode_apfs_and_caches() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let home = root.join("Users/bob");
+
+    let brew_bottle = home.join("Library/Caches/Homebrew/downloads/jq.bottle.tar.gz");
+    let derived_file = home.join("Library/Developer/Xcode/DerivedData/App-xyz/Build.o");
+    let archive_file =
+        home.join("Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive/Info.plist");
+    let sim_data = home.join("Library/Developer/CoreSimulator/Devices/UNAVAIL-1/data");
+    let chrome_cache = home.join("Library/Caches/Google/Chrome/Default/Cache/cache_entry");
+    let safari_cache = home.join("Library/Caches/com.apple.Safari/Cache.db");
+    let unlisted_cache = home.join("Library/Caches/OtherApp/state.bin");
+
+    for (p, sz) in [
+        (&brew_bottle, 4096usize),
+        (&derived_file, 8192),
+        (&archive_file, 16_384),
+        (&chrome_cache, 2048),
+        (&safari_cache, 4096),
+        (&unlisted_cache, 4096),
+    ] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        write_sized_file(p, sz);
+    }
+    fs::create_dir_all(&sim_data).unwrap();
+    write_sized_file(&sim_data.join("device.plist"), 1024);
+
+    let simctl_json = format!(
+        r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-16-4":[{{"name":"iPhone 14","dataPath":"{}"}}]}}}}"#,
+        sim_data.display()
+    );
+    let tm_out = "\
+Snapshots for disk /:
+com.apple.os.update-AAAABBBB
+com.apple.TimeMachine.2026-12-01-093000.local
+";
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available_all(["brew", "xcrun", "tmutil"])
+            .on_command(
+                "brew",
+                &["cleanup", "-s", "-n"],
+                Ok(CommandOutput::ok(
+                    "Would remove: /Users/bob/Library/Caches/Homebrew/downloads/jq.bottle.tar.gz\n==> This operation would free approximately 4.1KB of disk space.\n",
+                )),
+            )
+            .on_command("brew", &["cleanup", "-s"], Ok(CommandOutput::ok("")))
+            .on_command(
+                "xcrun",
+                &["simctl", "list", "devices", "unavailable", "-j"],
+                Ok(CommandOutput::ok(&simctl_json)),
+            )
+            .on_command(
+                "xcrun",
+                &["simctl", "delete", "unavailable"],
+                Ok(CommandOutput::ok("")),
+            )
+            .on_command(
+                "tmutil",
+                &["listlocalsnapshots", "/"],
+                Ok(CommandOutput::ok(tm_out)),
+            ),
+    );
+
+    let mut caps = HostCapabilities::macos();
+    caps.has_nix = false;
+    caps.has_homebrew = true;
+    caps.has_xcode = true;
+    caps.has_tmutil = true;
+    let engine = Engine::for_capabilities(&caps);
+
+    let scan_ctx = ScanContext::for_macos_home(runner.clone(), home);
+    let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
+    assert!(!scans.iter().any(|r| r.module_id == "generations"));
+    assert!(!scans.iter().any(|r| r.module_id == "nix_store"));
+    assert!(!scans.iter().any(|r| r.module_id == "fedora_dnf"));
+    assert!(
+        scans
+            .iter()
+            .any(|r| r.module_id == "homebrew" && r.available)
+    );
+    assert!(scans.iter().any(|r| r.module_id == "xcode" && r.available));
+    assert!(
+        scans
+            .iter()
+            .any(|r| r.module_id == "apfs_snapshots" && r.available)
+    );
+    assert!(
+        scans
+            .iter()
+            .any(|r| r.module_id == "macos_caches" && r.available)
+    );
+
+    // Default clean requires zero root: cleans Homebrew, DerivedData, simctl unavailable, Chrome cache,
+    // while leaving Archives, APFS snapshots, Safari, and unlisted caches intact.
+    let default_clean = engine
+        .clean_all(&CleanContext::new(scan_ctx.clone()), None, false)
+        .expect("default clean");
+    assert!(default_clean.iter().all(|r| r.errors.is_empty()));
+    assert!(runner.recorded_privileged_batches().is_empty());
+    assert!(!derived_file.exists());
+    assert!(!chrome_cache.exists());
+    assert!(archive_file.exists());
+    assert!(safari_cache.exists());
+    assert!(unlisted_cache.exists());
+    assert!(
+        runner
+            .recorded_commands()
+            .iter()
+            .any(|(prog, args)| prog == "brew" && args == &["cleanup", "-s"])
+    );
+    assert!(
+        runner
+            .recorded_commands()
+            .iter()
+            .any(|(prog, args)| prog == "xcrun" && args == &["simctl", "delete", "unavailable"])
+    );
+
+    // Opt-in clean removes Xcode Archives and deletes APFS Time Machine snapshot in one privileged batch
+    let mut opt_ctx = CleanContext::new(scan_ctx);
+    opt_ctx.include_xcode_archives = true;
+    opt_ctx.include_apfs_snapshots = true;
+    let opt_clean = engine.clean_all(&opt_ctx, None, false).expect("opt clean");
+    assert!(opt_clean.iter().all(|r| r.errors.is_empty()));
+    assert!(!archive_file.exists());
+    assert!(safari_cache.exists());
+    assert!(unlisted_cache.exists());
+    assert!(
+        runner
+            .recorded_commands()
+            .iter()
+            .any(|(prog, args)| prog == "brew" && args == &["cleanup", "-s"])
+    );
+    assert!(
+        runner
+            .recorded_commands()
+            .iter()
+            .any(|(prog, args)| prog == "xcrun" && args == &["simctl", "delete", "unavailable"])
+    );
+
+    let batches = runner.recorded_privileged_batches();
+    assert_eq!(batches.len(), 1);
+    assert!(
+        batches[0]
+            .iter()
+            .any(|c| c.program == "tmutil"
+                && c.args == ["deletelocalsnapshots", "2026-12-01-093000"])
+    );
+    assert!(
+        !batches[0]
+            .iter()
+            .any(|c| c.args.iter().any(|a| a.contains("os.update")))
+    );
 }

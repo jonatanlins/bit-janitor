@@ -1,5 +1,6 @@
 use crate::core::error::{CleanerError, Result};
 use crate::core::sys::{is_running_as_root, stdin_is_tty};
+use crate::core::types::PrivilegedTask;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -7,7 +8,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Specification of an external command invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +70,8 @@ impl CommandOutput {
 }
 
 /// Host operating system category used to select platform conventions across core, CLI, and GUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HostPlatform {
     Linux,
     MacOs,
@@ -183,13 +187,62 @@ pub enum EffectiveEscalator {
     Sudo,
 }
 
+/// Result of executing one [`PrivilegedTask`] inside a resilient single-prompt batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivilegedTaskOutcome {
+    pub task_index: usize,
+    pub exit_code: i32,
+    pub output: String,
+}
+
+impl PrivilegedTaskOutcome {
+    /// Returns `true` when the task exited with code `0`.
+    pub fn success(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
 /// Abstraction over external process execution so core modules are 100% testable.
 pub trait CommandRunner: Send + Sync {
-    /// Runs an unprivileged command and returns its output.
+    /// Runs an unprivileged command and returns its output, failing on non-zero exit status.
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
+
+    /// Runs an unprivileged command and returns its [`CommandOutput`] even on non-zero exit status.
+    ///
+    /// Only spawn / missing-binary / I/O errors return `Err`.
+    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        match self.run(program, args) {
+            Ok(out) => Ok(out),
+            Err(CleanerError::CommandFailed { status, stderr, .. }) => Ok(CommandOutput {
+                status_code: status.unwrap_or(1),
+                stdout: String::new(),
+                stderr,
+            }),
+            Err(err) => Err(err),
+        }
+    }
 
     /// Executes a batch of privileged commands in a single elevation prompt (`pkexec`, `osascript`, or `sudo`).
     fn run_privileged_batch(&self, commands: &[CommandSpec]) -> Result<CommandOutput>;
+
+    /// Executes privileged [`PrivilegedTask`]s in one elevation prompt, isolating failures per task.
+    fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let commands: Vec<CommandSpec> = tasks
+            .iter()
+            .flat_map(|t| t.commands.iter().cloned())
+            .collect();
+        let out = self.run_privileged_batch(&commands)?;
+        Ok((0..tasks.len())
+            .map(|task_index| PrivilegedTaskOutcome {
+                task_index,
+                exit_code: 0,
+                output: out.stdout.clone(),
+            })
+            .collect())
+    }
 
     /// Returns `true` if `program` is available in `PATH` or as an executable path.
     fn command_exists(&self, program: &str) -> bool;
@@ -526,6 +579,148 @@ pub fn build_osascript_privileged_script(commands: &[CommandSpec]) -> Result<Str
     ))
 }
 
+static BATCH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn generate_batch_nonce() -> String {
+    let seq = BATCH_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{seq}_{nanos}")
+}
+
+fn validate_batch_nonce(nonce: &str) {
+    assert!(
+        !nonce.is_empty()
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "privileged batch nonce must be non-empty ASCII alphanumeric/underscore"
+    );
+}
+
+/// Builds a `sh -u` script executing independent [`PrivilegedTask`]s sequentially in one
+/// elevated invocation with nonce-delimited per-task output and exit status reporting.
+///
+/// Within a single task, commands remain strictly fail-fast (`if [ "$__bj_rc" -eq 0 ]`);
+/// across separate tasks, failures are isolated so unaffected modules still complete.
+pub fn build_resilient_privileged_batch_script(tasks: &[PrivilegedTask], nonce: &str) -> String {
+    validate_batch_nonce(nonce);
+    let mut lines = Vec::new();
+    lines.push("set -u".to_string());
+    lines.push("export LC_ALL=C".to_string());
+    lines.push(
+        "export PATH=\"${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin\""
+            .to_string(),
+    );
+
+    for (idx, task) in tasks.iter().enumerate() {
+        lines.push(format!("printf '__BJ_{nonce}_{idx}_START__\\n'"));
+        lines.push("__bj_rc=0".to_string());
+        for cmd in &task.commands {
+            let quoted_cmd = cmd.display_command();
+            lines.push("if [ \"$__bj_rc\" -eq 0 ]; then".to_string());
+            lines.push(format!("  {{ {quoted_cmd}; }} 2>&1 || __bj_rc=$?"));
+            lines.push("fi".to_string());
+        }
+        lines.push(format!(
+            "printf '\\n__BJ_{nonce}_{idx}_END__:%d\\n' \"$__bj_rc\""
+        ));
+    }
+
+    lines.push("exit 0".to_string());
+    lines.join("\n")
+}
+
+/// Builds a single AppleScript `do shell script ... with administrator privileges` invocation
+/// wrapping [`build_resilient_privileged_batch_script`] inside `/bin/sh -u -c ...`.
+pub fn build_osascript_resilient_script(tasks: &[PrivilegedTask], nonce: &str) -> Result<String> {
+    let batch = build_resilient_privileged_batch_script(tasks, nonce);
+    let shell_cmd = format!("/bin/sh -u -c {}", shell_quote(&batch));
+    let escaped = escape_applescript_string(&shell_cmd)?;
+    Ok(format!(
+        "do shell script \"{escaped}\" with prompt \"BitJanitor requires administrator privileges to complete the selected cleanup tasks.\" with administrator privileges without altering line endings"
+    ))
+}
+
+/// Parses stdout from [`build_resilient_privileged_batch_script`] into per-task outcomes.
+///
+/// Missing or malformed task markers always produce `exit_code = -1` (fail loudly).
+pub fn parse_resilient_privileged_batch_output(
+    stdout: &str,
+    task_count: usize,
+    nonce: &str,
+) -> Vec<PrivilegedTaskOutcome> {
+    validate_batch_nonce(nonce);
+    let mut parsed: Vec<Option<(i32, String)>> = vec![None; task_count];
+    let mut current_idx: Option<usize> = None;
+    let mut current_lines: Vec<String> = Vec::new();
+    let prefix = format!("__BJ_{nonce}_");
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            if let Some(idx_str) = rest.strip_suffix("_START__")
+                && let Ok(idx) = idx_str.parse::<usize>()
+                && idx < task_count
+            {
+                current_idx = Some(idx);
+                current_lines.clear();
+                continue;
+            }
+
+            if let Some((idx_str, rc_str)) = rest.split_once("_END__:")
+                && let Ok(idx) = idx_str.parse::<usize>()
+                && current_idx == Some(idx)
+                && idx < task_count
+            {
+                if current_lines.last().is_some_and(String::is_empty) {
+                    current_lines.pop();
+                }
+                let output = current_lines.join("\n").trim().to_string();
+                match rc_str.trim().parse::<i32>() {
+                    Ok(exit_code) => {
+                        parsed[idx] = Some((exit_code, output));
+                    }
+                    Err(_) => {
+                        let msg = if output.is_empty() {
+                            "privileged task emitted malformed exit status marker".to_string()
+                        } else {
+                            format!("{output}\n(malformed exit status marker)")
+                        };
+                        parsed[idx] = Some((-1, msg));
+                    }
+                }
+                current_idx = None;
+                current_lines.clear();
+                continue;
+            }
+        }
+
+        if current_idx.is_some() {
+            current_lines.push(line.to_string());
+        }
+    }
+
+    (0..task_count)
+        .map(|task_index| match parsed[task_index].take() {
+            Some((exit_code, output)) => PrivilegedTaskOutcome {
+                task_index,
+                exit_code,
+                output,
+            },
+            None => PrivilegedTaskOutcome {
+                task_index,
+                exit_code: -1,
+                output:
+                    "privileged task did not complete (batch interrupted or missing status marker)"
+                        .to_string(),
+            },
+        })
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 const MACOS_UNPRIVILEGED_FALLBACK_PATHS: &[&str] = &[
     "/run/current-system/sw/bin",
@@ -617,15 +812,16 @@ impl SystemCommandRunner {
             .unwrap_or(false)
     }
 
-    fn run_sudo_batch(&self, script: &str) -> Result<CommandOutput> {
+    fn run_sudo_batch(&self, script: &str, errexit: bool) -> Result<CommandOutput> {
         let gui_alt = match HostPlatform::current() {
             HostPlatform::Linux => "`--elevator pkexec` in a desktop session",
             HostPlatform::MacOs => "`--elevator osascript` in a desktop session",
         };
+        let sh_flag = if errexit { "-eu" } else { "-u" };
 
         if !self.non_interactive && stdin_is_tty() {
             let child = Command::new("sudo")
-                .args(["--", "sh", "-eu", "-c", script])
+                .args(["--", "sh", sh_flag, "-c", script])
                 .env("LC_ALL", "C")
                 .stdin(Stdio::inherit())
                 .stderr(Stdio::inherit())
@@ -655,7 +851,7 @@ impl SystemCommandRunner {
                     args: vec![
                         "--".to_string(),
                         "sh".to_string(),
-                        "-eu".to_string(),
+                        sh_flag.to_string(),
                         "-c".to_string(),
                         "<batch>".to_string(),
                     ],
@@ -673,7 +869,7 @@ impl SystemCommandRunner {
             });
         }
 
-        match self.run("sudo", &["-n", "--", "sh", "-eu", "-c", script]) {
+        match self.run("sudo", &["-n", "--", "sh", sh_flag, "-c", script]) {
             Ok(out) => Ok(out),
             Err(CleanerError::CommandFailed { ref stderr, .. })
                 if stderr
@@ -694,12 +890,15 @@ impl SystemCommandRunner {
             Err(err) => Err(err),
         }
     }
-}
 
-impl CommandRunner for SystemCommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+    fn run_capture(
+        &self,
+        program: &str,
+        args: &[&str],
+        allow_nonzero: bool,
+    ) -> Result<CommandOutput> {
         let mut cmd = Command::new(program);
-        cmd.args(args).env("LC_ALL", "C");
+        cmd.args(args).env("LC_ALL", "C").stdin(Stdio::null());
         #[cfg(target_os = "macos")]
         {
             cmd.env("PATH", Self::augmented_macos_path());
@@ -718,7 +917,7 @@ impl CommandRunner for SystemCommandRunner {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-        if !output.status.success() {
+        if !allow_nonzero && !output.status.success() {
             return Err(CleanerError::CommandFailed {
                 program: program.to_string(),
                 args: args.iter().map(|s| (*s).to_string()).collect(),
@@ -736,6 +935,16 @@ impl CommandRunner for SystemCommandRunner {
             stdout,
             stderr,
         })
+    }
+}
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.run_capture(program, args, false)
+    }
+
+    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.run_capture(program, args, true)
     }
 
     fn run_privileged_batch(&self, commands: &[CommandSpec]) -> Result<CommandOutput> {
@@ -765,9 +974,48 @@ impl CommandRunner for SystemCommandRunner {
             }
             EffectiveEscalator::Sudo => {
                 let script = build_privileged_batch_script(commands);
-                self.run_sudo_batch(&script)
+                self.run_sudo_batch(&script, true)
             }
         }
+    }
+
+    fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nonce = generate_batch_nonce();
+        let output = match self.effective_escalator()? {
+            EffectiveEscalator::DirectRoot => {
+                let script = build_resilient_privileged_batch_script(tasks, &nonce);
+                self.run("sh", &["-u", "-c", &script])?
+            }
+            EffectiveEscalator::Pkexec => {
+                let script = build_resilient_privileged_batch_script(tasks, &nonce);
+                self.run("pkexec", &["sh", "-u", "-c", &script])
+                    .map_err(classify_pkexec_failure)?
+            }
+            EffectiveEscalator::Osascript => {
+                let applescript = build_osascript_resilient_script(tasks, &nonce)?;
+                let osascript_bin = if Self::is_executable_file(Path::new("/usr/bin/osascript")) {
+                    "/usr/bin/osascript"
+                } else {
+                    "osascript"
+                };
+                self.run(osascript_bin, &["-e", &applescript])
+                    .map_err(classify_osascript_failure)?
+            }
+            EffectiveEscalator::Sudo => {
+                let script = build_resilient_privileged_batch_script(tasks, &nonce);
+                self.run_sudo_batch(&script, false)?
+            }
+        };
+
+        Ok(parse_resilient_privileged_batch_output(
+            &output.stdout,
+            tasks.len(),
+            &nonce,
+        ))
     }
 
     fn command_exists(&self, program: &str) -> bool {
@@ -814,6 +1062,8 @@ impl CommandRunner for SystemCommandRunner {
 }
 
 type BatchHandler = Arc<dyn Fn(&[CommandSpec]) -> Result<CommandOutput> + Send + Sync>;
+type TasksBatchHandler =
+    Arc<dyn Fn(&[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> + Send + Sync>;
 type ExactResponseMap =
     Arc<Mutex<HashMap<(String, Vec<String>), std::result::Result<CommandOutput, String>>>>;
 type ProgramResponseMap = Arc<Mutex<HashMap<String, std::result::Result<CommandOutput, String>>>>;
@@ -828,6 +1078,7 @@ pub struct MockCommandRunner {
     recorded_commands: RecordedCommandList,
     recorded_privileged_batches: Arc<Mutex<Vec<Vec<CommandSpec>>>>,
     privileged_handler: Arc<Mutex<Option<BatchHandler>>>,
+    privileged_tasks_handler: Arc<Mutex<Option<TasksBatchHandler>>>,
 }
 
 impl MockCommandRunner {
@@ -879,6 +1130,16 @@ impl MockCommandRunner {
         self
     }
 
+    /// Registers an exact `(program, args)` [`CommandOutput`] (including non-zero exit codes).
+    pub fn on_command_status(
+        self,
+        program: impl Into<String>,
+        args: &[&str],
+        output: CommandOutput,
+    ) -> Self {
+        self.on_command(program, args, Ok(output))
+    }
+
     /// Registers a fallback response for any invocation of `program`.
     pub fn on_program(
         self,
@@ -906,6 +1167,18 @@ impl MockCommandRunner {
         self
     }
 
+    /// Sets a custom handler for [`CommandRunner::run_privileged_tasks`].
+    pub fn on_privileged_tasks<F>(self, handler: F) -> Self
+    where
+        F: Fn(&[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> + Send + Sync + 'static,
+    {
+        *self
+            .privileged_tasks_handler
+            .lock()
+            .expect("lock tasks handler") = Some(Arc::new(handler));
+        self
+    }
+
     /// Returns all unprivileged commands executed so far.
     pub fn recorded_commands(&self) -> Vec<(String, Vec<String>)> {
         self.recorded_commands
@@ -921,15 +1194,53 @@ impl MockCommandRunner {
             .expect("lock batches")
             .clone()
     }
-}
 
-impl CommandRunner for MockCommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+    fn run_internal(
+        &self,
+        program: &str,
+        args: &[&str],
+        allow_nonzero: bool,
+    ) -> Result<CommandOutput> {
         let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         self.recorded_commands
             .lock()
             .expect("lock recorded")
             .push((program.to_string(), owned_args.clone()));
+
+        let resolve_result = |res: std::result::Result<CommandOutput, String>| match res {
+            Ok(out) => {
+                if !allow_nonzero && !out.success() {
+                    Err(CleanerError::CommandFailed {
+                        program: program.to_string(),
+                        args: owned_args.clone(),
+                        status: Some(out.status_code),
+                        stderr: if out.stderr.trim().is_empty() {
+                            out.stdout.trim().to_string()
+                        } else {
+                            out.stderr.trim().to_string()
+                        },
+                    })
+                } else {
+                    Ok(out)
+                }
+            }
+            Err(stderr) => {
+                if allow_nonzero {
+                    Ok(CommandOutput {
+                        status_code: 1,
+                        stdout: String::new(),
+                        stderr,
+                    })
+                } else {
+                    Err(CleanerError::CommandFailed {
+                        program: program.to_string(),
+                        args: owned_args.clone(),
+                        status: Some(1),
+                        stderr,
+                    })
+                }
+            }
+        };
 
         if let Some(res) = self
             .exact_responses
@@ -938,12 +1249,7 @@ impl CommandRunner for MockCommandRunner {
             .get(&(program.to_string(), owned_args.clone()))
             .cloned()
         {
-            return res.map_err(|stderr| CleanerError::CommandFailed {
-                program: program.to_string(),
-                args: owned_args,
-                status: Some(1),
-                stderr,
-            });
+            return resolve_result(res);
         }
 
         if let Some(res) = self
@@ -953,12 +1259,7 @@ impl CommandRunner for MockCommandRunner {
             .get(program)
             .cloned()
         {
-            return res.map_err(|stderr| CleanerError::CommandFailed {
-                program: program.to_string(),
-                args: owned_args,
-                status: Some(1),
-                stderr,
-            });
+            return resolve_result(res);
         }
 
         if self.command_exists(program) {
@@ -968,6 +1269,16 @@ impl CommandRunner for MockCommandRunner {
                 program: program.to_string(),
             })
         }
+    }
+}
+
+impl CommandRunner for MockCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.run_internal(program, args, false)
+    }
+
+    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.run_internal(program, args, true)
     }
 
     fn run_privileged_batch(&self, commands: &[CommandSpec]) -> Result<CommandOutput> {
@@ -986,6 +1297,54 @@ impl CommandRunner for MockCommandRunner {
         }
 
         Ok(CommandOutput::ok(""))
+    }
+
+    fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let flattened: Vec<CommandSpec> = tasks
+            .iter()
+            .flat_map(|t| t.commands.iter().cloned())
+            .collect();
+        self.recorded_privileged_batches
+            .lock()
+            .expect("lock batches")
+            .push(flattened.clone());
+
+        if let Some(handler) = self
+            .privileged_tasks_handler
+            .lock()
+            .expect("lock tasks handler")
+            .as_ref()
+        {
+            return handler(tasks);
+        }
+
+        if let Some(handler) = self
+            .privileged_handler
+            .lock()
+            .expect("lock handler")
+            .as_ref()
+        {
+            let out = handler(&flattened)?;
+            return Ok((0..tasks.len())
+                .map(|task_index| PrivilegedTaskOutcome {
+                    task_index,
+                    exit_code: 0,
+                    output: out.stdout.clone(),
+                })
+                .collect());
+        }
+
+        Ok((0..tasks.len())
+            .map(|task_index| PrivilegedTaskOutcome {
+                task_index,
+                exit_code: 0,
+                output: String::new(),
+            })
+            .collect())
     }
 
     fn command_exists(&self, program: &str) -> bool {
@@ -1388,7 +1747,8 @@ mod tests {
         let out = runner
             .run("/usr/bin/osascript", &["-e", &script])
             .expect("osascript unprivileged round-trip");
-        assert_eq!(out.stdout, payload);
+        // `osascript` appends a trailing newline when printing the script result to stdout.
+        assert_eq!(out.stdout.trim_end_matches('\n'), payload);
     }
 
     #[test]
@@ -1480,5 +1840,87 @@ mod tests {
 
         let empty_runner = MockCommandRunner::new();
         assert_eq!(resolve_nix_bin(&empty_runner, home, state, "nix"), None);
+    }
+
+    #[test]
+    fn resilient_batch_script_and_parser_isolate_task_failures_and_fail_loudly_on_missing_markers()
+    {
+        let tasks = vec![
+            PrivilegedTask {
+                module_id: "mod_a".to_string(),
+                item_id: "a".to_string(),
+                item_ids: vec!["a".to_string()],
+                description: "task a".to_string(),
+                estimated_bytes: 100,
+                commands: vec![
+                    CommandSpec::new("/bin/sh", ["-c", "echo step1"], true),
+                    CommandSpec::new("/bin/sh", ["-c", "echo step2"], true),
+                ],
+            },
+            PrivilegedTask {
+                module_id: "mod_b".to_string(),
+                item_id: "b".to_string(),
+                item_ids: vec!["b".to_string()],
+                description: "task b".to_string(),
+                estimated_bytes: 200,
+                commands: vec![
+                    CommandSpec::new("/bin/sh", ["-c", "echo failing >&2; exit 42"], true),
+                    CommandSpec::new("/bin/sh", ["-c", "echo should_not_run"], true),
+                ],
+            },
+            PrivilegedTask {
+                module_id: "mod_c".to_string(),
+                item_id: "c".to_string(),
+                item_ids: vec!["c".to_string()],
+                description: "task c".to_string(),
+                estimated_bytes: 300,
+                commands: vec![CommandSpec::new("/bin/sh", ["-c", "printf 'no_nl'"], true)],
+            },
+        ];
+
+        let nonce = "test_nonce_1";
+        let script = build_resilient_privileged_batch_script(&tasks, nonce);
+        assert!(script.starts_with("set -u\nexport LC_ALL=C\n"));
+        assert!(!script.contains("set -eu"));
+
+        // Execute live via unprivileged `/bin/sh -u -c` to verify real POSIX shell semantics.
+        let runner = SystemCommandRunner::new();
+        let out = runner
+            .run("/bin/sh", &["-u", "-c", &script])
+            .expect("resilient batch should exit 0 after isolating task failures");
+        let outcomes = parse_resilient_privileged_batch_output(&out.stdout, tasks.len(), nonce);
+        assert_eq!(outcomes.len(), 3);
+
+        assert!(outcomes[0].success());
+        assert_eq!(outcomes[0].exit_code, 0);
+        assert_eq!(outcomes[0].output, "step1\nstep2");
+
+        assert!(!outcomes[1].success());
+        assert_eq!(outcomes[1].exit_code, 42);
+        assert_eq!(outcomes[1].output, "failing");
+        assert!(!outcomes[1].output.contains("should_not_run"));
+
+        assert!(outcomes[2].success());
+        assert_eq!(outcomes[2].exit_code, 0);
+        assert_eq!(outcomes[2].output, "no_nl");
+
+        // Truncated output without end markers must fail loudly (exit_code = -1).
+        let truncated = "__BJ_test_nonce_1_0_START__\npartial\n";
+        let missing_outcomes = parse_resilient_privileged_batch_output(truncated, 2, nonce);
+        assert_eq!(missing_outcomes[0].exit_code, -1);
+        assert!(missing_outcomes[0].output.contains("missing status marker"));
+        assert_eq!(missing_outcomes[1].exit_code, -1);
+    }
+
+    #[test]
+    fn system_runner_run_allow_nonzero_preserves_stdout_and_status() {
+        let runner = SystemCommandRunner::new();
+        let out = runner
+            .run_allow_nonzero("/bin/sh", &["-c", "echo hello; echo err >&2; exit 7"])
+            .expect("run_allow_nonzero should not Err on exit 7");
+        assert!(!out.success());
+        assert_eq!(out.status_code, 7);
+        assert_eq!(out.stdout.trim(), "hello");
+        assert_eq!(out.stderr.trim(), "err");
     }
 }

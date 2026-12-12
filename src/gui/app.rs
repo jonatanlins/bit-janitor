@@ -1,6 +1,7 @@
 use crate::core::Engine;
 use crate::core::command::{HostPlatform, SystemCommandRunner};
 use crate::core::format::format_bytes;
+use crate::core::platform::HostCapabilities;
 use crate::core::sys::{DiskUsage, primary_disk_usage};
 use crate::core::types::{
     CleanContext, CleanReport, RetentionPolicy, RiskLevel, ScanContext, ScanReport,
@@ -54,6 +55,7 @@ pub enum Message {
     SelectAllCategory(String),
     ClearCategory(String),
     AdjustKeepGenerations(isize),
+    AdjustOlderThanDays(Option<u64>),
     ToggleDryRun(bool),
     OpenCleanModal,
     CancelCleanModal,
@@ -66,12 +68,14 @@ pub enum Message {
 
 pub struct App {
     pub engine: Arc<Engine>,
+    pub capabilities: HostCapabilities,
     pub active_page: NavPage,
     pub phase: AppPhase,
     pub disk_usage: Option<DiskUsage>,
     pub reports: Vec<ScanReport>,
     pub selected_items: HashMap<String, HashSet<String>>,
     pub keep_generations: usize,
+    pub older_than_days: Option<u64>,
     pub dry_run_mode: bool,
     pub show_confirm_modal: bool,
     pub show_log_drawer: bool,
@@ -82,14 +86,19 @@ pub struct App {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
+        let runner = SystemCommandRunner::new();
+        let capabilities = HostCapabilities::from_host_env(&runner);
+        let engine = Arc::new(Engine::for_capabilities(&capabilities));
         let state = Self {
-            engine: Arc::new(Engine::default_modules()),
+            engine,
+            capabilities,
             active_page: NavPage::Overview,
             phase: AppPhase::Idle,
             disk_usage: primary_disk_usage().ok(),
             reports: Vec::new(),
             selected_items: HashMap::new(),
             keep_generations: 5,
+            older_than_days: None,
             dry_run_mode: false,
             show_confirm_modal: false,
             show_log_drawer: false,
@@ -160,9 +169,33 @@ impl App {
             .collect()
     }
 
+    pub fn module_short_name<'a>(&'a self, module_id: &str, fallback: &'a str) -> &'a str {
+        self.engine
+            .modules()
+            .iter()
+            .find(|m| m.id() == module_id)
+            .map(|m| m.short_name())
+            .unwrap_or(fallback)
+    }
+
+    pub fn selected_caution_titles(&self) -> Vec<String> {
+        let mut titles = Vec::new();
+        for report in &self.reports {
+            let empty = HashSet::new();
+            let sel = self.selected_items.get(&report.module_id).unwrap_or(&empty);
+            for item in &report.items {
+                if sel.contains(&item.id) && item.risk_level == RiskLevel::Caution {
+                    titles.push(item.title.clone());
+                }
+            }
+        }
+        titles
+    }
+
     fn spawn_scan_task(&self) -> Task<Message> {
         let engine = Arc::clone(&self.engine);
         let keep = self.keep_generations;
+        let older_than_days = self.older_than_days;
 
         Task::perform(
             async move {
@@ -171,7 +204,7 @@ impl App {
                     let mut ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
                     ctx.retention = RetentionPolicy {
                         keep_generations: Some(keep),
-                        older_than_days: None,
+                        older_than_days,
                     };
                     let du = primary_disk_usage().ok();
                     let reports = engine.scan_all(&ctx, None).map_err(|e| e.to_string())?;
@@ -190,6 +223,7 @@ impl App {
     fn spawn_clean_task(&self) -> Task<Message> {
         let engine = Arc::clone(&self.engine);
         let keep = self.keep_generations;
+        let older_than_days = self.older_than_days;
         let dry_run = self.dry_run_mode;
         let selected = self.all_selected_flat();
 
@@ -200,7 +234,7 @@ impl App {
                     let mut scan_ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
                     scan_ctx.retention = RetentionPolicy {
                         keep_generations: Some(keep),
-                        older_than_days: None,
+                        older_than_days,
                     };
                     let mut clean_ctx = CleanContext::new(scan_ctx);
                     clean_ctx.selected_item_ids = Some(selected);
@@ -226,11 +260,19 @@ impl App {
                     return Task::none();
                 }
                 self.phase = AppPhase::Scanning;
-                self.status_message =
-                    "Scanning Nix store, generations, containers, caches, logs, and trash..."
-                        .to_string();
+                let module_count = self.engine.modules().len();
+                let mod_noun = if module_count == 1 {
+                    "module"
+                } else {
+                    "modules"
+                };
+                self.status_message = format!("Scanning {module_count} active {mod_noun}...");
+                let age_note = match self.older_than_days {
+                    Some(d) => format!(", min age {d}d"),
+                    None => String::new(),
+                };
                 self.execution_logs.push(format!(
-                    "[scan] Starting smart scan (keep last {} generations)...",
+                    "[scan] Starting smart scan (keep newest {}{age_note})...",
                     self.keep_generations
                 ));
                 self.spawn_scan_task()
@@ -328,6 +370,16 @@ impl App {
                 let updated = (self.keep_generations as isize + delta).clamp(1, 50) as usize;
                 if updated != self.keep_generations {
                     self.keep_generations = updated;
+                    return Task::done(Message::StartScan);
+                }
+                Task::none()
+            }
+            Message::AdjustOlderThanDays(days) => {
+                if self.is_busy() {
+                    return Task::none();
+                }
+                if self.older_than_days != days {
+                    self.older_than_days = days;
                     return Task::done(Message::StartScan);
                 }
                 Task::none()

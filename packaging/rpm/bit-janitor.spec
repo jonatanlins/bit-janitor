@@ -12,7 +12,7 @@ Name:           bit-janitor-cli
 %endif
 Version:        0.1.0
 Release:        1%{?dist}
-Summary:        Nix-first disk-cleaning and maintenance application for NixOS and Linux
+Summary:        Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, openSUSE, and Linux
 
 License:        MIT
 URL:            https://github.com/jonatanlins/bit-janitor
@@ -59,11 +59,12 @@ Recommends:     sudo
 %endif
 
 %description
-BitJanitor is a Nix-first disk-cleaning and system maintenance utility written
-in Rust for NixOS and general Linux distributions (Fedora, openSUSE, Arch,
-Ubuntu, and others). It inspects and cleans NixOS/Home Manager generations,
-orphan Nix GC roots, Docker/Podman artifacts, XDG/developer caches, systemd
-journals and stale temporary files, and user Trash.
+BitJanitor is a Nix-first multi-OS disk-cleaning and system maintenance utility
+written in Rust for NixOS, Fedora (DNF4/DNF5/rpm-ostree), openSUSE Tumbleweed
+(Zypper and Btrfs Snapper snapshots), Arch Linux, Ubuntu/Debian, and macOS. It
+inspects and safely cleans native package/snapshot caches, Flatpak runtimes,
+systemd coredumps and journals, NixOS/Home Manager generations and orphan GC
+roots, Docker/Podman artifacts, developer caches, temp files, and user Trash.
 
 %prep
 %autosetup -n bit-janitor-%{version}

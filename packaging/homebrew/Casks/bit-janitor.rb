@@ -7,7 +7,7 @@ cask "bit-janitor" do
 
   url "https://github.com/jonatanlins/bit-janitor/releases/download/v#{version}/bit-janitor-v#{version}-#{arch}-macos.zip"
   name "BitJanitor"
-  desc "Nix-first disk-cleaning and maintenance application for macOS, NixOS, and Linux"
+  desc "Nix-first multi-OS disk cleaner for macOS (Homebrew, Xcode, APFS, Nix), NixOS, and Linux"
   homepage "https://github.com/jonatanlins/bit-janitor"
 
   depends_on macos: ">= :ventura"

@@ -6,8 +6,8 @@ use crate::core::safety::{
 };
 use crate::core::sys::current_uid;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
+    PrivilegedTask, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::fs;
@@ -135,6 +135,13 @@ impl CleanerModule for SystemTempModule {
         }
     }
 
+    fn short_name(&self) -> &'static str {
+        match HostPlatform::current() {
+            HostPlatform::Linux => "Logs & Temp",
+            HostPlatform::MacOs => "Temp Files",
+        }
+    }
+
     fn description(&self) -> &'static str {
         match HostPlatform::current() {
             HostPlatform::Linux => {
@@ -144,6 +151,10 @@ impl CleanerModule for SystemTempModule {
                 "Removes stale user-owned temporary files from /tmp, /var/tmp, and $TMPDIR"
             }
         }
+    }
+
+    fn category(&self) -> ModuleCategory {
+        ModuleCategory::System
     }
 
     fn risk_level(&self) -> RiskLevel {
@@ -206,6 +217,8 @@ impl CleanerModule for SystemTempModule {
             module_id: self.id().to_string(),
             module_name: self.name().to_string(),
             module_description: self.description().to_string(),
+            category: self.category(),
+            retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
             requires_root: has_journalctl,
             available: true,
@@ -251,6 +264,7 @@ impl CleanerModule for SystemTempModule {
                     q.push(PrivilegedTask {
                         module_id: self.id().to_string(),
                         item_id: item.id.clone(),
+                        item_ids: vec![item.id.clone()],
                         description: item.title.clone(),
                         estimated_bytes: item.size_bytes,
                         commands: vec![spec],

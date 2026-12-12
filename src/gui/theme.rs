@@ -27,6 +27,10 @@ pub const RISK_CAUTION_FG: Color = Color::from_rgb(0.973, 0.443, 0.443); // #F87
 pub const RISK_CAUTION_BG: Color = Color::from_rgb(0.220, 0.098, 0.114);
 pub const RISK_CAUTION_BORDER: Color = Color::from_rgb(0.431, 0.161, 0.196);
 
+pub const CATEGORY_BADGE_FG: Color = TEXT_MUTED;
+pub const CATEGORY_BADGE_BG: Color = BG_CARD_ALT;
+pub const CATEGORY_BADGE_BORDER: Color = BORDER_SUBTLE;
+
 pub fn canvas_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(BG_CANVAS.into()),

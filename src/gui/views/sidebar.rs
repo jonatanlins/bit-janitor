@@ -1,4 +1,3 @@
-use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::gui::app::{App, Message, NavPage};
 use crate::gui::theme;
@@ -8,7 +7,7 @@ use iced::{Alignment, Element, Fill};
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = column![
         text("BitJanitor").size(22).color(theme::TEXT_PRIMARY),
-        text(HostPlatform::current().sidebar_subtitle())
+        text(app.capabilities.sidebar_subtitle())
             .size(12)
             .color(theme::TEXT_MUTED),
     ]
@@ -50,15 +49,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             None => "—".to_string(),
         };
 
-        let short_name = match module.id() {
-            "generations" => "Generations",
-            "nix_store" => "Nix Store & Roots",
-            "containers" => "Containers",
-            "dev_caches" => "Dev Caches",
-            "system_temp" => "Logs & Temp",
-            "trash" => "User Trash",
-            _ => module.name(),
-        };
+        let short_name = module.short_name();
 
         let btn = button(
             row![

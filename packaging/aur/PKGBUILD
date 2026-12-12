@@ -2,7 +2,7 @@
 pkgname=bit-janitor
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Nix-first disk-cleaning and maintenance application for NixOS and Linux"
+pkgdesc="Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Arch Linux, and Linux"
 arch=('x86_64' 'aarch64')
 url="https://github.com/jonatanlins/bit-janitor"
 license=('MIT')
@@ -27,6 +27,8 @@ makedepends=('cargo' 'pkgconf')
 optdepends=(
   'polkit: graphical privilege escalation via pkexec'
   'sudo: terminal privilege escalation via --elevator sudo/auto'
+  'pacman-contrib: safe Pacman cache pruning via paccache (required for arch_pacman cache pruning)'
+  'flatpak: unused Flatpak runtime cleanup'
   'docker: Docker image, container, build cache, and volume cleanup'
   'podman: Podman image, container, build cache, and volume cleanup'
   'nix: Nix store garbage collection, optimisation, and Home Manager generations'
