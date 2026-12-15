@@ -3,7 +3,7 @@ use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -91,25 +91,41 @@ impl ContainersModule {
         Ok(out)
     }
 
-    fn map_kind_to_suffix(kind: &str) -> Option<(&'static str, &'static str, RiskLevel, bool)> {
+    fn map_kind_to_suffix(
+        kind: &str,
+    ) -> Option<(
+        &'static str,
+        &'static str,
+        RiskLevel,
+        bool,
+        Option<OptInKind>,
+    )> {
         let lower = kind.to_ascii_lowercase();
         if lower.contains("image") {
-            Some(("images", "Unused images", RiskLevel::Moderate, true))
+            Some(("images", "Unused images", RiskLevel::Moderate, true, None))
         } else if lower.contains("container") {
             Some((
                 "containers",
                 "Stopped containers",
                 RiskLevel::Moderate,
                 true,
+                None,
             ))
         } else if lower.contains("build") {
-            Some(("build_cache", "Build cache", RiskLevel::Moderate, true))
+            Some((
+                "build_cache",
+                "Build cache",
+                RiskLevel::Moderate,
+                true,
+                None,
+            ))
         } else if lower.contains("volume") {
             Some((
                 "volumes",
                 "Unused local volumes (opt-in)",
                 RiskLevel::Caution,
                 false,
+                Some(OptInKind::ContainerVolumes),
             ))
         } else {
             None
@@ -155,7 +171,8 @@ impl ContainersModule {
             if bytes == 0 {
                 continue;
             }
-            let Some((suffix, label, risk, default_selected)) = Self::map_kind_to_suffix(&kind)
+            let Some((suffix, label, risk, default_selected, opt_in)) =
+                Self::map_kind_to_suffix(&kind)
             else {
                 continue;
             };
@@ -168,6 +185,7 @@ impl ContainersModule {
                 size_estimated: true,
                 risk_level: risk,
                 selected_by_default: default_selected,
+                opt_in,
                 requires_root: false,
             });
         }

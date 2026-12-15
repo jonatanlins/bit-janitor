@@ -194,12 +194,12 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     );
 
     let mut scan_ctx = ScanContext::for_home(runner.clone(), home.clone());
-    scan_ctx.system_profiles_dir = sys_profiles;
-    scan_ctx.hm_profiles_dir = hm_profiles;
-    scan_ctx.nix_store_dir = nix_store;
-    scan_ctx.switch_to_configuration_bin = switch_bin.clone();
-    scan_ctx.tmp_dirs = vec![tmp_dir];
-    scan_ctx.retention = RetentionPolicy {
+    scan_ctx.paths.system_profiles_dir = sys_profiles;
+    scan_ctx.paths.hm_profiles_dir = hm_profiles;
+    scan_ctx.paths.nix_store_dir = nix_store;
+    scan_ctx.paths.switch_to_configuration_bin = switch_bin.clone();
+    scan_ctx.paths.tmp_dirs = vec![tmp_dir];
+    scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(2),
         older_than_days: None,
     };
@@ -377,8 +377,8 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     );
 
     // 4. Opt-in volumes test
-    let mut vol_ctx = CleanContext::new(scan_ctx);
-    vol_ctx.include_volumes = true;
+    let vol_ctx = CleanContext::new(scan_ctx)
+        .with_opt_in(bit_janitor::core::types::OptInKind::ContainerVolumes);
     engine
         .clean_all(&vol_ctx, Some(&["containers".to_string()]), false)
         .expect("clean volumes opt-in");
@@ -459,13 +459,13 @@ fn non_nixos_host_without_nix_gracefully_cleans_generic_modules() {
     );
 
     let mut scan_ctx = ScanContext::for_home(runner.clone(), home);
-    scan_ctx.xdg_cache_home = custom_cache;
-    scan_ctx.xdg_data_home = custom_data;
-    scan_ctx.cargo_home = custom_cargo;
-    scan_ctx.go_path = custom_gopath;
-    scan_ctx.go_cache = custom_gocache;
-    scan_ctx.npm_cache = Some(custom_npm);
-    scan_ctx.tmp_dirs = vec![tmp_dir];
+    scan_ctx.paths.xdg_cache_home = custom_cache;
+    scan_ctx.paths.xdg_data_home = custom_data;
+    scan_ctx.paths.cargo_home = custom_cargo;
+    scan_ctx.paths.go_path = custom_gopath;
+    scan_ctx.paths.go_cache = custom_gocache;
+    scan_ctx.paths.npm_cache = Some(custom_npm);
+    scan_ctx.paths.tmp_dirs = vec![tmp_dir];
 
     let engine = Engine::for_capabilities(&HostCapabilities::nixos());
     let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
@@ -599,11 +599,11 @@ fn non_nixos_host_with_standalone_nix_and_home_manager() {
     );
 
     let mut scan_ctx = ScanContext::for_home(runner.clone(), home);
-    scan_ctx.xdg_state_home = custom_state;
-    scan_ctx.hm_profiles_dir = hm_dir;
-    scan_ctx.nix_store_dir = nix_store;
-    scan_ctx.nix_daemon_socket = daemon_socket;
-    scan_ctx.retention = RetentionPolicy {
+    scan_ctx.paths.xdg_state_home = custom_state;
+    scan_ctx.paths.hm_profiles_dir = hm_dir;
+    scan_ctx.paths.nix_store_dir = nix_store;
+    scan_ctx.paths.nix_daemon_socket = daemon_socket;
+    scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(1),
         older_than_days: None,
     };
@@ -664,7 +664,7 @@ fn missing_pkexec_produces_clear_diagnostic_and_preserves_unprivileged_results()
                     "Archived and active journals take up 400.0M in the file system.\n",
                 )),
             )
-            .on_privileged_batch(|_| {
+            .on_privileged_tasks(|_| {
                 Err(CleanerError::PrivilegeEscalationFailed {
                     backend: "pkexec".to_string(),
                     reason: "pkexec is not installed".to_string(),
@@ -677,7 +677,7 @@ fn missing_pkexec_produces_clear_diagnostic_and_preserves_unprivileged_results()
     );
 
     let mut scan_ctx = ScanContext::for_home(runner, home);
-    scan_ctx.tmp_dirs = vec![tmp_dir];
+    scan_ctx.paths.tmp_dirs = vec![tmp_dir];
 
     let engine = Engine::for_capabilities(&HostCapabilities::linux(LinuxDistro::Other));
     let filter = vec!["dev_caches".to_string(), "system_temp".to_string()];
@@ -879,11 +879,11 @@ fn macos_nix_darwin_end_to_end_scan_dry_run_and_clean() {
     );
 
     let mut scan_ctx = ScanContext::for_macos_home(runner.clone(), home.clone());
-    scan_ctx.system_profiles_dir = sys_profiles;
-    scan_ctx.hm_profiles_dir = hm_profiles;
-    scan_ctx.nix_store_dir = nix_store;
-    scan_ctx.tmp_dirs = vec![tmpdir];
-    scan_ctx.retention = RetentionPolicy {
+    scan_ctx.paths.system_profiles_dir = sys_profiles;
+    scan_ctx.paths.hm_profiles_dir = hm_profiles;
+    scan_ctx.paths.nix_store_dir = nix_store;
+    scan_ctx.paths.tmp_dirs = vec![tmpdir];
+    scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(2),
         older_than_days: None,
     };
@@ -1029,10 +1029,10 @@ fn macos_standalone_nix_without_nix_darwin_requires_zero_root() {
     );
 
     let mut scan_ctx = ScanContext::for_macos_home(runner.clone(), home);
-    scan_ctx.hm_profiles_dir = hm_dir;
-    scan_ctx.nix_store_dir = nix_store;
-    scan_ctx.nix_daemon_socket = daemon_socket;
-    scan_ctx.retention = RetentionPolicy {
+    scan_ctx.paths.hm_profiles_dir = hm_dir;
+    scan_ctx.paths.nix_store_dir = nix_store;
+    scan_ctx.paths.nix_daemon_socket = daemon_socket;
+    scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(1),
         older_than_days: None,
     };
@@ -1303,7 +1303,7 @@ fn arch_linux_end_to_end_paccache_aur_coredumps_and_opt_in_orphans() {
     let engine = Engine::for_capabilities(&caps);
 
     let mut scan_ctx = ScanContext::for_home(runner.clone(), home.clone());
-    scan_ctx.retention = RetentionPolicy {
+    scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(3),
         older_than_days: None,
     };
@@ -1337,8 +1337,8 @@ fn arch_linux_end_to_end_paccache_aur_coredumps_and_opt_in_orphans() {
     );
 
     // Opt-in orphans
-    let mut opt_ctx = CleanContext::new(scan_ctx);
-    opt_ctx.include_orphans = true;
+    let opt_ctx =
+        CleanContext::new(scan_ctx).with_opt_in(bit_janitor::core::types::OptInKind::PacmanOrphans);
     engine
         .clean_all(&opt_ctx, Some(&["arch_pacman".to_string()]), false)
         .expect("arch orphans opt-in");
@@ -1438,7 +1438,7 @@ After the operation, 250.0 MiB will be freed.
     let engine = Engine::for_capabilities(&caps);
 
     let mut scan_ctx = ScanContext::for_home(runner.clone(), home);
-    scan_ctx.retention = RetentionPolicy {
+    scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(1),
         older_than_days: None,
     };
@@ -1641,9 +1641,9 @@ com.apple.TimeMachine.2026-12-01-093000.local
     );
 
     // Opt-in clean removes Xcode Archives and deletes APFS Time Machine snapshot in one privileged batch
-    let mut opt_ctx = CleanContext::new(scan_ctx);
-    opt_ctx.include_xcode_archives = true;
-    opt_ctx.include_apfs_snapshots = true;
+    let opt_ctx = CleanContext::new(scan_ctx)
+        .with_opt_in(bit_janitor::core::types::OptInKind::XcodeArchives)
+        .with_opt_in(bit_janitor::core::types::OptInKind::ApfsSnapshots);
     let opt_clean = engine.clean_all(&opt_ctx, None, false).expect("opt clean");
     assert!(opt_clean.iter().all(|r| r.errors.is_empty()));
     assert!(!archive_file.exists());

@@ -1,9 +1,11 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::format::parse_human_size;
+use crate::core::platform::HostCapabilities;
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 use std::collections::HashMap;
 
@@ -258,31 +260,9 @@ impl FlatpakModule {
             size_estimated: true,
             risk_level: RiskLevel::Safe,
             selected_by_default: true,
+            opt_in: None,
             requires_root: scope.requires_root(),
         });
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        let requires_root = items.iter().any(|i| i.requires_root);
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root,
-            available,
-            unavailable_reason,
-            items,
-            warnings,
-        }
     }
 }
 
@@ -315,20 +295,22 @@ impl CleanerModule for FlatpakModule {
         false
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::Linux && caps.has_flatpak
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::Linux {
-            return Ok(self.scan_report(
-                false,
-                Some("Flatpak is only supported on Linux".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Flatpak is only supported on Linux",
                 Vec::new(),
             ));
         }
         if !ctx.runner.command_exists("flatpak") {
-            return Ok(self.scan_report(
-                false,
-                Some("Flatpak CLI (`flatpak`) is not installed".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Flatpak CLI (`flatpak`) is not installed",
                 Vec::new(),
             ));
         }
@@ -338,26 +320,15 @@ impl CleanerModule for FlatpakModule {
         Self::scan_scope(ctx, FlatpakScope::User, &mut items, &mut warnings);
         Self::scan_scope(ctx, FlatpakScope::System, &mut items, &mut warnings);
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         for item in &scan_report.items {
@@ -380,117 +351,60 @@ impl CleanerModule for FlatpakModule {
             let spec = CommandSpec::new("flatpak", args, scope.requires_root());
             let cmd_display = spec.display_command();
 
-            if dry_run {
-                let prefix = if scope.requires_root() {
-                    format!(
-                        "[dry-run] Would execute ({})",
-                        ctx.scan.runner.privilege_backend_label()
-                    )
+            if !scope.requires_root() {
+                if dry_run {
+                    session.record_dry_run(
+                        item.id.clone(),
+                        item.title.clone(),
+                        item.size_bytes,
+                        true,
+                        Some(cmd_display.clone()),
+                        format!("[dry-run] Would execute: {cmd_display}"),
+                    );
                 } else {
-                    "[dry-run] Would execute".to_string()
-                };
-                logs.push(format!("{prefix}: {cmd_display}"));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: item.size_bytes,
-                    bytes_estimated: true,
-                    command: Some(cmd_display),
-                    status: ActionStatus::DryRun,
-                });
-            } else if !scope.requires_root() {
-                match ctx.scan.runner.run("flatpak", &args) {
-                    Ok(out) => {
-                        logs.push(format!("Executed: {cmd_display}"));
-                        if !out.stdout.trim().is_empty() {
-                            logs.push(out.stdout.trim().to_string());
+                    match ctx.scan.runner.run("flatpak", &args) {
+                        Ok(out) => {
+                            session.record_cleaned(
+                                item.id.clone(),
+                                item.title.clone(),
+                                item.size_bytes,
+                                true,
+                                Some(cmd_display.clone()),
+                                format!("Executed: {cmd_display}"),
+                            );
+                            if !out.stdout.trim().is_empty() {
+                                session.log(out.stdout.trim().to_string());
+                            }
                         }
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Cleaned,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: 0,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Failed(msg),
-                        });
+                        Err(err) => session.record_failed(
+                            item.id.clone(),
+                            item.title.clone(),
+                            true,
+                            Some(cmd_display),
+                            err.to_string(),
+                        ),
                     }
                 }
-            } else if let Some(queue) = &ctx.privileged_queue {
-                let backend = ctx.scan.runner.privilege_backend_label();
-                let mut q = queue.lock().expect("lock privileged queue");
-                q.push(PrivilegedTask {
-                    module_id: self.id().to_string(),
-                    item_id: item.id.clone(),
-                    item_ids: vec![item.id.clone()],
-                    description: item.title.clone(),
-                    estimated_bytes: item.size_bytes,
-                    commands: vec![spec],
-                });
-                logs.push(format!(
-                    "Queued privileged Flatpak system runtime cleanup ({cmd_display}) for single {backend} batch"
-                ));
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: item.size_bytes,
-                    bytes_estimated: true,
-                    command: Some(cmd_display),
-                    status: ActionStatus::Skipped,
-                });
             } else {
-                let backend = ctx.scan.runner.privilege_backend_label();
-                match ctx.scan.runner.run_privileged_batch(&[spec]) {
-                    Ok(_) => {
-                        logs.push(format!("Executed ({backend}): {cmd_display}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Cleaned,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: 0,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Failed(msg),
-                        });
-                    }
-                }
+                let backend = session.privilege_backend();
+                session.submit_privileged(
+                    item.id.clone(),
+                    item.title.clone(),
+                    vec![spec],
+                    vec![PendingAction {
+                        item_id: item.id.clone(),
+                        description: item.title.clone(),
+                        bytes_reclaimed: item.size_bytes,
+                        bytes_estimated: true,
+                    }],
+                    Some(format!(
+                        "Queued privileged Flatpak system runtime cleanup ({cmd_display}) for single {backend} batch"
+                    )),
+                );
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 

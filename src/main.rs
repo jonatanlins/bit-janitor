@@ -18,8 +18,9 @@ fn main() {
                 if bit_janitor::core::sys::is_running_as_root() {
                     eprintln!(
                         "{}",
-                        bit_janitor::core::command::HostPlatform::current()
-                            .root_gui_refusal_message()
+                        bit_janitor::gui::copy::root_gui_refusal_message(
+                            bit_janitor::core::command::HostPlatform::current()
+                        )
                     );
                     process::exit(1);
                 }

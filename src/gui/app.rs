@@ -2,17 +2,15 @@ use crate::core::Engine;
 use crate::core::command::{HostPlatform, SystemCommandRunner};
 use crate::core::format::format_bytes;
 use crate::core::platform::HostCapabilities;
+use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, primary_disk_usage};
-use crate::core::types::{
-    CleanContext, CleanReport, RetentionPolicy, RiskLevel, ScanContext, ScanReport,
-};
+use crate::core::types::{CleanContext, CleanReport, RetentionPolicy, ScanContext, ScanReport};
 use crate::gui::theme;
 use crate::gui::views;
 use iced::event::{self, Event};
 use iced::keyboard::{self, key};
 use iced::widget::{column, container, row, stack};
 use iced::{Element, Fill, Subscription, Task, Theme};
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,8 +70,7 @@ pub struct App {
     pub active_page: NavPage,
     pub phase: AppPhase,
     pub disk_usage: Option<DiskUsage>,
-    pub reports: Vec<ScanReport>,
-    pub selected_items: HashMap<String, HashSet<String>>,
+    pub selection: CleanupSelection,
     pub keep_generations: usize,
     pub older_than_days: Option<u64>,
     pub dry_run_mode: bool,
@@ -95,8 +92,7 @@ impl App {
             active_page: NavPage::Overview,
             phase: AppPhase::Idle,
             disk_usage: primary_disk_usage().ok(),
-            reports: Vec::new(),
-            selected_items: HashMap::new(),
+            selection: CleanupSelection::empty(),
             keep_generations: 5,
             older_than_days: None,
             dry_run_mode: false,
@@ -125,73 +121,6 @@ impl App {
         self.phase != AppPhase::Idle
     }
 
-    pub fn total_reclaimable_bytes(&self) -> u64 {
-        self.reports.iter().map(ScanReport::total_bytes).sum()
-    }
-
-    pub fn selected_bytes(&self) -> u64 {
-        self.reports
-            .iter()
-            .map(|r| {
-                let empty = HashSet::new();
-                let sel = self.selected_items.get(&r.module_id).unwrap_or(&empty);
-                r.selected_bytes(sel)
-            })
-            .sum()
-    }
-
-    pub fn selected_item_count(&self) -> usize {
-        self.selected_items.values().map(HashSet::len).sum()
-    }
-
-    pub fn selected_requires_root(&self) -> bool {
-        self.reports.iter().any(|r| {
-            let empty = HashSet::new();
-            let sel = self.selected_items.get(&r.module_id).unwrap_or(&empty);
-            r.requires_root_for(sel)
-        })
-    }
-
-    pub fn selected_has_caution(&self) -> bool {
-        self.reports.iter().any(|r| {
-            let empty = HashSet::new();
-            let sel = self.selected_items.get(&r.module_id).unwrap_or(&empty);
-            r.items
-                .iter()
-                .any(|item| sel.contains(&item.id) && item.risk_level == RiskLevel::Caution)
-        })
-    }
-
-    pub fn all_selected_flat(&self) -> HashSet<String> {
-        self.selected_items
-            .values()
-            .flat_map(|s| s.iter().cloned())
-            .collect()
-    }
-
-    pub fn module_short_name<'a>(&'a self, module_id: &str, fallback: &'a str) -> &'a str {
-        self.engine
-            .modules()
-            .iter()
-            .find(|m| m.id() == module_id)
-            .map(|m| m.short_name())
-            .unwrap_or(fallback)
-    }
-
-    pub fn selected_caution_titles(&self) -> Vec<String> {
-        let mut titles = Vec::new();
-        for report in &self.reports {
-            let empty = HashSet::new();
-            let sel = self.selected_items.get(&report.module_id).unwrap_or(&empty);
-            for item in &report.items {
-                if sel.contains(&item.id) && item.risk_level == RiskLevel::Caution {
-                    titles.push(item.title.clone());
-                }
-            }
-        }
-        titles
-    }
-
     fn spawn_scan_task(&self) -> Task<Message> {
         let engine = Arc::clone(&self.engine);
         let keep = self.keep_generations;
@@ -202,7 +131,7 @@ impl App {
                 tokio::task::spawn_blocking(move || {
                     let runner = Arc::new(SystemCommandRunner::new());
                     let mut ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
-                    ctx.retention = RetentionPolicy {
+                    ctx.policy.retention = RetentionPolicy {
                         keep_generations: Some(keep),
                         older_than_days,
                     };
@@ -225,19 +154,18 @@ impl App {
         let keep = self.keep_generations;
         let older_than_days = self.older_than_days;
         let dry_run = self.dry_run_mode;
-        let selected = self.all_selected_flat();
+        let selection = self.selection.to_item_selection();
 
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let runner = Arc::new(SystemCommandRunner::new());
                     let mut scan_ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
-                    scan_ctx.retention = RetentionPolicy {
+                    scan_ctx.policy.retention = RetentionPolicy {
                         keep_generations: Some(keep),
                         older_than_days,
                     };
-                    let mut clean_ctx = CleanContext::new(scan_ctx);
-                    clean_ctx.selected_item_ids = Some(selected);
+                    let clean_ctx = CleanContext::new(scan_ctx).with_selection(selection);
                     engine
                         .clean_all(&clean_ctx, None, dry_run)
                         .map_err(|e| e.to_string())
@@ -281,21 +209,14 @@ impl App {
                 self.phase = AppPhase::Idle;
                 self.disk_usage = outcome.disk_usage;
 
-                // Preserve defaults for newly scanned items
-                let mut next_selected = HashMap::new();
-                for report in &outcome.reports {
-                    next_selected.insert(report.module_id.clone(), report.default_selected_ids());
-                }
-                self.selected_items = next_selected;
-                self.reports = outcome.reports;
+                self.selection = CleanupSelection::from_reports(outcome.reports);
 
-                let total = self.total_reclaimable_bytes();
-                let selected = self.selected_bytes();
+                let summary = self.selection.summary();
                 self.status_message = format!(
                     "Scan complete: ~{} detected, ~{} selected across {} item(s).",
-                    format_bytes(total),
-                    format_bytes(selected),
-                    self.selected_item_count()
+                    format_bytes(summary.total_reclaimable_bytes),
+                    format_bytes(summary.selected_bytes),
+                    summary.selected_item_count
                 );
                 self.execution_logs
                     .push(format!("[scan] {}", self.status_message));
@@ -313,17 +234,7 @@ impl App {
                 if self.is_busy() {
                     return Task::none();
                 }
-                if let Some(report) = self.reports.iter().find(|r| r.module_id == module_id) {
-                    let set = self.selected_items.entry(module_id).or_default();
-                    set.clear();
-                    if checked {
-                        for item in &report.items {
-                            if item.risk_level != RiskLevel::Caution {
-                                set.insert(item.id.clone());
-                            }
-                        }
-                    }
-                }
+                self.selection.toggle_category(&module_id, checked);
                 Task::none()
             }
             Message::ToggleItem {
@@ -334,33 +245,21 @@ impl App {
                 if self.is_busy() {
                     return Task::none();
                 }
-                let set = self.selected_items.entry(module_id).or_default();
-                if checked {
-                    set.insert(item_id);
-                } else {
-                    set.remove(&item_id);
-                }
+                self.selection.toggle_item(&module_id, &item_id, checked);
                 Task::none()
             }
             Message::SelectAllCategory(module_id) => {
                 if self.is_busy() {
                     return Task::none();
                 }
-                if let Some(report) = self.reports.iter().find(|r| r.module_id == module_id) {
-                    let set = self.selected_items.entry(module_id).or_default();
-                    for item in &report.items {
-                        set.insert(item.id.clone());
-                    }
-                }
+                self.selection.select_all_category(&module_id);
                 Task::none()
             }
             Message::ClearCategory(module_id) => {
                 if self.is_busy() {
                     return Task::none();
                 }
-                if let Some(set) = self.selected_items.get_mut(&module_id) {
-                    set.clear();
-                }
+                self.selection.clear_category(&module_id);
                 Task::none()
             }
             Message::AdjustKeepGenerations(delta) => {
@@ -389,7 +288,7 @@ impl App {
                 Task::none()
             }
             Message::OpenCleanModal => {
-                if !self.is_busy() && self.selected_item_count() > 0 {
+                if !self.is_busy() && self.selection.summary().selected_item_count > 0 {
                     self.show_confirm_modal = true;
                 }
                 Task::none()
@@ -399,7 +298,8 @@ impl App {
                 Task::none()
             }
             Message::ConfirmClean => {
-                if self.is_busy() || self.selected_item_count() == 0 {
+                let summary = self.selection.summary();
+                if self.is_busy() || summary.selected_item_count == 0 {
                     self.show_confirm_modal = false;
                     return Task::none();
                 }
@@ -408,10 +308,8 @@ impl App {
                 self.show_log_drawer = true;
                 self.status_message = if self.dry_run_mode {
                     "Running dry-run preview...".to_string()
-                } else if self.selected_requires_root() {
-                    HostPlatform::current()
-                        .gui_cleaning_prompt_status()
-                        .to_string()
+                } else if summary.requires_root {
+                    crate::gui::copy::cleaning_prompt_status(HostPlatform::current()).to_string()
                 } else {
                     "Cleaning selected items...".to_string()
                 };

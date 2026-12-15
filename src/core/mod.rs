@@ -3,11 +3,14 @@ pub mod error;
 pub mod format;
 pub mod modules;
 pub mod platform;
+pub mod privilege;
 pub mod safety;
+pub mod selection;
+pub mod session;
 pub mod sys;
 pub mod types;
 
-use crate::core::command::{CommandSpec, HostPlatform, SystemCommandRunner};
+use crate::core::command::SystemCommandRunner;
 use crate::core::error::{CleanerError, Result};
 use crate::core::modules::{
     ApfsSnapshotsModule, ArchPacmanModule, ContainersModule, CoredumpsModule, DevCachesModule,
@@ -15,13 +18,10 @@ use crate::core::modules::{
     NixStoreModule, OpenSuseZypperModule, SnapperModule, SystemTempModule, TrashModule,
     XcodeModule,
 };
-use crate::core::platform::{HostCapabilities, LinuxDistro};
-use crate::core::types::{
-    ActionStatus, CleanContext, CleanReport, CleanerModule, PrivilegedTask, ScanContext, ScanReport,
-};
+use crate::core::platform::HostCapabilities;
+use crate::core::session::{SharedPrivilegedBatch, execute_shared_privileged_batch};
+use crate::core::types::{CleanContext, CleanReport, CleanerModule, ScanContext, ScanReport};
 use std::collections::HashSet;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 /// Central orchestrator owning registered [`CleanerModule`]s.
 pub struct Engine {
@@ -44,50 +44,11 @@ impl Engine {
 
     /// Creates an [`Engine`] registering only modules relevant to `caps`.
     pub fn for_capabilities(caps: &HostCapabilities) -> Self {
-        let mut modules: Vec<Box<dyn CleanerModule>> = Vec::new();
-
-        if caps.distro == Some(LinuxDistro::NixOs) || caps.has_nix {
-            modules.push(Box::new(GenerationsModule::new()));
-            modules.push(Box::new(NixStoreModule::new()));
-        }
-
-        if caps.platform == HostPlatform::Linux {
-            if caps.distro == Some(LinuxDistro::Fedora) || caps.has_dnf || caps.has_rpm_ostree {
-                modules.push(Box::new(FedoraDnfModule::new()));
-            }
-            if caps.distro == Some(LinuxDistro::Arch) || caps.has_pacman {
-                modules.push(Box::new(ArchPacmanModule::new()));
-            }
-            if caps.distro == Some(LinuxDistro::OpenSuse) || caps.has_zypper {
-                modules.push(Box::new(OpenSuseZypperModule::new()));
-            }
-            if caps.distro == Some(LinuxDistro::OpenSuse) || caps.has_snapper {
-                modules.push(Box::new(SnapperModule::new()));
-            }
-            if caps.has_flatpak {
-                modules.push(Box::new(FlatpakModule::new()));
-            }
-            if caps.has_systemd_coredump {
-                modules.push(Box::new(CoredumpsModule::new()));
-            }
-        } else if caps.platform == HostPlatform::MacOs {
-            if caps.has_homebrew {
-                modules.push(Box::new(HomebrewModule::new()));
-            }
-            if caps.has_xcode {
-                modules.push(Box::new(XcodeModule::new()));
-            }
-            if caps.has_tmutil {
-                modules.push(Box::new(ApfsSnapshotsModule::new()));
-            }
-            modules.push(Box::new(MacOsAppCachesModule::new()));
-        }
-
-        modules.push(Box::new(ContainersModule::new()));
-        modules.push(Box::new(DevCachesModule::new()));
-        modules.push(Box::new(SystemTempModule::new()));
-        modules.push(Box::new(TrashModule::new()));
-
+        let modules = Self::all_modules()
+            .modules
+            .into_iter()
+            .filter(|m| m.is_relevant(caps))
+            .collect();
         Self { modules }
     }
 
@@ -190,7 +151,7 @@ impl Engine {
     }
 
     /// Runs `clean` across all (or filtered) modules, batching all privileged commands
-    /// into a single [`CommandRunner::run_privileged_batch`](command::CommandRunner::run_privileged_batch) call.
+    /// into a single [`CommandRunner::run_privileged_tasks`](command::CommandRunner::run_privileged_tasks) call.
     pub fn clean_all(
         &self,
         ctx: &CleanContext,
@@ -198,147 +159,16 @@ impl Engine {
         dry_run: bool,
     ) -> Result<Vec<CleanReport>> {
         let selected = self.select_modules(filter_modules)?;
-        let queue = Arc::new(Mutex::new(Vec::<PrivilegedTask>::new()));
-
-        let mut module_ctx = ctx.clone();
-        module_ctx.privileged_queue = Some(Arc::clone(&queue));
+        let batch = SharedPrivilegedBatch::new();
+        let module_ctx = ctx.with_shared_batch(batch.clone());
 
         let mut reports = Vec::with_capacity(selected.len());
         for module in selected {
             reports.push(module.clean(&module_ctx, dry_run)?);
         }
 
-        if dry_run {
-            return Ok(reports);
-        }
-
-        let mut tasks: Vec<PrivilegedTask> = {
-            let guard = queue.lock().expect("lock privileged queue");
-            guard.clone()
-        };
-
-        if tasks.is_empty() {
-            return Ok(reports);
-        }
-
-        let mut seen_gc_displays = HashSet::<String>::new();
-        for task in &mut tasks {
-            task.commands.retain(|cmd| {
-                let is_gc = Path::new(&cmd.program).file_name().and_then(|n| n.to_str())
-                    == Some("nix-collect-garbage");
-                let disp = cmd.display_command();
-                // Avoid running redundant identical `nix-collect-garbage` invocations inside one batch.
-                !(is_gc && !seen_gc_displays.insert(disp))
-            });
-        }
-
-        let backend_label = ctx.scan.runner.privilege_backend_label();
-        let batch_result = ctx.scan.runner.run_privileged_tasks(&tasks);
-
-        match batch_result {
-            Ok(outcomes) => {
-                for (idx, task) in tasks.iter().enumerate() {
-                    let Some(report) = reports.iter_mut().find(|r| r.module_id == task.module_id)
-                    else {
-                        continue;
-                    };
-                    let outcome = outcomes.get(idx);
-                    let task_summary = if task.commands.is_empty() {
-                        "(deduplicated nix-collect-garbage)".to_string()
-                    } else {
-                        task.commands
-                            .iter()
-                            .map(CommandSpec::display_command)
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    };
-
-                    let is_matching_action = |item_id: &str| {
-                        task.item_ids.is_empty() || task.item_ids.iter().any(|id| id == item_id)
-                    };
-
-                    match outcome {
-                        Some(out) if out.success() => {
-                            report.logs.push(format!(
-                                "Executed single privileged batch ({backend_label}): {task_summary}"
-                            ));
-                            if !out.output.trim().is_empty() {
-                                report.logs.push(out.output.trim().to_string());
-                            }
-                            for action in &mut report.actions {
-                                if action.status == ActionStatus::Skipped
-                                    && is_matching_action(&action.item_id)
-                                {
-                                    action.status = ActionStatus::Cleaned;
-                                    report.bytes_reclaimed = report
-                                        .bytes_reclaimed
-                                        .saturating_add(action.bytes_reclaimed);
-                                }
-                            }
-                        }
-                        Some(out) => {
-                            let msg = if out.output.trim().is_empty() {
-                                format!(
-                                    "privileged command `{task_summary}` failed (exit {})",
-                                    out.exit_code
-                                )
-                            } else {
-                                format!(
-                                    "privileged command `{task_summary}` failed (exit {}): {}",
-                                    out.exit_code,
-                                    out.output.trim()
-                                )
-                            };
-                            report.errors.push(msg.clone());
-                            for action in &mut report.actions {
-                                if action.status == ActionStatus::Skipped
-                                    && is_matching_action(&action.item_id)
-                                {
-                                    action.status = ActionStatus::Failed(msg.clone());
-                                    action.bytes_reclaimed = 0;
-                                }
-                            }
-                        }
-                        None => {
-                            let msg = format!(
-                                "privileged task `{task_summary}` produced no outcome record"
-                            );
-                            report.errors.push(msg.clone());
-                            for action in &mut report.actions {
-                                if action.status == ActionStatus::Skipped
-                                    && is_matching_action(&action.item_id)
-                                {
-                                    action.status = ActionStatus::Failed(msg.clone());
-                                    action.bytes_reclaimed = 0;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                for task in &tasks {
-                    let Some(report) = reports.iter_mut().find(|r| r.module_id == task.module_id)
-                    else {
-                        continue;
-                    };
-                    if !report.errors.contains(&msg) {
-                        report.errors.push(msg.clone());
-                    }
-                    let is_matching_action = |item_id: &str| {
-                        task.item_ids.is_empty() || task.item_ids.iter().any(|id| id == item_id)
-                    };
-                    for action in &mut report.actions {
-                        if action.status == ActionStatus::Skipped
-                            && is_matching_action(&action.item_id)
-                        {
-                            action.status = ActionStatus::Failed(msg.clone());
-                            action.bytes_reclaimed = 0;
-                        }
-                    }
-                }
-            }
+        if !dry_run {
+            execute_shared_privileged_batch(ctx.scan.runner.as_ref(), &batch, &mut reports);
         }
 
         Ok(reports)
@@ -349,8 +179,11 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner, PrivilegedTaskOutcome};
+    use crate::core::platform::LinuxDistro;
+    use crate::core::types::ActionStatus;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::sync::Arc;
 
     #[test]
     fn rejects_unknown_module_id_and_inactive_host_module_clearly() {
@@ -483,7 +316,7 @@ mod tests {
                         "Archived and active journals take up 400.0M in the file system.\n",
                     )),
                 )
-                .on_privileged_batch(|_| {
+                .on_privileged_tasks(|_| {
                     Err(CleanerError::CommandFailed {
                         program: "pkexec".to_string(),
                         args: vec![],
@@ -494,8 +327,8 @@ mod tests {
         );
 
         let mut scan_ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
-        scan_ctx.system_profiles_dir = sys_dir;
-        scan_ctx.retention = crate::core::types::RetentionPolicy {
+        scan_ctx.paths.system_profiles_dir = sys_dir;
+        scan_ctx.policy.retention = crate::core::types::RetentionPolicy {
             keep_generations: Some(1),
             older_than_days: None,
         };
@@ -563,8 +396,8 @@ mod tests {
         );
 
         let mut scan_ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
-        scan_ctx.system_profiles_dir = sys_dir;
-        scan_ctx.retention = crate::core::types::RetentionPolicy {
+        scan_ctx.paths.system_profiles_dir = sys_dir;
+        scan_ctx.policy.retention = crate::core::types::RetentionPolicy {
             keep_generations: Some(1),
             older_than_days: None,
         };

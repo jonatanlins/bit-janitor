@@ -1,8 +1,10 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
+use crate::core::platform::HostCapabilities;
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
+    ScanItem, ScanReport,
 };
 use chrono::NaiveDateTime;
 
@@ -52,28 +54,6 @@ impl ApfsSnapshotsModule {
         tokens.sort();
         tokens
     }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: available && !items.is_empty(),
-            available,
-            unavailable_reason,
-            items,
-            warnings,
-        }
-    }
 }
 
 impl CleanerModule for ApfsSnapshotsModule {
@@ -105,21 +85,23 @@ impl CleanerModule for ApfsSnapshotsModule {
         true
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::MacOs && caps.has_tmutil
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::MacOs {
-            return Ok(self.scan_report(
-                false,
-                Some("APFS Time Machine snapshots are only available on macOS".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "APFS Time Machine snapshots are only available on macOS",
                 Vec::new(),
             ));
         }
 
         if !ctx.runner.command_exists("tmutil") {
-            return Ok(self.scan_report(
-                false,
-                Some("macOS `tmutil` binary is not available".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "macOS `tmutil` binary is not available",
                 Vec::new(),
             ));
         }
@@ -145,6 +127,7 @@ impl CleanerModule for ApfsSnapshotsModule {
                         size_estimated: true,
                         risk_level: RiskLevel::Moderate,
                         selected_by_default: false,
+                        opt_in: Some(OptInKind::ApfsSnapshots),
                         requires_root: true,
                     });
                 }
@@ -165,30 +148,18 @@ impl CleanerModule for ApfsSnapshotsModule {
             }
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
-        let backend = ctx.scan.runner.privilege_backend_label();
-        let mut local_tasks: Vec<PrivilegedTask> = Vec::new();
+        let backend = session.privilege_backend();
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {
@@ -198,16 +169,13 @@ impl CleanerModule for ApfsSnapshotsModule {
                 continue;
             };
             if !Self::is_valid_tm_snapshot_date(token) {
-                let msg = format!("Refusing invalid Time Machine snapshot token `{token}`");
-                errors.push(msg.clone());
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: 0,
-                    bytes_estimated: true,
-                    command: None,
-                    status: ActionStatus::Failed(msg),
-                });
+                session.record_failed(
+                    item.id.clone(),
+                    item.title.clone(),
+                    true,
+                    None,
+                    format!("Refusing invalid Time Machine snapshot token `{token}`"),
+                );
                 continue;
             }
 
@@ -217,121 +185,23 @@ impl CleanerModule for ApfsSnapshotsModule {
                 true,
             );
             let cmd_display = spec.display_command();
-
-            if dry_run {
-                logs.push(format!(
-                    "[dry-run] Would execute ({backend}): {cmd_display}"
-                ));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                actions.push(CleanActionResult {
+            session.submit_privileged(
+                item.id.clone(),
+                item.title.clone(),
+                vec![spec],
+                vec![PendingAction {
                     item_id: item.id.clone(),
                     description: item.title.clone(),
                     bytes_reclaimed: item.size_bytes,
                     bytes_estimated: true,
-                    command: Some(cmd_display),
-                    status: ActionStatus::DryRun,
-                });
-            } else {
-                let task = PrivilegedTask {
-                    module_id: self.id().to_string(),
-                    item_id: item.id.clone(),
-                    item_ids: vec![item.id.clone()],
-                    description: item.title.clone(),
-                    estimated_bytes: item.size_bytes,
-                    commands: vec![spec],
-                };
-                if let Some(queue) = &ctx.privileged_queue {
-                    let mut q = queue.lock().expect("lock privileged queue");
-                    q.push(task);
-                    logs.push(format!(
-                        "Queued privileged APFS snapshot purge ({cmd_display}) for single {backend} batch"
-                    ));
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_display),
-                        status: ActionStatus::Skipped,
-                    });
-                } else {
-                    local_tasks.push(task);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_display),
-                        status: ActionStatus::Skipped,
-                    });
-                }
-            }
+                }],
+                Some(format!(
+                    "Queued privileged APFS snapshot purge ({cmd_display}) for single {backend} batch"
+                )),
+            );
         }
 
-        if !dry_run && !local_tasks.is_empty() {
-            match ctx.scan.runner.run_privileged_tasks(&local_tasks) {
-                Ok(outcomes) => {
-                    for (idx, task) in local_tasks.iter().enumerate() {
-                        let cmd_display = task
-                            .commands
-                            .iter()
-                            .map(CommandSpec::display_command)
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let outcome = outcomes.get(idx);
-                        if outcome.is_some_and(|o| o.success()) {
-                            logs.push(format!("Executed ({backend}): {cmd_display}"));
-                            for action in &mut actions {
-                                if action.item_id == task.item_id {
-                                    action.status = ActionStatus::Cleaned;
-                                    bytes_reclaimed =
-                                        bytes_reclaimed.saturating_add(action.bytes_reclaimed);
-                                }
-                            }
-                        } else {
-                            let msg = match outcome {
-                                Some(o) if !o.output.trim().is_empty() => format!(
-                                    "command `{cmd_display}` failed (exit {}): {}",
-                                    o.exit_code,
-                                    o.output.trim()
-                                ),
-                                Some(o) => {
-                                    format!("command `{cmd_display}` failed (exit {})", o.exit_code)
-                                }
-                                None => format!("missing outcome for `{cmd_display}`"),
-                            };
-                            errors.push(msg.clone());
-                            for action in &mut actions {
-                                if action.item_id == task.item_id {
-                                    action.status = ActionStatus::Failed(msg.clone());
-                                    action.bytes_reclaimed = 0;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    errors.push(msg.clone());
-                    for action in &mut actions {
-                        if action.status == ActionStatus::Skipped {
-                            action.status = ActionStatus::Failed(msg.clone());
-                            action.bytes_reclaimed = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -339,6 +209,7 @@ impl CleanerModule for ApfsSnapshotsModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
+    use crate::core::types::ActionStatus;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -406,8 +277,7 @@ com.apple.os.update-DEADBEAF
         assert!(runner.recorded_privileged_batches().is_empty());
 
         // Opt-in dry-run & live clean
-        let mut opt_ctx = CleanContext::new(ctx);
-        opt_ctx.include_apfs_snapshots = true;
+        let opt_ctx = CleanContext::new(ctx).with_opt_in(OptInKind::ApfsSnapshots);
         let dry = module.clean(&opt_ctx, true).expect("dry");
         assert_eq!(dry.actions.len(), 1);
         assert_eq!(dry.actions[0].status, ActionStatus::DryRun);

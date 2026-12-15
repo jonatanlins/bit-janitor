@@ -1,7 +1,7 @@
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::{
-    assert_safe_direct_delete, measure_path_bytes, safe_remove_dir_all, safe_remove_dir_contents,
+    measure_path_bytes, safe_remove_dir_contents, safe_remove_dir_contents_filtered,
     safe_remove_file,
 };
 use crate::core::types::{
@@ -26,8 +26,17 @@ impl TrashModule {
 
     fn trash_dir(ctx: &ScanContext) -> PathBuf {
         match ctx.platform {
-            HostPlatform::Linux => ctx.xdg_data_home.join("Trash"),
-            HostPlatform::MacOs => ctx.home_dir.join(".Trash"),
+            HostPlatform::Linux => ctx.paths.xdg_data_home.join("Trash"),
+            HostPlatform::MacOs => ctx.paths.home_dir.join(".Trash"),
+        }
+    }
+
+    fn platform_description(platform: HostPlatform) -> &'static str {
+        match platform {
+            HostPlatform::Linux => {
+                "Permanently empties the user Trash directory ($XDG_DATA_HOME/Trash or ~/.local/share/Trash)"
+            }
+            HostPlatform::MacOs => "Permanently empties the macOS user Trash (~/.Trash)",
         }
     }
 
@@ -147,28 +156,6 @@ impl TrashModule {
         "macOS denied access to ~/.Trash (grant Full Disk Access to BitJanitor or your terminal in System Settings -> Privacy & Security -> Full Disk Access to inspect and empty Trash)".to_string()
     }
 
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: self.requires_root(),
-            available,
-            unavailable_reason,
-            items,
-            warnings,
-        }
-    }
-
     fn scan_macos_trash(&self, trash_dir: &Path) -> ScanReport {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
@@ -180,28 +167,28 @@ impl TrashModule {
                     "Skipping Trash directory because {} is a symlink or not a directory",
                     trash_dir.display()
                 ));
-                return self.scan_report(true, None, items, warnings);
+                return ScanReport::for_module(self, true, None, items, warnings);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return self.scan_report(true, None, items, warnings);
+                return ScanReport::for_module(self, true, None, items, warnings);
             }
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return self.scan_report(false, Some(Self::macos_fda_reason()), items, warnings);
+                return ScanReport::unavailable(self, Self::macos_fda_reason(), warnings);
             }
             Err(err) => {
                 warnings.push(format!("Cannot inspect {}: {err}", trash_dir.display()));
-                return self.scan_report(true, None, items, warnings);
+                return ScanReport::for_module(self, true, None, items, warnings);
             }
         }
 
         let entries = match fs::read_dir(trash_dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return self.scan_report(false, Some(Self::macos_fda_reason()), items, warnings);
+                return ScanReport::unavailable(self, Self::macos_fda_reason(), warnings);
             }
             Err(err) => {
                 warnings.push(format!("Cannot read {}: {err}", trash_dir.display()));
-                return self.scan_report(true, None, items, warnings);
+                return ScanReport::for_module(self, true, None, items, warnings);
             }
         };
 
@@ -229,44 +216,16 @@ impl TrashModule {
                 size_estimated: false,
                 risk_level: RiskLevel::Moderate,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
 
-        self.scan_report(true, None, items, warnings)
+        ScanReport::for_module(self, true, None, items, warnings)
     }
 
-    fn empty_macos_trash_dir(trash_dir: &Path) -> Result<u64> {
-        let meta = fs::symlink_metadata(trash_dir).map_err(|e| CleanerError::io(trash_dir, e))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CleanerError::UnsafePath {
-                path: trash_dir.to_path_buf(),
-                reason: "refusing to empty Trash through a symlink or non-directory".to_string(),
-            });
-        }
-        assert_safe_direct_delete(trash_dir)?;
-
-        let mut freed = 0u64;
-        let entries = fs::read_dir(trash_dir).map_err(|e| CleanerError::io(trash_dir, e))?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|e| CleanerError::io(trash_dir, e))?;
-            if entry.file_name().to_string_lossy() == ".localized" {
-                continue;
-            }
-            let child = entry.path();
-            assert_safe_direct_delete(&child)?;
-            let child_bytes = measure_path_bytes(&child);
-            let child_meta =
-                fs::symlink_metadata(&child).map_err(|e| CleanerError::io(&child, e))?;
-            if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
-                safe_remove_dir_all(&child)?;
-            } else {
-                safe_remove_file(&child)?;
-            }
-            freed = freed.saturating_add(child_bytes);
-        }
-
-        Ok(freed)
+    fn empty_macos_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> {
+        safe_remove_dir_contents_filtered(trash_dir, Some(home_dir), |name| name == ".localized")
     }
 }
 
@@ -284,12 +243,7 @@ impl CleanerModule for TrashModule {
     }
 
     fn description(&self) -> &'static str {
-        match HostPlatform::current() {
-            HostPlatform::Linux => {
-                "Permanently empties the user Trash directory ($XDG_DATA_HOME/Trash or ~/.local/share/Trash)"
-            }
-            HostPlatform::MacOs => "Permanently empties the macOS user Trash (~/.Trash)",
-        }
+        Self::platform_description(HostPlatform::current())
     }
 
     fn category(&self) -> ModuleCategory {
@@ -307,7 +261,9 @@ impl CleanerModule for TrashModule {
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         let trash_dir = Self::trash_dir(ctx);
         if ctx.platform == HostPlatform::MacOs {
-            return Ok(self.scan_macos_trash(&trash_dir));
+            let mut report = self.scan_macos_trash(&trash_dir);
+            report.module_description = Self::platform_description(ctx.platform).to_string();
+            return Ok(report);
         }
 
         let mut items = Vec::new();
@@ -356,12 +312,15 @@ impl CleanerModule for TrashModule {
                     size_estimated: false,
                     risk_level: RiskLevel::Moderate,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: false,
                 });
             }
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        let mut report = ScanReport::for_module(self, true, None, items, warnings);
+        report.module_description = Self::platform_description(ctx.platform).to_string();
+        Ok(report)
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
@@ -393,7 +352,9 @@ impl CleanerModule for TrashModule {
             } else {
                 let empty_res = match ctx.scan.platform {
                     HostPlatform::Linux => Self::empty_trash_dir(&trash_dir),
-                    HostPlatform::MacOs => Self::empty_macos_trash_dir(&trash_dir),
+                    HostPlatform::MacOs => {
+                        Self::empty_macos_trash_dir(&trash_dir, &ctx.scan.paths.home_dir)
+                    }
                 };
                 match empty_res {
                     Ok(freed) => {
@@ -750,5 +711,17 @@ mod tests {
                     .contains("Full Disk Access")
             );
         }
+    }
+
+    #[test]
+    fn scan_report_uses_context_platform_description() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ScanContext::for_macos_home(
+            Arc::new(MockCommandRunner::new()),
+            dir.path().to_path_buf(),
+        );
+        let report = TrashModule::new().scan(&ctx).expect("scan");
+        assert!(report.module_description.contains("~/.Trash"));
+        assert!(!report.module_description.contains("XDG_DATA_HOME"));
     }
 }

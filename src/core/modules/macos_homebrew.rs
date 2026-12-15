@@ -1,14 +1,14 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::format::parse_human_size;
+use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
-    assert_safe_user_clean_dir, measure_path_bytes, safe_remove_dir_contents,
+    DirInspectOutcome, inspect_user_clean_dir, safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
     RiskLevel, ScanContext, ScanItem, ScanReport,
 };
-use std::fs;
 
 /// Cleaner module for macOS Homebrew cache and outdated formulae/casks (`homebrew`).
 #[derive(Debug, Default)]
@@ -64,49 +64,18 @@ impl HomebrewModule {
     }
 
     fn inspect_cache_dir(ctx: &ScanContext, warnings: &mut Vec<String>) -> (bool, u64) {
-        let dir = &ctx.homebrew_cache_dir;
-        match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                warnings.push(format!(
-                    "Skipping Homebrew cache directory {} because it is a symlink",
-                    dir.display()
-                ));
+        match inspect_user_clean_dir(
+            &ctx.paths.homebrew_cache_dir,
+            &ctx.paths.home_dir,
+            "Homebrew cache",
+            |_| false,
+        ) {
+            DirInspectOutcome::Safe(info) => (true, info.bytes),
+            DirInspectOutcome::Warning(w) => {
+                warnings.push(w);
                 (false, 0)
             }
-            Ok(meta) if meta.is_dir() => {
-                if let Err(err) = assert_safe_user_clean_dir(dir, &ctx.home_dir) {
-                    warnings.push(format!(
-                        "Skipped unsafe Homebrew cache directory {}: {err}",
-                        dir.display()
-                    ));
-                    (false, 0)
-                } else {
-                    (true, measure_path_bytes(dir))
-                }
-            }
-            _ => (false, 0),
-        }
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: false,
-            available,
-            unavailable_reason,
-            items,
-            warnings,
+            DirInspectOutcome::Missing => (false, 0),
         }
     }
 }
@@ -140,12 +109,15 @@ impl CleanerModule for HomebrewModule {
         false
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::MacOs && caps.has_homebrew
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::MacOs {
-            return Ok(self.scan_report(
-                false,
-                Some("Homebrew module is only enabled on macOS".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Homebrew module is only enabled on macOS",
                 Vec::new(),
             ));
         }
@@ -155,10 +127,9 @@ impl CleanerModule for HomebrewModule {
         let (cache_valid, cache_bytes) = Self::inspect_cache_dir(ctx, &mut warnings);
 
         if !has_brew && !cache_valid && warnings.is_empty() {
-            return Ok(self.scan_report(
-                false,
-                Some("Homebrew (`brew`) is not installed".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Homebrew (`brew`) is not installed",
                 Vec::new(),
             ));
         }
@@ -201,13 +172,14 @@ impl CleanerModule for HomebrewModule {
                     title,
                     description: format!(
                         "Runs `brew cleanup -s` (cache: {}; preserves installed formulae and casks)",
-                        ctx.homebrew_cache_dir.display()
+                        ctx.paths.homebrew_cache_dir.display()
                     ),
-                    path: cache_valid.then(|| ctx.homebrew_cache_dir.clone()),
+                    path: cache_valid.then(|| ctx.paths.homebrew_cache_dir.clone()),
                     size_bytes: est_bytes,
                     size_estimated: dry_bytes > 0 && cache_bytes == 0,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: false,
                 });
             }
@@ -217,18 +189,19 @@ impl CleanerModule for HomebrewModule {
                 title: "Homebrew download cache directory".to_string(),
                 description: format!(
                     "Cached bottles and downloads in {} (preserves installed formulae/casks)",
-                    ctx.homebrew_cache_dir.display()
+                    ctx.paths.homebrew_cache_dir.display()
                 ),
-                path: Some(ctx.homebrew_cache_dir.clone()),
+                path: Some(ctx.paths.homebrew_cache_dir.clone()),
                 size_bytes: cache_bytes,
                 size_estimated: false,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
@@ -307,7 +280,7 @@ impl CleanerModule for HomebrewModule {
                     }
                 }
                 "homebrew:cache_dir" => {
-                    let dir = &ctx.scan.homebrew_cache_dir;
+                    let dir = &ctx.scan.paths.homebrew_cache_dir;
                     let note = format!("clear contents of {}", dir.display());
                     if dry_run {
                         logs.push(format!("[dry-run] Would {note}"));
@@ -321,20 +294,7 @@ impl CleanerModule for HomebrewModule {
                             status: ActionStatus::DryRun,
                         });
                     } else {
-                        let check = fs::symlink_metadata(dir)
-                            .map_err(|e| crate::core::error::CleanerError::io(dir, e))
-                            .and_then(|meta| {
-                                if meta.file_type().is_symlink() {
-                                    Err(crate::core::error::CleanerError::UnsafePath {
-                                        path: dir.clone(),
-                                        reason: "refusing to clear symlinked Homebrew cache"
-                                            .to_string(),
-                                    })
-                                } else {
-                                    assert_safe_user_clean_dir(dir, &ctx.scan.home_dir)
-                                }
-                            });
-                        match check.and_then(|()| safe_remove_dir_contents(dir)) {
+                        match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
                             Ok(freed) => {
                                 logs.push(format!("Cleared: {}", dir.display()));
                                 bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
@@ -382,6 +342,7 @@ impl CleanerModule for HomebrewModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
+    use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::Arc;

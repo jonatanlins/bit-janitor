@@ -1,4 +1,5 @@
 pub mod app;
+pub mod copy;
 pub mod theme;
 pub mod views;
 

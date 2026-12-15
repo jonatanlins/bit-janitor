@@ -1,9 +1,11 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
+use crate::core::platform::HostCapabilities;
 use crate::core::safety::assert_safe_direct_delete;
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -28,28 +30,6 @@ impl CoredumpsModule {
                     && !line.starts_with("TIME ")
             })
             .count()
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: available && !items.is_empty(),
-            available,
-            unavailable_reason,
-            items,
-            warnings,
-        }
     }
 }
 
@@ -82,24 +62,26 @@ impl CleanerModule for CoredumpsModule {
         true
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::Linux && caps.has_systemd_coredump
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::Linux {
-            return Ok(self.scan_report(
-                false,
-                Some("Systemd coredumps are only supported on Linux".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Systemd coredumps are only supported on Linux",
                 Vec::new(),
             ));
         }
 
-        let dir_meta = fs::symlink_metadata(&ctx.coredump_dir);
+        let dir_meta = fs::symlink_metadata(&ctx.paths.coredump_dir);
         let has_coredumpctl = ctx.runner.command_exists("coredumpctl");
 
         if dir_meta.is_err() && !has_coredumpctl {
-            return Ok(self.scan_report(
-                false,
-                Some("Neither /var/lib/systemd/coredump nor `coredumpctl` is present".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Neither /var/lib/systemd/coredump nor `coredumpctl` is present",
                 Vec::new(),
             ));
         }
@@ -114,11 +96,11 @@ impl CleanerModule for CoredumpsModule {
             Ok(meta) if meta.file_type().is_symlink() => {
                 warnings.push(format!(
                     "Skipping {} because it is a symlink",
-                    ctx.coredump_dir.display()
+                    ctx.paths.coredump_dir.display()
                 ));
-                return Ok(self.scan_report(true, None, items, warnings));
+                return Ok(ScanReport::for_module(self, true, None, items, warnings));
             }
-            Ok(meta) if meta.is_dir() => match fs::read_dir(&ctx.coredump_dir) {
+            Ok(meta) if meta.is_dir() => match fs::read_dir(&ctx.paths.coredump_dir) {
                 Ok(entries) => {
                     for entry_res in entries {
                         let Ok(entry) = entry_res else {
@@ -162,21 +144,21 @@ impl CleanerModule for CoredumpsModule {
                     } else {
                         warnings.push(format!(
                             "Permission denied reading {}; elevate during clean to inspect",
-                            ctx.coredump_dir.display()
+                            ctx.paths.coredump_dir.display()
                         ));
                     }
                 }
                 Err(err) => {
                     warnings.push(format!(
                         "Cannot inspect {}: {err}",
-                        ctx.coredump_dir.display()
+                        ctx.paths.coredump_dir.display()
                     ));
                 }
             },
             Ok(_) => {
                 warnings.push(format!(
                     "Skipping {} because it is not a directory",
-                    ctx.coredump_dir.display()
+                    ctx.paths.coredump_dir.display()
                 ));
             }
             Err(_) => {
@@ -197,65 +179,57 @@ impl CleanerModule for CoredumpsModule {
             items.push(ScanItem {
                 id: "coredumps:systemd".to_string(),
                 title: format!("Systemd coredumps ({count} file(s))"),
-                description: format!("Crash dumps in {}", ctx.coredump_dir.display()),
-                path: Some(ctx.coredump_dir.clone()),
+                description: format!("Crash dumps in {}", ctx.paths.coredump_dir.display()),
+                path: Some(ctx.paths.coredump_dir.clone()),
                 size_bytes: total_bytes,
                 size_estimated,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: true,
             });
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) || item.id != "coredumps:systemd" {
                 continue;
             }
 
-            if let Err(err) = assert_safe_direct_delete(&ctx.scan.coredump_dir) {
-                let msg = err.to_string();
-                errors.push(msg.clone());
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: 0,
-                    bytes_estimated: item.size_estimated,
-                    command: None,
-                    status: ActionStatus::Failed(msg),
-                });
+            if let Err(err) = assert_safe_direct_delete(&ctx.scan.paths.coredump_dir) {
+                session.record_failed(
+                    item.id.clone(),
+                    item.title.clone(),
+                    item.size_estimated,
+                    None,
+                    err.to_string(),
+                );
                 continue;
             }
 
-            if let Ok(meta) = fs::symlink_metadata(&ctx.scan.coredump_dir)
+            if let Ok(meta) = fs::symlink_metadata(&ctx.scan.paths.coredump_dir)
                 && meta.file_type().is_symlink()
             {
-                let msg = format!(
-                    "Refusing to clear coredumps through symlinked directory {}",
-                    ctx.scan.coredump_dir.display()
+                session.record_failed(
+                    item.id.clone(),
+                    item.title.clone(),
+                    item.size_estimated,
+                    None,
+                    format!(
+                        "Refusing to clear coredumps through symlinked directory {}",
+                        ctx.scan.paths.coredump_dir.display()
+                    ),
                 );
-                errors.push(msg.clone());
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: 0,
-                    bytes_estimated: item.size_estimated,
-                    command: None,
-                    status: ActionStatus::Failed(msg),
-                });
                 continue;
             }
 
-            let dir_str = ctx.scan.coredump_dir.to_string_lossy().into_owned();
+            let dir_str = ctx.scan.paths.coredump_dir.to_string_lossy().into_owned();
             let spec = CommandSpec::new(
                 "find",
                 [
@@ -271,81 +245,24 @@ impl CleanerModule for CoredumpsModule {
                 true,
             );
             let cmd_display = spec.display_command();
-            let backend = ctx.scan.runner.privilege_backend_label();
-
-            if dry_run {
-                logs.push(format!(
-                    "[dry-run] Would execute ({backend}): {cmd_display}"
-                ));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                actions.push(CleanActionResult {
+            let backend = session.privilege_backend();
+            session.submit_privileged(
+                item.id.clone(),
+                item.title.clone(),
+                vec![spec],
+                vec![PendingAction {
                     item_id: item.id.clone(),
                     description: item.title.clone(),
                     bytes_reclaimed: item.size_bytes,
                     bytes_estimated: item.size_estimated,
-                    command: Some(cmd_display),
-                    status: ActionStatus::DryRun,
-                });
-            } else if let Some(queue) = &ctx.privileged_queue {
-                let mut q = queue.lock().expect("lock privileged queue");
-                q.push(PrivilegedTask {
-                    module_id: self.id().to_string(),
-                    item_id: item.id.clone(),
-                    item_ids: vec![item.id.clone()],
-                    description: item.title.clone(),
-                    estimated_bytes: item.size_bytes,
-                    commands: vec![spec],
-                });
-                logs.push(format!(
+                }],
+                Some(format!(
                     "Queued privileged coredump cleanup ({cmd_display}) for single {backend} batch"
-                ));
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: item.size_bytes,
-                    bytes_estimated: item.size_estimated,
-                    command: Some(cmd_display),
-                    status: ActionStatus::Skipped,
-                });
-            } else {
-                match ctx.scan.runner.run_privileged_batch(&[spec]) {
-                    Ok(_) => {
-                        logs.push(format!("Executed ({backend}): {cmd_display}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: item.size_estimated,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Cleaned,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: 0,
-                            bytes_estimated: item.size_estimated,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Failed(msg),
-                        });
-                    }
-                }
-            }
+                )),
+            );
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 

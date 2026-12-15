@@ -1,9 +1,11 @@
-use crate::core::command::{CommandSpec, HostPlatform, resolve_nix_bin};
-use crate::core::error::{CleanerError, Result};
+use crate::core::command::CommandSpec;
+use crate::core::error::Result;
+use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
+use crate::core::platform::{HostCapabilities, LinuxDistro};
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RetentionMode, RetentionPolicy, RetentionUnit, RiskLevel, ScanContext,
-    ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RetentionPolicy,
+    RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{HashMap, HashSet};
@@ -139,13 +141,13 @@ impl GenerationsModule {
     }
 
     fn resolve_hm_dir(ctx: &ScanContext) -> Option<PathBuf> {
-        if !Self::list_generations(&ctx.hm_profiles_dir, "home-manager")
+        if !Self::list_generations(&ctx.paths.hm_profiles_dir, "home-manager")
             .unwrap_or_default()
             .is_empty()
         {
-            return Some(ctx.hm_profiles_dir.clone());
+            return Some(ctx.paths.hm_profiles_dir.clone());
         }
-        if let Some(legacy) = &ctx.legacy_hm_profiles_dir
+        if let Some(legacy) = &ctx.paths.legacy_hm_profiles_dir
             && !Self::list_generations(legacy, "home-manager")
                 .unwrap_or_default()
                 .is_empty()
@@ -186,8 +188,8 @@ impl GenerationsModule {
         }
         let nix_bin = resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix",
         )?;
 
@@ -259,20 +261,20 @@ impl GenerationsModule {
     fn build_system_commands(ctx: &ScanContext, gen_numbers: &[u64]) -> Vec<CommandSpec> {
         let nix_env_bin = resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix-env",
         )
         .unwrap_or_else(|| "nix-env".to_string());
         let nix_gc_bin = resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix-collect-garbage",
         )
         .unwrap_or_else(|| "nix-collect-garbage".to_string());
 
-        let profile_path = ctx.system_profiles_dir.join("system");
+        let profile_path = ctx.paths.system_profiles_dir.join("system");
         let mut delete_args = vec![
             "--profile".to_string(),
             profile_path.to_string_lossy().into_owned(),
@@ -287,7 +289,7 @@ impl GenerationsModule {
             CommandSpec::new(nix_gc_bin, Vec::<String>::new(), true),
         ];
 
-        let switch_bin = &ctx.switch_to_configuration_bin;
+        let switch_bin = &ctx.paths.switch_to_configuration_bin;
         if !switch_bin.as_os_str().is_empty()
             && (switch_bin.exists() || ctx.runner.command_exists(&switch_bin.to_string_lossy()))
         {
@@ -299,26 +301,6 @@ impl GenerationsModule {
         }
 
         cmds
-    }
-
-    fn append_daemon_hint_if_needed(err: &CleanerError, platform: HostPlatform) -> String {
-        let msg = err.to_string();
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("daemon-socket")
-            || lower.contains("cannot connect to socket")
-            || (lower.contains("permission denied") && lower.contains("/nix/var/nix"))
-        {
-            match platform {
-                HostPlatform::Linux => format!(
-                    "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
-                ),
-                HostPlatform::MacOs => format!(
-                    "{msg} Hint: multi-user Nix daemon may not be running (check: launchctl print system/org.nixos.nix-daemon; Determinate Nix uses systems.determinate.nix-daemon)."
-                ),
-            }
-        } else {
-            msg
-        }
     }
 }
 
@@ -357,12 +339,16 @@ impl CleanerModule for GenerationsModule {
         true
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.distro == Some(LinuxDistro::NixOs) || caps.has_nix
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
 
         // System generations
-        let sys_gens = Self::list_generations(&ctx.system_profiles_dir, "system")?;
+        let sys_gens = Self::list_generations(&ctx.paths.system_profiles_dir, "system")?;
         // Home Manager generations
         let hm_dir = Self::resolve_hm_dir(ctx);
         let hm_gens = if let Some(ref dir) = hm_dir {
@@ -372,25 +358,25 @@ impl CleanerModule for GenerationsModule {
         };
 
         if sys_gens.is_empty() && hm_gens.is_empty() {
-            let has_nix = ctx.nix_store_dir.is_dir()
+            let has_nix = ctx.paths.nix_store_dir.is_dir()
                 || resolve_nix_bin(
                     ctx.runner.as_ref(),
-                    &ctx.home_dir,
-                    &ctx.xdg_state_home,
+                    &ctx.paths.home_dir,
+                    &ctx.paths.xdg_state_home,
                     "nix",
                 )
                 .is_some()
                 || resolve_nix_bin(
                     ctx.runner.as_ref(),
-                    &ctx.home_dir,
-                    &ctx.xdg_state_home,
+                    &ctx.paths.home_dir,
+                    &ctx.paths.xdg_state_home,
                     "nix-env",
                 )
                 .is_some()
                 || resolve_nix_bin(
                     ctx.runner.as_ref(),
-                    &ctx.home_dir,
-                    &ctx.xdg_state_home,
+                    &ctx.paths.home_dir,
+                    &ctx.paths.xdg_state_home,
                     "nix-collect-garbage",
                 )
                 .is_some();
@@ -418,8 +404,8 @@ impl CleanerModule for GenerationsModule {
 
         if resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix-env",
         )
         .is_none()
@@ -431,7 +417,8 @@ impl CleanerModule for GenerationsModule {
         }
 
         let has_sys_profiles = !sys_gens.is_empty();
-        let sys_removable = Self::select_removable_generations(&sys_gens, &ctx.retention, ctx.now);
+        let sys_removable =
+            Self::select_removable_generations(&sys_gens, &ctx.policy.retention, ctx.now);
         let sys_sizes =
             Self::estimate_exclusive_bytes(ctx, &sys_gens, &sys_removable, &mut warnings);
 
@@ -447,13 +434,14 @@ impl CleanerModule for GenerationsModule {
                 size_estimated: true,
                 risk_level: RiskLevel::Moderate,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: true,
             });
         }
 
         if !hm_gens.is_empty() {
             let hm_removable =
-                Self::select_removable_generations(&hm_gens, &ctx.retention, ctx.now);
+                Self::select_removable_generations(&hm_gens, &ctx.policy.retention, ctx.now);
             let hm_sizes =
                 Self::estimate_exclusive_bytes(ctx, &hm_gens, &hm_removable, &mut warnings);
 
@@ -469,6 +457,7 @@ impl CleanerModule for GenerationsModule {
                     size_estimated: true,
                     risk_level: RiskLevel::Moderate,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: false,
                 });
             }
@@ -491,21 +480,10 @@ impl CleanerModule for GenerationsModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         let mut selected_sys = Vec::new();
@@ -528,23 +506,23 @@ impl CleanerModule for GenerationsModule {
 
         // Home Manager generations (unprivileged)
         if !selected_hm.is_empty() {
-            let hm_dir =
-                Self::resolve_hm_dir(&ctx.scan).unwrap_or_else(|| ctx.scan.hm_profiles_dir.clone());
+            let hm_dir = Self::resolve_hm_dir(&ctx.scan)
+                .unwrap_or_else(|| ctx.scan.paths.hm_profiles_dir.clone());
             let hm_profile = hm_dir.join("home-manager");
             let mut hm_nums: Vec<u64> = selected_hm.iter().map(|(n, _)| *n).collect();
             hm_nums.sort_unstable();
 
             let nix_env_bin = resolve_nix_bin(
                 ctx.scan.runner.as_ref(),
-                &ctx.scan.home_dir,
-                &ctx.scan.xdg_state_home,
+                &ctx.scan.paths.home_dir,
+                &ctx.scan.paths.xdg_state_home,
                 "nix-env",
             )
             .unwrap_or_else(|| "nix-env".to_string());
             let nix_gc_bin = resolve_nix_bin(
                 ctx.scan.runner.as_ref(),
-                &ctx.scan.home_dir,
-                &ctx.scan.xdg_state_home,
+                &ctx.scan.paths.home_dir,
+                &ctx.scan.paths.xdg_state_home,
                 "nix-collect-garbage",
             )
             .unwrap_or_else(|| "nix-collect-garbage".to_string());
@@ -565,73 +543,64 @@ impl CleanerModule for GenerationsModule {
                 gc_cmd.display_command()
             );
 
-            let hm_est_bytes: u64 = selected_hm.iter().map(|(_, i)| i.size_bytes).sum();
-
             if dry_run {
-                logs.push(format!("[dry-run] Would execute: {cmd_summary}"));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(hm_est_bytes);
+                session.log(format!("[dry-run] Would execute: {cmd_summary}"));
                 for (_, item) in &selected_hm {
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_summary.clone()),
-                        status: ActionStatus::DryRun,
-                    });
+                    session.record_dry_run(
+                        item.id.clone(),
+                        item.title.clone(),
+                        item.size_bytes,
+                        true,
+                        Some(cmd_summary.clone()),
+                        format!("[dry-run] Would remove {} ({})", item.title, item.id),
+                    );
                 }
             } else {
                 let arg_refs: Vec<&str> = delete_args.iter().map(String::as_str).collect();
                 match ctx.scan.runner.run(&nix_env_bin, &arg_refs) {
                     Ok(_) => {
-                        logs.push(format!("Executed: {}", delete_cmd.display_command()));
+                        session.log(format!("Executed: {}", delete_cmd.display_command()));
                         match ctx.scan.runner.run(&nix_gc_bin, &[]) {
                             Ok(gc_out) => {
-                                logs.push(format!("Executed: {nix_gc_bin} (user)"));
+                                session.log(format!("Executed: {nix_gc_bin} (user)"));
                                 if !gc_out.stdout.trim().is_empty() {
-                                    logs.push(gc_out.stdout.trim().to_string());
+                                    session.log(gc_out.stdout.trim().to_string());
                                 }
-                                bytes_reclaimed = bytes_reclaimed.saturating_add(hm_est_bytes);
                                 for (_, item) in &selected_hm {
-                                    actions.push(CleanActionResult {
-                                        item_id: item.id.clone(),
-                                        description: item.title.clone(),
-                                        bytes_reclaimed: item.size_bytes,
-                                        bytes_estimated: true,
-                                        command: Some(cmd_summary.clone()),
-                                        status: ActionStatus::Cleaned,
-                                    });
+                                    session.record_cleaned(
+                                        item.id.clone(),
+                                        item.title.clone(),
+                                        item.size_bytes,
+                                        true,
+                                        Some(cmd_summary.clone()),
+                                        format!("Removed {}", item.title),
+                                    );
                                 }
                             }
                             Err(err) => {
-                                let msg =
-                                    Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
-                                errors.push(msg.clone());
+                                let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
                                 for (_, item) in &selected_hm {
-                                    actions.push(CleanActionResult {
-                                        item_id: item.id.clone(),
-                                        description: item.title.clone(),
-                                        bytes_reclaimed: 0,
-                                        bytes_estimated: true,
-                                        command: Some(cmd_summary.clone()),
-                                        status: ActionStatus::Failed(msg.clone()),
-                                    });
+                                    session.record_failed(
+                                        item.id.clone(),
+                                        item.title.clone(),
+                                        true,
+                                        Some(cmd_summary.clone()),
+                                        msg.clone(),
+                                    );
                                 }
                             }
                         }
                     }
                     Err(err) => {
-                        let msg = Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
-                        errors.push(msg.clone());
+                        let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
                         for (_, item) in &selected_hm {
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: 0,
-                                bytes_estimated: true,
-                                command: Some(cmd_summary.clone()),
-                                status: ActionStatus::Failed(msg.clone()),
-                            });
+                            session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                true,
+                                Some(cmd_summary.clone()),
+                                msg.clone(),
+                            );
                         }
                     }
                 }
@@ -644,112 +613,45 @@ impl CleanerModule for GenerationsModule {
             sys_nums.sort_unstable();
 
             let cmds = Self::build_system_commands(&ctx.scan, &sys_nums);
-            let cmd_summary = cmds
+            let has_switch = cmds
                 .iter()
-                .map(CommandSpec::display_command)
-                .collect::<Vec<_>>()
-                .join("; ");
-            let sys_est_bytes: u64 = selected_sys.iter().map(|(_, i)| i.size_bytes).sum();
-            let backend = ctx.scan.runner.privilege_backend_label();
-
-            if dry_run {
-                logs.push(format!(
-                    "[dry-run] Would execute ({backend}): {cmd_summary}"
-                ));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(sys_est_bytes);
-                for (_, item) in &selected_sys {
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_summary.clone()),
-                        status: ActionStatus::DryRun,
-                    });
-                }
-            } else if let Some(queue) = &ctx.privileged_queue {
-                let has_switch = cmds
-                    .iter()
-                    .any(|c| c.program.ends_with("switch-to-configuration"));
-                let task_desc = if has_switch {
-                    format!(
-                        "Delete {} system generation(s), run system GC, and refresh boot menu",
-                        selected_sys.len()
-                    )
-                } else {
-                    format!(
-                        "Delete {} system generation(s) and run system GC",
-                        selected_sys.len()
-                    )
-                };
-                let sys_item_ids: Vec<String> =
-                    selected_sys.iter().map(|(_, i)| i.id.clone()).collect();
-                let mut q = queue.lock().expect("lock privileged queue");
-                q.push(PrivilegedTask {
-                    module_id: self.id().to_string(),
-                    item_id: "generations:system:batch".to_string(),
-                    item_ids: sys_item_ids,
-                    description: task_desc,
-                    estimated_bytes: sys_est_bytes,
-                    commands: cmds,
-                });
-                logs.push(format!(
-                    "Queued privileged system generation cleanup ({} generation(s)) for single {backend} batch",
+                .any(|c| c.program.ends_with("switch-to-configuration"));
+            let task_desc = if has_switch {
+                format!(
+                    "Delete {} system generation(s), run system GC, and refresh boot menu",
                     selected_sys.len()
-                ));
-                for (_, item) in &selected_sys {
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_summary.clone()),
-                        status: ActionStatus::Skipped,
-                    });
-                }
+                )
             } else {
-                match ctx.scan.runner.run_privileged_batch(&cmds) {
-                    Ok(_) => {
-                        logs.push(format!("Executed ({backend}): {cmd_summary}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(sys_est_bytes);
-                        for (_, item) in &selected_sys {
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: item.size_bytes,
-                                bytes_estimated: true,
-                                command: Some(cmd_summary.clone()),
-                                status: ActionStatus::Cleaned,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        errors.push(msg.clone());
-                        for (_, item) in &selected_sys {
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: 0,
-                                bytes_estimated: true,
-                                command: Some(cmd_summary.clone()),
-                                status: ActionStatus::Failed(msg.clone()),
-                            });
-                        }
-                    }
-                }
-            }
+                format!(
+                    "Delete {} system generation(s) and run system GC",
+                    selected_sys.len()
+                )
+            };
+            let backend = session.privilege_backend();
+            let queue_log = format!(
+                "Queued privileged system generation cleanup ({} generation(s)) for single {backend} batch",
+                selected_sys.len()
+            );
+            let pending: Vec<PendingAction> = selected_sys
+                .into_iter()
+                .map(|(_, item)| PendingAction {
+                    item_id: item.id,
+                    description: item.title,
+                    bytes_reclaimed: item.size_bytes,
+                    bytes_estimated: true,
+                })
+                .collect();
+
+            session.submit_privileged(
+                "generations:system:batch",
+                task_desc,
+                cmds,
+                pending,
+                Some(queue_log),
+            );
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -870,8 +772,8 @@ mod tests {
         );
 
         let mut ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
-        ctx.system_profiles_dir = sys_dir;
-        ctx.retention = RetentionPolicy {
+        ctx.paths.system_profiles_dir = sys_dir;
+        ctx.policy.retention = RetentionPolicy {
             keep_generations: Some(2),
             older_than_days: None,
         };
@@ -968,9 +870,9 @@ mod tests {
         );
 
         let mut ctx = ScanContext::for_home(runner.clone(), home);
-        ctx.xdg_state_home = custom_state;
-        ctx.hm_profiles_dir = hm_dir;
-        ctx.retention = RetentionPolicy {
+        ctx.paths.xdg_state_home = custom_state;
+        ctx.paths.hm_profiles_dir = hm_dir;
+        ctx.policy.retention = RetentionPolicy {
             keep_generations: Some(1),
             older_than_days: None,
         };
@@ -1060,8 +962,8 @@ mod tests {
         );
 
         let mut ctx = ScanContext::for_macos_home(runner.clone(), dir.path().to_path_buf());
-        ctx.system_profiles_dir = sys_dir.clone();
-        ctx.retention = RetentionPolicy {
+        ctx.paths.system_profiles_dir = sys_dir.clone();
+        ctx.policy.retention = RetentionPolicy {
             keep_generations: Some(1),
             older_than_days: None,
         };

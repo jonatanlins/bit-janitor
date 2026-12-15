@@ -7,17 +7,17 @@ use iced::{Alignment, Element, Fill};
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = column![
         text("BitJanitor").size(22).color(theme::TEXT_PRIMARY),
-        text(app.capabilities.sidebar_subtitle())
+        text(crate::gui::copy::sidebar_subtitle(&app.capabilities))
             .size(12)
             .color(theme::TEXT_MUTED),
     ]
     .spacing(2);
 
     let overview_active = app.active_page == NavPage::Overview;
-    let total_badge = if app.reports.is_empty() {
+    let total_badge = if app.selection.is_empty() {
         "—".to_string()
     } else {
-        format_bytes(app.total_reclaimable_bytes())
+        format_bytes(app.selection.summary().total_reclaimable_bytes)
     };
 
     let overview_btn = button(
@@ -42,7 +42,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     for module in app.engine.modules() {
         let mod_id = module.id().to_string();
         let active = app.active_page == NavPage::Category(mod_id.clone());
-        let report = app.reports.iter().find(|r| r.module_id == mod_id);
+        let report = app.selection.report(&mod_id);
         let size_label = match report {
             Some(r) if !r.available => "N/A".to_string(),
             Some(r) => format_bytes(r.total_bytes()),

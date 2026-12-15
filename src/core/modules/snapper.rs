@@ -1,10 +1,11 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::{format_bytes, parse_human_size};
+use crate::core::platform::{HostCapabilities, LinuxDistro};
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RetentionMode, RetentionPolicy, RetentionUnit, RiskLevel, ScanContext,
-    ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RetentionPolicy,
+    RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -390,28 +391,6 @@ impl SnapperModule {
             || lower.contains("org.freedesktop.dbus.error.accessdenied")
             || lower.contains("failure (io error)")
     }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: available && !items.is_empty(),
-            available,
-            unavailable_reason,
-            items,
-            warnings,
-        }
-    }
 }
 
 impl CleanerModule for SnapperModule {
@@ -449,21 +428,24 @@ impl CleanerModule for SnapperModule {
         true
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::Linux
+            && (caps.distro == Some(LinuxDistro::OpenSuse) || caps.has_snapper)
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::Linux {
-            return Ok(self.scan_report(
-                false,
-                Some("Btrfs Snapper is only supported on Linux".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Btrfs Snapper is only supported on Linux",
                 Vec::new(),
             ));
         }
 
         if !ctx.runner.command_exists("snapper") {
-            return Ok(self.scan_report(
-                false,
-                Some("Snapper (`snapper`) is not installed".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Snapper (`snapper`) is not installed",
                 Vec::new(),
             ));
         }
@@ -474,10 +456,9 @@ impl CleanerModule for SnapperModule {
         {
             Ok(out) => out,
             Err(err) => {
-                return Ok(self.scan_report(
-                    false,
-                    Some(format!("Failed to list Snapper configs: {err}")),
-                    Vec::new(),
+                return Ok(ScanReport::unavailable(
+                    self,
+                    format!("Failed to list Snapper configs: {err}"),
                     Vec::new(),
                 ));
             }
@@ -485,31 +466,29 @@ impl CleanerModule for SnapperModule {
 
         let cfg_combined = format!("{}\n{}", cfg_out.stdout, cfg_out.stderr);
         if !cfg_out.success() && Self::is_permission_denied_msg(&cfg_combined) {
-            return Ok(self.scan_report(
-                false,
-                Some(
-                    "Snapper requires root or ALLOW_USERS permission to list snapshots; run CLI with sudo or configure ALLOW_USERS in /etc/snapper/configs/<name>."
-                        .to_string(),
-                ),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Snapper requires root or ALLOW_USERS permission to list snapshots; run CLI with sudo or configure ALLOW_USERS in /etc/snapper/configs/<name>.",
                 Vec::new(),
             ));
         }
         if !cfg_out.success() {
-            return Ok(self.scan_report(
-                false,
-                Some(format!(
-                    "Snapper list-configs failed: {}",
-                    cfg_combined.trim()
-                )),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                format!("Snapper list-configs failed: {}", cfg_combined.trim()),
                 Vec::new(),
             ));
         }
 
         let configs = Self::parse_snapper_configs_csv(&cfg_out.stdout);
         if configs.is_empty() {
-            return Ok(self.scan_report(true, None, Vec::new(), Vec::new()));
+            return Ok(ScanReport::for_module(
+                self,
+                true,
+                None,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
 
         let btrfs_default_root_id = if ctx.runner.command_exists("btrfs") {
@@ -574,7 +553,7 @@ impl CleanerModule for SnapperModule {
             }
 
             let (removable_units, clamped) =
-                Self::select_removable_snapshot_units(&snapshots, &ctx.retention, ctx.now);
+                Self::select_removable_snapshot_units(&snapshots, &ctx.policy.retention, ctx.now);
             if clamped && !warned_clamp {
                 warned_clamp = true;
                 warnings.push(
@@ -613,6 +592,7 @@ impl CleanerModule for SnapperModule {
                             size_estimated: true,
                             risk_level: RiskLevel::Moderate,
                             selected_by_default: true,
+                            opt_in: None,
                             requires_root: true,
                         });
                     }
@@ -639,6 +619,7 @@ impl CleanerModule for SnapperModule {
                             size_estimated: true,
                             risk_level: RiskLevel::Moderate,
                             selected_by_default: true,
+                            opt_in: None,
                             requires_root: true,
                         });
                     }
@@ -647,37 +628,22 @@ impl CleanerModule for SnapperModule {
         }
 
         if permission_blocked_configs == configs.len() && items.is_empty() {
-            return Ok(self.scan_report(
-                false,
-                Some(
-                    "Snapper requires root or ALLOW_USERS permission to list snapshots; run CLI with sudo or configure ALLOW_USERS in /etc/snapper/configs/<name>."
-                        .to_string(),
-                ),
-                items,
+            return Ok(ScanReport::unavailable(
+                self,
+                "Snapper requires root or ALLOW_USERS permission to list snapshots; run CLI with sudo or configure ALLOW_USERS in /etc/snapper/configs/<name>.",
                 warnings,
             ));
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         let mut per_config: BTreeMap<String, (Vec<u64>, Vec<ScanItem>)> = BTreeMap::new();
@@ -712,16 +678,13 @@ impl CleanerModule for SnapperModule {
             };
 
             let Some(nums) = parsed_nums else {
-                let msg = format!("Refusing invalid or protected snapshot ID `{}`", item.id);
-                errors.push(msg.clone());
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: 0,
-                    bytes_estimated: true,
-                    command: None,
-                    status: ActionStatus::Failed(msg),
-                });
+                session.record_failed(
+                    item.id.clone(),
+                    item.title.clone(),
+                    true,
+                    None,
+                    format!("Refusing invalid or protected snapshot ID `{}`", item.id),
+                );
                 continue;
             };
 
@@ -730,8 +693,7 @@ impl CleanerModule for SnapperModule {
             entry.1.push(item.clone());
         }
 
-        let backend = ctx.scan.runner.privilege_backend_label();
-        let mut local_tasks: Vec<PrivilegedTask> = Vec::new();
+        let backend = session.privilege_backend();
 
         for (config, (mut nums, cfg_items)) in per_config {
             nums.sort_unstable();
@@ -751,132 +713,31 @@ impl CleanerModule for SnapperModule {
             }
             let spec = CommandSpec::new("snapper", args, true);
             let cmd_display = spec.display_command();
-            let total_est: u64 = cfg_items.iter().map(|i| i.size_bytes).sum();
+            let pending: Vec<PendingAction> = cfg_items
+                .into_iter()
+                .map(|item| PendingAction {
+                    item_id: item.id,
+                    description: item.title,
+                    bytes_reclaimed: item.size_bytes,
+                    bytes_estimated: true,
+                })
+                .collect();
 
-            if dry_run {
-                logs.push(format!(
-                    "[dry-run] Would execute ({backend}): {cmd_display}"
-                ));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(total_est);
-                for item in cfg_items {
-                    actions.push(CleanActionResult {
-                        item_id: item.id,
-                        description: item.title,
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_display.clone()),
-                        status: ActionStatus::DryRun,
-                    });
-                }
-            } else {
-                let item_ids: Vec<String> = cfg_items.iter().map(|i| i.id.clone()).collect();
-                let task = PrivilegedTask {
-                    module_id: self.id().to_string(),
-                    item_id: format!("snapper:{config}:batch"),
-                    item_ids,
-                    description: format!(
-                        "Delete {} snapshot(s) from Snapper config `{config}`",
-                        nums.len()
-                    ),
-                    estimated_bytes: total_est,
-                    commands: vec![spec],
-                };
-                if let Some(queue) = &ctx.privileged_queue {
-                    let mut q = queue.lock().expect("lock privileged queue");
-                    q.push(task);
-                    logs.push(format!(
-                        "Queued privileged Snapper cleanup ({cmd_display}) for single {backend} batch"
-                    ));
-                    for item in cfg_items {
-                        actions.push(CleanActionResult {
-                            item_id: item.id,
-                            description: item.title,
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: true,
-                            command: Some(cmd_display.clone()),
-                            status: ActionStatus::Skipped,
-                        });
-                    }
-                } else {
-                    local_tasks.push(task);
-                    for item in cfg_items {
-                        actions.push(CleanActionResult {
-                            item_id: item.id,
-                            description: item.title,
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: true,
-                            command: Some(cmd_display.clone()),
-                            status: ActionStatus::Skipped,
-                        });
-                    }
-                }
-            }
+            session.submit_privileged(
+                format!("snapper:{config}:batch"),
+                format!(
+                    "Delete {} snapshot(s) from Snapper config `{config}`",
+                    nums.len()
+                ),
+                vec![spec],
+                pending,
+                Some(format!(
+                    "Queued privileged Snapper cleanup ({cmd_display}) for single {backend} batch"
+                )),
+            );
         }
 
-        if !dry_run && !local_tasks.is_empty() {
-            match ctx.scan.runner.run_privileged_tasks(&local_tasks) {
-                Ok(outcomes) => {
-                    for (idx, task) in local_tasks.iter().enumerate() {
-                        let cmd_display = task
-                            .commands
-                            .iter()
-                            .map(CommandSpec::display_command)
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let outcome = outcomes.get(idx);
-                        if outcome.is_some_and(|o| o.success()) {
-                            logs.push(format!("Executed ({backend}): {cmd_display}"));
-                            for action in &mut actions {
-                                if task.item_ids.contains(&action.item_id) {
-                                    action.status = ActionStatus::Cleaned;
-                                    bytes_reclaimed =
-                                        bytes_reclaimed.saturating_add(action.bytes_reclaimed);
-                                }
-                            }
-                        } else {
-                            let msg = match outcome {
-                                Some(o) if !o.output.trim().is_empty() => format!(
-                                    "command `{cmd_display}` failed (exit {}): {}",
-                                    o.exit_code,
-                                    o.output.trim()
-                                ),
-                                Some(o) => {
-                                    format!("command `{cmd_display}` failed (exit {})", o.exit_code)
-                                }
-                                None => format!("missing outcome for `{cmd_display}`"),
-                            };
-                            errors.push(msg.clone());
-                            for action in &mut actions {
-                                if task.item_ids.contains(&action.item_id) {
-                                    action.status = ActionStatus::Failed(msg.clone());
-                                    action.bytes_reclaimed = 0;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    errors.push(msg.clone());
-                    for action in &mut actions {
-                        if action.status == ActionStatus::Skipped {
-                            action.status = ActionStatus::Failed(msg.clone());
-                            action.bytes_reclaimed = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -1084,7 +945,7 @@ root,/,50,yes,yes,single,,2026-12-08 00:00:00,root,4000,number,active,
         );
 
         let mut ctx = ScanContext::for_home(runner.clone(), PathBuf::from("/tmp"));
-        ctx.retention = RetentionPolicy {
+        ctx.policy.retention = RetentionPolicy {
             keep_generations: Some(1),
             older_than_days: None,
         };

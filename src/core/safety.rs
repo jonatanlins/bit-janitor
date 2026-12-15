@@ -1,5 +1,7 @@
 use crate::core::error::{CleanerError, Result};
+use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 const FORBIDDEN_EXACT_DIRS: &[&str] = &[
@@ -341,16 +343,175 @@ pub fn measure_path_bytes(path: &Path) -> u64 {
     }
 }
 
-/// Removes all child entries inside `dir` (preserving `dir` itself) after validating safety.
-///
-/// Returns the total bytes removed.
-pub fn safe_remove_dir_contents(dir: &Path) -> Result<u64> {
-    assert_safe_direct_delete(dir)?;
-    if !dir.exists() {
-        return Ok(0);
+/// Summary of a validated user-scoped directory inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedDir {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub entry_count: usize,
+}
+
+/// Outcome of inspecting a candidate user-scoped directory without following symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirInspectOutcome {
+    Missing,
+    Safe(InspectedDir),
+    Warning(String),
+}
+
+/// Inspects a user-scoped directory (`dir`) without following symlinks, enforcing
+/// [`assert_safe_user_clean_dir`] and measuring non-skipped child entries.
+pub fn inspect_user_clean_dir(
+    dir: &Path,
+    home_dir: &Path,
+    label: &str,
+    skip_name: impl Fn(&OsStr) -> bool,
+) -> DirInspectOutcome {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return DirInspectOutcome::Missing,
+        Err(err) => {
+            return DirInspectOutcome::Warning(format!(
+                "Cannot inspect {label} directory {}: {err}",
+                dir.display()
+            ));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return DirInspectOutcome::Warning(format!(
+            "Skipping {label} directory {} because it is a symlink",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return DirInspectOutcome::Missing;
+    }
+    if let Err(err) = assert_safe_user_clean_dir(dir, home_dir) {
+        return DirInspectOutcome::Warning(format!(
+            "Skipped unsafe {label} directory {}: {err}",
+            dir.display()
+        ));
     }
 
-    let meta = fs::symlink_metadata(dir).map_err(|e| CleanerError::io(dir, e))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return DirInspectOutcome::Warning(format!(
+                "Cannot inspect {label} directory {}: {err}",
+                dir.display()
+            ));
+        }
+    };
+
+    let mut bytes = 0u64;
+    let mut entry_count = 0usize;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        if skip_name(&file_name) {
+            continue;
+        }
+        entry_count += 1;
+        bytes = bytes.saturating_add(measure_path_bytes(&entry.path()));
+    }
+
+    DirInspectOutcome::Safe(InspectedDir {
+        path: dir.to_path_buf(),
+        bytes,
+        entry_count,
+    })
+}
+
+/// Validates and canonically deduplicates existing user-cleanable directories without
+/// following symlinks, emitting warnings for symlinks or unsafe paths.
+pub fn resolve_safe_user_clean_dirs(
+    candidates: &[PathBuf],
+    home_dir: &Path,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let mut resolved = Vec::new();
+    let mut seen_canon = Vec::new();
+
+    for path in candidates {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                warnings.push(format!(
+                    "Cannot inspect {label} path {}: {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            warnings.push(format!(
+                "Skipping {label} path {} because it is a symlink",
+                path.display()
+            ));
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Err(err) = assert_safe_user_clean_dir(path, home_dir) {
+            warnings.push(format!(
+                "Skipped unsafe {label} path {}: {err}",
+                path.display()
+            ));
+            continue;
+        }
+
+        let canon = canonical_or_normalized(path);
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon);
+            resolved.push(path.clone());
+        }
+    }
+
+    resolved
+}
+
+/// Measures a system package-manager cache directory without following symlinks.
+pub fn measure_cache_dir(dir: &Path, warnings: &mut Vec<String>) -> u64 {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            warnings.push(format!(
+                "Skipping cache directory {} because it is a symlink",
+                dir.display()
+            ));
+            0
+        }
+        Ok(meta) if meta.is_dir() => measure_path_bytes(dir),
+        _ => 0,
+    }
+}
+
+/// Removes child entries inside `dir` (preserving `dir` itself and any entry matching `keep_name`).
+///
+/// When `home_dir` is `Some`, enforces [`assert_safe_user_clean_dir`]; otherwise enforces
+/// [`assert_safe_direct_delete`]. Refuses symlinked roots without following them.
+pub fn safe_remove_dir_contents_filtered(
+    dir: &Path,
+    home_dir: Option<&Path>,
+    keep_name: impl Fn(&OsStr) -> bool,
+) -> Result<u64> {
+    match home_dir {
+        Some(home) => assert_safe_user_clean_dir(dir, home)?,
+        None => assert_safe_direct_delete(dir)?,
+    }
+
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(CleanerError::io(dir, err)),
+    };
+
     if meta.file_type().is_symlink() {
         return Err(CleanerError::UnsafePath {
             path: dir.to_path_buf(),
@@ -368,6 +529,9 @@ pub fn safe_remove_dir_contents(dir: &Path) -> Result<u64> {
     let entries = fs::read_dir(dir).map_err(|e| CleanerError::io(dir, e))?;
     for entry_res in entries {
         let entry = entry_res.map_err(|e| CleanerError::io(dir, e))?;
+        if keep_name(&entry.file_name()) {
+            continue;
+        }
         let child = entry.path();
         assert_safe_direct_delete(&child)?;
         let child_bytes = measure_path_bytes(&child);
@@ -381,6 +545,19 @@ pub fn safe_remove_dir_contents(dir: &Path) -> Result<u64> {
     }
 
     Ok(freed)
+}
+
+/// Removes all child entries inside `dir` (preserving `dir` itself) after validating safety.
+///
+/// Returns the total bytes removed.
+pub fn safe_remove_dir_contents(dir: &Path) -> Result<u64> {
+    safe_remove_dir_contents_filtered(dir, None, |_| false)
+}
+
+/// Removes all child entries inside a user-cleanable directory `dir`, enforcing
+/// [`assert_safe_user_clean_dir`] against `home_dir`.
+pub fn safe_remove_user_dir_contents(dir: &Path, home_dir: &Path) -> Result<u64> {
+    safe_remove_dir_contents_filtered(dir, Some(home_dir), |_| false)
 }
 
 #[cfg(test)]
@@ -604,5 +781,75 @@ mod tests {
             .expect("explicit Library/Logs/Homebrew should be allowed");
         assert_safe_user_clean_dir(&home.join("Library/Developer/Xcode/DerivedData"), &home)
             .expect("explicit DerivedData should be allowed");
+    }
+
+    #[test]
+    fn resolves_inspects_and_clears_filtered_user_dirs_safely() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let target = home.join(".cache/aur");
+        let external = root.join("external");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(target.join("pkg.tar.zst"), vec![0u8; 512]).unwrap();
+        fs::write(target.join("vcs.json"), b"{}").unwrap();
+        fs::write(external.join("keep.txt"), b"safe").unwrap();
+
+        let sym_link = home.join(".cache/aur-sym");
+        symlink(&external, &sym_link).unwrap();
+        let broken_link = home.join(".cache/broken-sym");
+        symlink(root.join("missing-target"), &broken_link).unwrap();
+
+        // inspect_user_clean_dir skips preserved entry, warns on symlink, and rejects protected dir
+        match inspect_user_clean_dir(&target, &home, "AUR cache", |n| n == "vcs.json") {
+            DirInspectOutcome::Safe(info) => {
+                assert_eq!(info.bytes, 512);
+                assert_eq!(info.entry_count, 1);
+            }
+            other => panic!("expected Safe outcome, got {other:?}"),
+        }
+        assert!(matches!(
+            inspect_user_clean_dir(&sym_link, &home, "AUR cache", |_| false),
+            DirInspectOutcome::Warning(w) if w.contains("symlink")
+        ));
+        assert!(matches!(
+            inspect_user_clean_dir(&home, &home, "home", |_| false),
+            DirInspectOutcome::Warning(w) if w.contains("unsafe")
+        ));
+
+        // resolve_safe_user_clean_dirs deduplicates canonical equivalents and rejects symlinks
+        let mut warnings = Vec::new();
+        let resolved = resolve_safe_user_clean_dirs(
+            &[
+                target.clone(),
+                target.join("."),
+                sym_link.clone(),
+                broken_link.clone(),
+                home.clone(),
+            ],
+            &home,
+            "cache",
+            &mut warnings,
+        );
+        assert_eq!(resolved, vec![target.clone()]);
+        assert_eq!(warnings.len(), 3);
+
+        // safe_remove_dir_contents_filtered rejects symlinks (even broken) and preserves kept files
+        assert!(matches!(
+            safe_remove_dir_contents_filtered(&broken_link, Some(&home), |_| false),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            safe_remove_user_dir_contents(&home, &home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+
+        let freed =
+            safe_remove_dir_contents_filtered(&target, Some(&home), |n| n == "vcs.json").unwrap();
+        assert_eq!(freed, 512);
+        assert!(target.join("vcs.json").exists());
+        assert!(!target.join("pkg.tar.zst").exists());
+        assert!(external.join("keep.txt").exists());
     }
 }

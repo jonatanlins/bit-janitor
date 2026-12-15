@@ -8,7 +8,6 @@ use iced::widget::{
     button, checkbox, column, container, progress_bar, row, scrollable, space, text,
 };
 use iced::{Alignment, Element, Fill};
-use std::collections::HashSet;
 
 pub fn category_badge<'a>(category: ModuleCategory) -> Element<'a, Message> {
     container(
@@ -37,7 +36,7 @@ pub fn risk_badge<'a>(risk: RiskLevel) -> Element<'a, Message> {
 
 pub fn privilege_badge<'a>() -> Element<'a, Message> {
     container(
-        text(HostPlatform::current().gui_privilege_badge())
+        text(crate::gui::copy::privilege_badge(HostPlatform::current()))
             .size(11)
             .color(theme::ACCENT_BLUE),
     )
@@ -54,9 +53,10 @@ pub fn privilege_badge<'a>() -> Element<'a, Message> {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let busy = app.is_busy();
-    let total_bytes = app.total_reclaimable_bytes();
-    let selected_bytes = app.selected_bytes();
-    let selected_count = app.selected_item_count();
+    let summary = app.selection.summary();
+    let total_bytes = summary.total_reclaimable_bytes;
+    let selected_bytes = summary.selected_bytes;
+    let selected_count = summary.selected_item_count;
 
     let scan_label = if app.phase == AppPhase::Scanning {
         "Scanning..."
@@ -125,8 +125,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     "Selected: ~{} across {} item(s){}",
                     format_bytes(selected_bytes),
                     selected_count,
-                    if app.selected_requires_root() {
-                        HostPlatform::current().gui_privilege_required_suffix()
+                    if summary.requires_root {
+                        crate::gui::copy::privilege_required_suffix(HostPlatform::current())
                     } else {
                         ""
                     }
@@ -179,7 +179,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .style(theme::card_style);
 
     let mut cards = column![].spacing(12);
-    if app.reports.is_empty() {
+    if app.selection.is_empty() {
         cards = cards.push(
             container(
                 text("Running scan or click Smart Scan to inspect system storage...")
@@ -191,17 +191,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .style(theme::card_style),
         );
     } else {
-        for report in &app.reports {
-            let empty = HashSet::new();
-            let selected_set = app.selected_items.get(&report.module_id).unwrap_or(&empty);
-            let selected_in_mod = report
-                .items
-                .iter()
-                .filter(|i| selected_set.contains(&i.id))
-                .count();
+        for report in app.selection.reports() {
+            let mod_summary = app.selection.module_summary(&report.module_id);
+            let selected_in_mod = mod_summary.as_ref().map_or(0, |m| m.selected_count);
             let total_in_mod = report.items.len();
             let category_checked = selected_in_mod > 0;
-            let selected_mod_bytes = report.selected_bytes(selected_set);
+            let selected_mod_bytes = mod_summary.as_ref().map_or(0, |m| m.selected_bytes);
+            let mod_requires_root = mod_summary.as_ref().is_some_and(|m| m.requires_root);
+            let mod_has_estimated = mod_summary.as_ref().is_some_and(|m| m.has_estimated);
             let mod_id_for_toggle = report.module_id.clone();
             let mod_id_for_inspect = report.module_id.clone();
 
@@ -216,7 +213,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 risk_badge(report.risk_level)
             ]
             .spacing(6);
-            if report.requires_root_for(selected_set) {
+            if mod_requires_root {
                 badges = badges.push(privilege_badge());
             }
 
@@ -233,7 +230,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
             let size_text = if !report.available {
                 "N/A".to_string()
-            } else if report.has_estimated() && selected_mod_bytes > 0 {
+            } else if mod_has_estimated && selected_mod_bytes > 0 {
                 format!("~{}", format_bytes(selected_mod_bytes))
             } else {
                 format_bytes(selected_mod_bytes)

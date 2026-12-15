@@ -5,11 +5,10 @@ use crate::gui::theme;
 use crate::gui::views::overview::{category_badge, privilege_badge, risk_badge};
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
-use std::collections::HashSet;
 
 pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
     let busy = app.is_busy();
-    let Some(report) = app.reports.iter().find(|r| r.module_id == module_id) else {
+    let Some(report) = app.selection.report(module_id) else {
         return container(
             column![
                 button(text("<- Overview").size(13))
@@ -28,9 +27,10 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
         .into();
     };
 
-    let empty = HashSet::new();
-    let selected_set = app.selected_items.get(&report.module_id).unwrap_or(&empty);
-    let selected_bytes = report.selected_bytes(selected_set);
+    let selected_bytes = app
+        .selection
+        .module_summary(&report.module_id)
+        .map_or(0, |m| m.selected_bytes);
 
     let back_btn = button(text("<- Overview").size(13))
         .padding([8, 12])
@@ -226,7 +226,7 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
         );
     } else {
         for item in &report.items {
-            let checked = selected_set.contains(&item.id);
+            let checked = app.selection.is_item_selected(&report.module_id, &item.id);
             let m_id = report.module_id.clone();
             let i_id = item.id.clone();
 

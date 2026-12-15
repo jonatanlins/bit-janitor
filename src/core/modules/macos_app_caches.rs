@@ -1,14 +1,13 @@
 use crate::core::command::HostPlatform;
 use crate::core::error::Result;
+use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
-    assert_safe_user_clean_dir, canonical_or_normalized, measure_path_bytes,
-    safe_remove_dir_contents,
+    measure_path_bytes, resolve_safe_user_clean_dirs, safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
     RiskLevel, ScanContext, ScanItem, ScanReport,
 };
-use std::fs;
 use std::path::PathBuf;
 
 struct AllowlistedTarget {
@@ -146,62 +145,17 @@ impl MacOsAppCachesModule {
         target: &AllowlistedTarget,
         warnings: &mut Vec<String>,
     ) -> Vec<PathBuf> {
-        let mut resolved = Vec::new();
-        let mut seen_canon = Vec::new();
-
-        for rel in target.rel_paths {
-            let path = ctx.home_dir.join(rel);
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.file_type().is_symlink() {
-                warnings.push(format!(
-                    "Skipping allowlisted cache path {} because it is a symlink",
-                    path.display()
-                ));
-                continue;
-            }
-            if !meta.is_dir() {
-                continue;
-            }
-            if let Err(err) = assert_safe_user_clean_dir(&path, &ctx.home_dir) {
-                warnings.push(format!(
-                    "Skipped unsafe allowlisted cache path {}: {err}",
-                    path.display()
-                ));
-                continue;
-            }
-            let canon = canonical_or_normalized(&path);
-            if !seen_canon.contains(&canon) {
-                seen_canon.push(canon);
-                resolved.push(path);
-            }
-        }
-
-        resolved
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: false,
-            available,
-            unavailable_reason,
-            items,
+        let candidates: Vec<PathBuf> = target
+            .rel_paths
+            .iter()
+            .map(|rel| ctx.paths.home_dir.join(rel))
+            .collect();
+        resolve_safe_user_clean_dirs(
+            &candidates,
+            &ctx.paths.home_dir,
+            "allowlisted cache",
             warnings,
-        }
+        )
     }
 }
 
@@ -234,12 +188,15 @@ impl CleanerModule for MacOsAppCachesModule {
         false
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::MacOs
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::MacOs {
-            return Ok(self.scan_report(
-                false,
-                Some("macOS app cache allowlist is only enabled on macOS".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "macOS app cache allowlist is only enabled on macOS",
                 Vec::new(),
             ));
         }
@@ -265,11 +222,12 @@ impl CleanerModule for MacOsAppCachesModule {
                 size_estimated: false,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
@@ -330,7 +288,7 @@ impl CleanerModule for MacOsAppCachesModule {
                 let mut freed = 0u64;
                 let mut failed_err: Option<String> = None;
                 for dir in &dirs {
-                    match safe_remove_dir_contents(dir) {
+                    match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
                         Ok(n) => freed = freed.saturating_add(n),
                         Err(err) => {
                             failed_err = Some(err.to_string());
@@ -379,6 +337,7 @@ impl CleanerModule for MacOsAppCachesModule {
 mod tests {
     use super::*;
     use crate::core::command::MockCommandRunner;
+    use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::sync::Arc;

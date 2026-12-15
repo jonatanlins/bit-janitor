@@ -1,12 +1,14 @@
 pub mod output;
 
 use crate::core::Engine;
-use crate::core::command::{CommandRunner, PrivilegeEscalator, SystemCommandRunner};
+use crate::core::command::{PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_bytes;
-use crate::core::platform::HostCapabilities;
-use crate::core::sys::primary_disk_usage;
-use crate::core::types::{CleanContext, RetentionPolicy, ScanContext};
+use crate::core::selection::CleanupSelection;
+use crate::core::sys::{DiskUsage, primary_disk_usage};
+use crate::core::types::{
+    CleanContext, ItemSelection, OptInKind, RetentionPolicy, ScanContext, ScanPolicy,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
@@ -180,27 +182,65 @@ pub struct CleanArgs {
     pub yes: bool,
 }
 
-fn build_scan_context(
-    runner: Arc<dyn CommandRunner>,
+impl CleanArgs {
+    /// Collects the typed [`OptInKind`] flags enabled via CLI arguments.
+    pub fn opt_ins(&self) -> HashSet<OptInKind> {
+        let mut set = HashSet::new();
+        if self.include_volumes {
+            set.insert(OptInKind::ContainerVolumes);
+        }
+        if self.optimise_store {
+            set.insert(OptInKind::NixStoreOptimise);
+        }
+        if self.include_autoremove {
+            set.insert(OptInKind::DnfAutoremove);
+        }
+        if self.include_orphans {
+            set.insert(OptInKind::PacmanOrphans);
+        }
+        if self.include_xcode_archives {
+            set.insert(OptInKind::XcodeArchives);
+        }
+        if self.include_apfs_snapshots {
+            set.insert(OptInKind::ApfsSnapshots);
+        }
+        if self.include_ostree_rollback {
+            set.insert(OptInKind::OstreeRollback);
+        }
+        set
+    }
+}
+
+/// Runtime dependencies injected into [`run_with`] for testability.
+pub struct CliRuntime {
+    pub disk_usage: Option<DiskUsage>,
+    pub scan_ctx: ScanContext,
+}
+
+fn build_scan_policy(
     keep: usize,
     days: Option<u64>,
     depth: usize,
     journal_size: String,
     tmp_days: u64,
-) -> Result<ScanContext> {
-    let mut ctx = ScanContext::from_host(runner)?;
-    ctx.retention = RetentionPolicy {
-        keep_generations: Some(keep),
-        older_than_days: days,
-    };
-    ctx.gc_root_max_depth = depth;
-    ctx.journal_vacuum_size = journal_size;
-    ctx.tmp_min_age_days = tmp_days;
-    Ok(ctx)
+) -> ScanPolicy {
+    ScanPolicy {
+        retention: RetentionPolicy {
+            keep_generations: Some(keep),
+            older_than_days: days,
+        },
+        gc_root_max_depth: depth,
+        journal_vacuum_size: journal_size,
+        tmp_min_age_days: tmp_days,
+    }
 }
 
-fn confirm_prompt(total_bytes: u64, privilege_backend: Option<&str>) -> Result<bool> {
-    let mut stdout = io::stdout();
+fn confirm_prompt<R: BufRead, W: Write>(
+    stdin: &mut R,
+    stdout: &mut W,
+    total_bytes: u64,
+    privilege_backend: Option<&str>,
+) -> Result<bool> {
     let priv_note = match privilege_backend {
         Some("root") => " Privileged steps will run directly as root.".to_string(),
         Some(backend) => format!(" Privileged steps will prompt once via {backend}."),
@@ -217,21 +257,30 @@ fn confirm_prompt(total_bytes: u64, privilege_backend: Option<&str>) -> Result<b
     stdout.flush().map_err(|e| CleanerError::io("stdout", e))?;
 
     let mut line = String::new();
-    io::stdin()
-        .lock()
+    stdin
         .read_line(&mut line)
         .map_err(|e| CleanerError::io("stdin", e))?;
     let trimmed = line.trim().to_ascii_lowercase();
     Ok(matches!(trimmed.as_str(), "y" | "yes"))
 }
 
-/// Executes a parsed CLI command against the real host system.
-pub fn run(command: Commands) -> Result<()> {
+/// Executes a parsed CLI command using an injected runtime builder and I/O streams.
+pub fn run_with<R, W, F>(
+    command: Commands,
+    build_runtime: F,
+    stdin: &mut R,
+    stdout: &mut W,
+) -> Result<()>
+where
+    R: BufRead,
+    W: Write,
+    F: FnOnce(ElevatorArg, bool, ScanPolicy) -> Result<CliRuntime>,
+{
     match command {
         Commands::Modules(args) => {
-            let runner = SystemCommandRunner::new();
-            let caps = HostCapabilities::from_host_env(&runner);
-            let active_ids: HashSet<String> = Engine::for_capabilities(&caps)
+            let runtime = build_runtime(ElevatorArg::Auto, args.json, ScanPolicy::default())?;
+            let caps = &runtime.scan_ctx.capabilities;
+            let active_ids: HashSet<String> = Engine::for_capabilities(caps)
                 .modules()
                 .iter()
                 .map(|m| m.id().to_string())
@@ -260,26 +309,25 @@ pub fn run(command: Commands) -> Result<()> {
                 .collect();
 
             if args.json {
-                let json = output::render_modules_json(&caps, &descriptors)
+                let json = output::render_modules_json(caps, &descriptors)
                     .map_err(|e| CleanerError::ParseError(e.to_string()))?;
-                println!("{json}");
+                writeln!(stdout, "{json}").map_err(|e| CleanerError::io("stdout", e))?;
             } else {
-                let mut stdout = io::stdout().lock();
-                output::write_modules_human(&mut stdout, &caps, &descriptors, args.all)
+                output::write_modules_human(stdout, caps, &descriptors, args.all)
                     .map_err(|e| CleanerError::io("stdout", e))?;
             }
             Ok(())
         }
         Commands::Scan(args) => {
-            let runner = Arc::new(SystemCommandRunner::new());
-            let ctx = build_scan_context(
-                runner,
+            let policy = build_scan_policy(
                 args.keep,
                 args.days,
                 args.depth,
                 args.journal_size,
                 args.tmp_days,
-            )?;
+            );
+            let runtime = build_runtime(ElevatorArg::Auto, args.json, policy)?;
+            let ctx = runtime.scan_ctx;
             let engine = if args.all_modules {
                 Engine::all_modules()
             } else {
@@ -288,63 +336,46 @@ pub fn run(command: Commands) -> Result<()> {
             let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
             engine.validate_module_filter(filter)?;
 
-            let du = primary_disk_usage().ok();
+            let du = runtime.disk_usage;
             let reports = engine.scan_all(&ctx, filter)?;
 
             if args.json {
                 let json = output::render_scan_json(du, &reports)
                     .map_err(|e| CleanerError::ParseError(e.to_string()))?;
-                println!("{json}");
+                writeln!(stdout, "{json}").map_err(|e| CleanerError::io("stdout", e))?;
             } else {
-                let mut stdout = io::stdout().lock();
-                output::write_scan_human(&mut stdout, du, &reports)
+                output::write_scan_human(stdout, du, &reports)
                     .map_err(|e| CleanerError::io("stdout", e))?;
             }
             Ok(())
         }
         Commands::Clean(args) => {
-            let runner = Arc::new(SystemCommandRunner::with_escalator(
-                args.elevator.into(),
-                args.json,
-            ));
-            let scan_ctx = build_scan_context(
-                runner.clone(),
+            let opt_ins = args.opt_ins();
+            let policy = build_scan_policy(
                 args.keep,
                 args.days,
                 args.depth,
                 args.journal_size,
                 args.tmp_days,
-            )?;
+            );
+            let runtime = build_runtime(args.elevator, args.json, policy)?;
+            let scan_ctx = runtime.scan_ctx;
             let engine = Engine::for_capabilities(&scan_ctx.capabilities);
             let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
             engine.validate_module_filter(filter)?;
 
-            let mut clean_ctx = CleanContext::new(scan_ctx.clone());
-            clean_ctx.include_volumes = args.include_volumes;
-            clean_ctx.optimise_store = args.optimise_store;
-            clean_ctx.include_autoremove = args.include_autoremove;
-            clean_ctx.include_orphans = args.include_orphans;
-            clean_ctx.include_xcode_archives = args.include_xcode_archives;
-            clean_ctx.include_apfs_snapshots = args.include_apfs_snapshots;
-            clean_ctx.include_ostree_rollback = args.include_ostree_rollback;
+            let selection = ItemSelection::Default { opt_ins };
+            let clean_ctx = CleanContext::new(scan_ctx.clone()).with_selection(selection.clone());
 
             if !args.dry_run && !args.yes && !args.json {
                 let preview = engine.scan_all(&scan_ctx, filter)?;
-                let mut est_total = 0u64;
-                let mut needs_root = false;
-                for report in &preview {
-                    for item in &report.items {
-                        if clean_ctx.is_selected(item) {
-                            est_total = est_total.saturating_add(item.size_bytes);
-                            if item.requires_root {
-                                needs_root = true;
-                            }
-                        }
-                    }
-                }
-                let privilege_backend = needs_root.then(|| runner.privilege_backend_label());
-                if !confirm_prompt(est_total, privilege_backend)? {
-                    println!("Aborted.");
+                let summary =
+                    CleanupSelection::from_reports_with_selection(preview, &selection).summary();
+                let privilege_backend = summary
+                    .requires_root
+                    .then(|| scan_ctx.runner.privilege_backend_label());
+                if !confirm_prompt(stdin, stdout, summary.selected_bytes, privilege_backend)? {
+                    writeln!(stdout, "Aborted.").map_err(|e| CleanerError::io("stdout", e))?;
                     return Ok(());
                 }
             }
@@ -354,10 +385,9 @@ pub fn run(command: Commands) -> Result<()> {
             if args.json {
                 let json = output::render_clean_json(args.dry_run, &reports)
                     .map_err(|e| CleanerError::ParseError(e.to_string()))?;
-                println!("{json}");
+                writeln!(stdout, "{json}").map_err(|e| CleanerError::io("stdout", e))?;
             } else {
-                let mut stdout = io::stdout().lock();
-                output::write_clean_human(&mut stdout, args.dry_run, &reports)
+                output::write_clean_human(stdout, args.dry_run, &reports)
                     .map_err(|e| CleanerError::io("stdout", e))?;
             }
 
@@ -374,6 +404,26 @@ pub fn run(command: Commands) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Executes a parsed CLI command against the real host system.
+pub fn run(command: Commands) -> Result<()> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    run_with(
+        command,
+        |elevator, json, policy| {
+            let runner = Arc::new(SystemCommandRunner::with_escalator(elevator.into(), json));
+            let mut scan_ctx = ScanContext::from_host(runner)?;
+            scan_ctx.policy = policy;
+            Ok(CliRuntime {
+                disk_usage: primary_disk_usage().ok(),
+                scan_ctx,
+            })
+        },
+        &mut stdin,
+        &mut stdout,
+    )
 }
 
 #[cfg(test)]
@@ -477,5 +527,249 @@ mod tests {
                 _ => panic!("expected Clean"),
             }
         }
+    }
+
+    fn test_runtime(
+        runner: Arc<dyn crate::core::command::CommandRunner>,
+        home: std::path::PathBuf,
+        caps: crate::core::platform::HostCapabilities,
+        policy: ScanPolicy,
+    ) -> CliRuntime {
+        let mut scan_ctx = ScanContext::for_home(runner, home);
+        scan_ctx.capabilities = caps;
+        scan_ctx.policy = policy;
+        CliRuntime {
+            disk_usage: Some(DiskUsage {
+                total_bytes: 100_000,
+                available_bytes: 40_000,
+                used_bytes: 60_000,
+            }),
+            scan_ctx,
+        }
+    }
+
+    #[test]
+    fn run_with_modules_json_and_human_filter_by_capabilities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(crate::core::command::MockCommandRunner::new());
+        let caps = crate::core::platform::HostCapabilities::linux(
+            crate::core::platform::LinuxDistro::Other,
+        );
+
+        let cmd = match Cli::try_parse_from(["bit-janitor", "modules", "--json"])
+            .expect("parse")
+            .command
+            .unwrap()
+        {
+            command @ Commands::Modules(_) => command,
+            _ => unreachable!(),
+        };
+        let mut out = Vec::new();
+        run_with(
+            cmd,
+            |_, _, policy| {
+                Ok(test_runtime(
+                    runner.clone(),
+                    dir.path().to_path_buf(),
+                    caps.clone(),
+                    policy,
+                ))
+            },
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+        .expect("modules --json");
+
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+        let mods = parsed["modules"].as_array().expect("modules array");
+        assert!(mods.iter().any(|m| m["id"] == "dev_caches"));
+        assert!(!mods.iter().any(|m| m["id"] == "generations"));
+
+        let all_cmd = Cli::try_parse_from(["bit-janitor", "modules", "--all", "--json"])
+            .expect("parse --all")
+            .command
+            .unwrap();
+        let mut out_all = Vec::new();
+        run_with(
+            all_cmd,
+            |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut out_all,
+        )
+        .expect("modules --all --json");
+
+        let parsed_all: serde_json::Value = serde_json::from_slice(&out_all).expect("valid json");
+        assert_eq!(parsed_all["modules"].as_array().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn run_with_scan_json_outputs_reports_and_reclaimable_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
+        std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&cargo_pkg, vec![0u8; 2048]).unwrap();
+
+        let runner = Arc::new(crate::core::command::MockCommandRunner::new());
+        let caps = crate::core::platform::HostCapabilities::linux(
+            crate::core::platform::LinuxDistro::Other,
+        );
+        let cmd = Cli::try_parse_from(["bit-janitor", "scan", "--json", "-m", "dev_caches"])
+            .expect("parse scan")
+            .command
+            .unwrap();
+
+        let mut out = Vec::new();
+        run_with(
+            cmd,
+            |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+        .expect("scan --json");
+
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+        assert_eq!(parsed["total_reclaimable_bytes"].as_u64(), Some(2048));
+        assert_eq!(parsed["reports"][0]["module_id"], "dev_caches");
+    }
+
+    #[test]
+    fn run_with_clean_dry_run_does_not_delete_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
+        std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&cargo_pkg, vec![0u8; 1024]).unwrap();
+
+        let runner = Arc::new(crate::core::command::MockCommandRunner::new());
+        let caps = crate::core::platform::HostCapabilities::linux(
+            crate::core::platform::LinuxDistro::Other,
+        );
+        let cmd = Cli::try_parse_from(["bit-janitor", "clean", "--dry-run", "-m", "dev_caches"])
+            .expect("parse clean")
+            .command
+            .unwrap();
+
+        let mut out = Vec::new();
+        run_with(
+            cmd,
+            |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+        .expect("clean --dry-run");
+
+        let stdout_text = String::from_utf8(out).expect("utf8");
+        assert!(stdout_text.contains("Dry-Run Preview"));
+        assert!(cargo_pkg.exists());
+    }
+
+    #[test]
+    fn run_with_clean_interactive_decline_aborts_without_cleaning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
+        std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&cargo_pkg, vec![0u8; 1024]).unwrap();
+
+        let runner = Arc::new(crate::core::command::MockCommandRunner::new());
+        let caps = crate::core::platform::HostCapabilities::linux(
+            crate::core::platform::LinuxDistro::Other,
+        );
+        let cmd = Cli::try_parse_from(["bit-janitor", "clean", "-m", "dev_caches"])
+            .expect("parse clean")
+            .command
+            .unwrap();
+
+        let mut out = Vec::new();
+        let mut input = io::Cursor::new(b"n\n".to_vec());
+        run_with(
+            cmd,
+            |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
+            &mut input,
+            &mut out,
+        )
+        .expect("clean decline");
+
+        let stdout_text = String::from_utf8(out).expect("utf8");
+        assert!(stdout_text.contains("Proceed? [y/N]:"));
+        assert!(stdout_text.contains("Aborted."));
+        assert!(cargo_pkg.exists());
+    }
+
+    #[test]
+    fn run_with_clean_interactive_accept_cleans_and_reports_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
+        std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&cargo_pkg, vec![0u8; 1024]).unwrap();
+
+        let runner = Arc::new(crate::core::command::MockCommandRunner::new());
+        let caps = crate::core::platform::HostCapabilities::linux(
+            crate::core::platform::LinuxDistro::Other,
+        );
+        let cmd = Cli::try_parse_from(["bit-janitor", "clean", "-m", "dev_caches"])
+            .expect("parse clean")
+            .command
+            .unwrap();
+
+        let mut out = Vec::new();
+        let mut input = io::Cursor::new(b"y\n".to_vec());
+        run_with(
+            cmd,
+            |_, _, policy| {
+                Ok(test_runtime(
+                    runner.clone(),
+                    dir.path().to_path_buf(),
+                    caps.clone(),
+                    policy,
+                ))
+            },
+            &mut input,
+            &mut out,
+        )
+        .expect("clean accept");
+        assert!(!cargo_pkg.exists());
+
+        // Verify error propagation returns exit status 1
+        let fail_runner = Arc::new(
+            crate::core::command::MockCommandRunner::new()
+                .with_available("docker")
+                .on_command(
+                    "docker",
+                    &["system", "df", "--format", "{{json .}}"],
+                    Ok(crate::core::command::CommandOutput::ok(
+                        "{\"Type\":\"Build Cache\",\"Size\":\"10MB\",\"Reclaimable\":\"10MB\"}",
+                    )),
+                )
+                .on_command(
+                    "docker",
+                    &["builder", "prune", "-af"],
+                    Err("docker daemon error".to_string()),
+                ),
+        );
+        let fail_cmd = Cli::try_parse_from(["bit-janitor", "clean", "-y", "-m", "containers"])
+            .expect("parse clean fail")
+            .command
+            .unwrap();
+        let mut fail_out = Vec::new();
+        let err = run_with(
+            fail_cmd,
+            |_, _, policy| {
+                Ok(test_runtime(
+                    fail_runner,
+                    dir.path().to_path_buf(),
+                    caps,
+                    policy,
+                ))
+            },
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut fail_out,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CleanerError::CommandFailed {
+                status: Some(1),
+                ..
+            }
+        ));
     }
 }

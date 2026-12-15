@@ -1,8 +1,7 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::safety::{
-    assert_safe_user_clean_dir, canonical_or_normalized, measure_path_bytes,
-    safe_remove_dir_contents,
+    measure_path_bytes, resolve_safe_user_clean_dirs, safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
@@ -41,29 +40,32 @@ enum CacheDir {
 impl CacheDir {
     fn resolve(self, ctx: &ScanContext) -> Vec<PathBuf> {
         match self {
-            Self::Home(rel) => vec![ctx.home_dir.join(rel)],
-            Self::XdgCache(rel) => vec![ctx.xdg_cache_home.join(rel)],
-            Self::XdgData(rel) => vec![ctx.xdg_data_home.join(rel)],
+            Self::Home(rel) => vec![ctx.paths.home_dir.join(rel)],
+            Self::XdgCache(rel) => vec![ctx.paths.xdg_cache_home.join(rel)],
+            Self::XdgData(rel) => vec![ctx.paths.xdg_data_home.join(rel)],
             Self::MacOsCache(rel) => {
                 if ctx.platform == HostPlatform::MacOs {
-                    vec![ctx.home_dir.join("Library/Caches").join(rel)]
+                    vec![ctx.paths.home_dir.join("Library/Caches").join(rel)]
                 } else {
                     Vec::new()
                 }
             }
             Self::MacOsLibrary(rel) => {
                 if ctx.platform == HostPlatform::MacOs {
-                    vec![ctx.home_dir.join("Library").join(rel)]
+                    vec![ctx.paths.home_dir.join("Library").join(rel)]
                 } else {
                     Vec::new()
                 }
             }
-            Self::CargoHome(rel) => vec![ctx.cargo_home.join(rel)],
-            Self::GoCache => vec![ctx.go_cache.clone()],
-            Self::GoModCache => vec![ctx.go_path.join("pkg/mod/cache")],
-            Self::NpmCache => match &ctx.npm_cache {
+            Self::CargoHome(rel) => vec![ctx.paths.cargo_home.join(rel)],
+            Self::GoCache => vec![ctx.paths.go_cache.clone()],
+            Self::GoModCache => vec![ctx.paths.go_path.join("pkg/mod/cache")],
+            Self::NpmCache => match &ctx.paths.npm_cache {
                 Some(custom) => vec![custom.clone()],
-                None => vec![ctx.home_dir.join(".npm"), ctx.xdg_cache_home.join("npm")],
+                None => vec![
+                    ctx.paths.home_dir.join(".npm"),
+                    ctx.paths.xdg_cache_home.join("npm"),
+                ],
             },
         }
     }
@@ -189,29 +191,24 @@ impl DevCachesModule {
         if !target.platform.matches(ctx.platform) {
             return Vec::new();
         }
-        let mut resolved = Vec::new();
-        let mut seen_canon = Vec::new();
-        for dir in target.dirs {
-            for path in dir.resolve(ctx) {
-                if !path.exists() {
-                    continue;
-                }
-                if let Err(err) = assert_safe_user_clean_dir(&path, &ctx.home_dir) {
-                    warnings.push(format!(
-                        "Skipped unsafe {} cache path {}: {err}",
-                        target.id_suffix,
-                        path.display()
-                    ));
-                    continue;
-                }
-                let canon = canonical_or_normalized(&path);
-                if !seen_canon.contains(&canon) {
-                    seen_canon.push(canon);
-                    resolved.push(path);
-                }
+        let candidates: Vec<PathBuf> = target
+            .dirs
+            .iter()
+            .flat_map(|dir| dir.resolve(ctx))
+            .collect();
+        let label = format!("{} cache", target.id_suffix);
+        resolve_safe_user_clean_dirs(&candidates, &ctx.paths.home_dir, &label, warnings)
+    }
+
+    fn platform_description(platform: HostPlatform) -> &'static str {
+        match platform {
+            HostPlatform::Linux => {
+                "Clears Nix evaluation, thumbnail, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
+            }
+            HostPlatform::MacOs => {
+                "Clears Nix evaluation, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
             }
         }
-        resolved
     }
 
     fn resolve_native_cmd<'a>(
@@ -241,14 +238,7 @@ impl CleanerModule for DevCachesModule {
     }
 
     fn description(&self) -> &'static str {
-        match HostPlatform::current() {
-            HostPlatform::Linux => {
-                "Clears Nix evaluation, thumbnail, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
-            }
-            HostPlatform::MacOs => {
-                "Clears Nix evaluation, uv, npm, pnpm, Yarn, Cargo, Go, and pip caches safely"
-            }
-        }
+        Self::platform_description(HostPlatform::current())
     }
 
     fn category(&self) -> ModuleCategory {
@@ -287,6 +277,7 @@ impl CleanerModule for DevCachesModule {
                 size_estimated: false,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
@@ -294,7 +285,7 @@ impl CleanerModule for DevCachesModule {
         Ok(ScanReport {
             module_id: self.id().to_string(),
             module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
+            module_description: Self::platform_description(ctx.platform).to_string(),
             category: self.category(),
             retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
@@ -403,7 +394,7 @@ impl CleanerModule for DevCachesModule {
                     let mut dir_freed = 0u64;
                     let mut failed_err: Option<String> = None;
                     for d in &dirs {
-                        match safe_remove_dir_contents(d) {
+                        match safe_remove_user_dir_contents(d, &ctx.scan.paths.home_dir) {
                             Ok(n) => dir_freed = dir_freed.saturating_add(n),
                             Err(err) => {
                                 failed_err = Some(err.to_string());
@@ -460,9 +451,9 @@ mod tests {
 
     fn test_scan_ctx(home: &Path, xdg_cache: PathBuf, xdg_data: PathBuf) -> ScanContext {
         let mut ctx = ScanContext::for_home(Arc::new(MockCommandRunner::new()), home.to_path_buf());
-        ctx.xdg_cache_home = xdg_cache.clone();
-        ctx.xdg_data_home = xdg_data;
-        ctx.go_cache = xdg_cache.join("go-build");
+        ctx.paths.xdg_cache_home = xdg_cache.clone();
+        ctx.paths.xdg_data_home = xdg_data;
+        ctx.paths.go_cache = xdg_cache.join("go-build");
         ctx
     }
 
@@ -620,7 +611,7 @@ mod tests {
         fs::write(&fallback_file, vec![0u8; 512]).unwrap();
 
         let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
-        scan_ctx.cargo_home = custom_cargo;
+        scan_ctx.paths.cargo_home = custom_cargo;
 
         let module = DevCachesModule::new();
         let scan = module.scan(&scan_ctx).expect("scan");
@@ -660,8 +651,8 @@ mod tests {
         fs::write(&fallback_mod, vec![0u8; 999]).unwrap();
 
         let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
-        scan_ctx.go_path = custom_gopath;
-        scan_ctx.go_cache = custom_gocache;
+        scan_ctx.paths.go_path = custom_gopath;
+        scan_ctx.paths.go_cache = custom_gocache;
 
         let module = DevCachesModule::new();
         let scan = module.scan(&scan_ctx).expect("scan");
@@ -696,7 +687,7 @@ mod tests {
         fs::write(&fallback_npm, vec![0u8; 999]).unwrap();
 
         let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
-        scan_ctx.npm_cache = Some(custom_npm);
+        scan_ctx.paths.npm_cache = Some(custom_npm);
 
         let module = DevCachesModule::new();
         let scan = module.scan(&scan_ctx).expect("scan");
@@ -725,9 +716,9 @@ mod tests {
 
         let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
         // Misconfigured NPM_CONFIG_CACHE pointing directly to $HOME
-        scan_ctx.npm_cache = Some(home.clone());
+        scan_ctx.paths.npm_cache = Some(home.clone());
         // Misconfigured GOCACHE using `..` traversal
-        scan_ctx.go_cache = home.join("../home");
+        scan_ctx.paths.go_cache = home.join("../home");
 
         let module = DevCachesModule::new();
         let scan = module.scan(&scan_ctx).expect("scan");
@@ -807,5 +798,28 @@ mod tests {
         // Homebrew graduated into dedicated `homebrew` module
         assert!(brew_file.exists());
         assert!(linux_thumb.exists());
+    }
+
+    #[test]
+    fn skips_symlinked_cache_dir_during_scan_with_warning() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        let outside = root.join("outside-data");
+        fs::create_dir_all(home.join(".cache")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), vec![0u8; 2048]).unwrap();
+        symlink(&outside, home.join(".cache/pip")).unwrap();
+
+        let scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
+        let scan = DevCachesModule::new().scan(&scan_ctx).expect("scan");
+        assert!(!scan.items.iter().any(|i| i.id == "dev_caches:pip"));
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|w| w.contains("pip") && w.contains("symlink"))
+        );
     }
 }

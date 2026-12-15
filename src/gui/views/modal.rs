@@ -4,13 +4,13 @@ use crate::gui::app::{App, Message};
 use crate::gui::theme;
 use iced::widget::{button, column, container, row, rule, space, text};
 use iced::{Alignment, Element, Fill};
-use std::collections::HashSet;
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let total_bytes = app.selected_bytes();
-    let total_items = app.selected_item_count();
-    let needs_root = app.selected_requires_root();
-    let has_caution = app.selected_has_caution();
+    let summary = app.selection.summary();
+    let total_bytes = summary.selected_bytes;
+    let total_items = summary.selected_item_count;
+    let needs_root = summary.requires_root;
+    let has_caution = summary.has_caution;
 
     let title = if app.dry_run_mode {
         "Confirm Dry-Run Preview"
@@ -19,21 +19,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
 
     let mut breakdown = column![].spacing(6);
-    for report in &app.reports {
-        let empty = HashSet::new();
-        let sel = app.selected_items.get(&report.module_id).unwrap_or(&empty);
-        let count = report.items.iter().filter(|i| sel.contains(&i.id)).count();
-        if count == 0 {
-            continue;
-        }
-        let bytes = report.selected_bytes(sel);
+    for mod_summary in app.selection.selected_module_summaries() {
         breakdown = breakdown.push(
             row![
-                text(format!("{} ({} item(s))", report.module_name, count))
-                    .size(13)
-                    .color(theme::TEXT_PRIMARY),
+                text(format!(
+                    "{} ({} item(s))",
+                    mod_summary.module_name, mod_summary.selected_count
+                ))
+                .size(13)
+                .color(theme::TEXT_PRIMARY),
                 space::horizontal(),
-                text(format!("~{}", format_bytes(bytes)))
+                text(format!("~{}", format_bytes(mod_summary.selected_bytes)))
                     .size(13)
                     .color(theme::ACCENT_BLUE),
             ]
@@ -63,9 +59,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else if needs_root {
         notices = notices.push(
             container(
-                text(HostPlatform::current().gui_privilege_modal_notice())
-                    .size(12)
-                    .color(theme::RISK_MODERATE_FG),
+                text(crate::gui::copy::privilege_modal_notice(
+                    HostPlatform::current(),
+                ))
+                .size(12)
+                .color(theme::RISK_MODERATE_FG),
             )
             .padding(10)
             .width(Fill)
@@ -80,7 +78,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     if has_caution {
-        let caution_titles = app.selected_caution_titles();
+        let caution_titles = &summary.caution_titles;
         let preview_items: Vec<&str> = caution_titles.iter().take(3).map(String::as_str).collect();
         let extra = caution_titles.len().saturating_sub(3);
         let caution_copy = if preview_items.is_empty() {

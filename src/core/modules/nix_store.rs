@@ -1,11 +1,13 @@
-use crate::core::command::{CommandSpec, HostPlatform, resolve_nix_bin};
-use crate::core::error::{CleanerError, Result};
+use crate::core::command::{CommandSpec, HostPlatform};
+use crate::core::error::Result;
 use crate::core::format::parse_human_size;
+use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
+use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::safety::safe_remove_file;
 use crate::core::sys::current_uid;
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -165,8 +167,8 @@ impl NixStoreModule {
         }
         let Some(nix_bin) = resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix",
         ) else {
             return sizes;
@@ -208,32 +210,16 @@ impl NixStoreModule {
     }
 
     fn is_multi_user_daemon_missing(ctx: &ScanContext) -> bool {
-        let daemon_dir_exists = ctx.nix_daemon_socket.parent().is_some_and(Path::is_dir);
-        let root_owned_store = fs::metadata(&ctx.nix_store_dir)
+        let daemon_dir_exists = ctx
+            .paths
+            .nix_daemon_socket
+            .parent()
+            .is_some_and(Path::is_dir);
+        let root_owned_store = fs::metadata(&ctx.paths.nix_store_dir)
             .map(|m| m.uid() == 0 && current_uid() != 0)
             .unwrap_or(false);
         (daemon_dir_exists || root_owned_store)
-            && fs::symlink_metadata(&ctx.nix_daemon_socket).is_err()
-    }
-
-    fn append_daemon_hint_if_needed(err: &CleanerError, platform: HostPlatform) -> String {
-        let msg = err.to_string();
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("daemon-socket")
-            || lower.contains("cannot connect to socket")
-            || (lower.contains("permission denied") && lower.contains("/nix/var/nix"))
-        {
-            match platform {
-                HostPlatform::Linux => format!(
-                    "{msg} Hint: multi-user Nix daemon may not be running (check: systemctl status nix-daemon.socket)."
-                ),
-                HostPlatform::MacOs => format!(
-                    "{msg} Hint: multi-user Nix daemon may not be running (check: launchctl print system/org.nixos.nix-daemon; Determinate Nix uses systems.determinate.nix-daemon)."
-                ),
-            }
-        } else {
-            msg
-        }
+            && fs::symlink_metadata(&ctx.paths.nix_daemon_socket).is_err()
     }
 
     /// Attempts to extract freed bytes from `nix-collect-garbage` or `nix store optimise` output.
@@ -296,24 +282,28 @@ impl CleanerModule for NixStoreModule {
         false
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.distro == Some(LinuxDistro::NixOs) || caps.has_nix
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
 
         let nix_gc_bin = resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix-collect-garbage",
         );
         let nix_bin = resolve_nix_bin(
             ctx.runner.as_ref(),
-            &ctx.home_dir,
-            &ctx.xdg_state_home,
+            &ctx.paths.home_dir,
+            &ctx.paths.xdg_state_home,
             "nix",
         );
         let has_nix_cli = nix_gc_bin.is_some() || nix_bin.is_some();
-        let has_nix_store = ctx.nix_store_dir.is_dir();
+        let has_nix_store = ctx.paths.nix_store_dir.is_dir();
 
         if !has_nix_cli || !has_nix_store {
             let reason = match (has_nix_cli, has_nix_store) {
@@ -349,13 +339,13 @@ impl CleanerModule for NixStoreModule {
             };
             warnings.push(format!(
                 "Multi-user Nix store detected, but nix-daemon socket ({}) is missing; ensure nix-daemon is running (e.g. {start_hint}).",
-                ctx.nix_daemon_socket.display()
+                ctx.paths.nix_daemon_socket.display()
             ));
         }
 
         let (symlinks, permission_denied_count) = Self::find_result_symlinks_for_platform(
-            &ctx.home_dir,
-            ctx.gc_root_max_depth,
+            &ctx.paths.home_dir,
+            ctx.policy.gc_root_max_depth,
             ctx.platform,
         );
         if permission_denied_count > 0 {
@@ -392,6 +382,7 @@ impl CleanerModule for NixStoreModule {
                 size_estimated: exists,
                 risk_level: RiskLevel::Moderate,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
@@ -407,6 +398,7 @@ impl CleanerModule for NixStoreModule {
                 size_estimated: true,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
@@ -422,6 +414,7 @@ impl CleanerModule for NixStoreModule {
                 size_estimated: true,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: false,
+                opt_in: Some(OptInKind::NixStoreOptimise),
                 requires_root: false,
             });
         }
@@ -557,8 +550,8 @@ impl CleanerModule for NixStoreModule {
 
         let resolved_gc_bin = resolve_nix_bin(
             ctx.scan.runner.as_ref(),
-            &ctx.scan.home_dir,
-            &ctx.scan.xdg_state_home,
+            &ctx.scan.paths.home_dir,
+            &ctx.scan.paths.xdg_state_home,
             "nix-collect-garbage",
         );
 
@@ -605,7 +598,7 @@ impl CleanerModule for NixStoreModule {
                         });
                     }
                     Err(err) => {
-                        let msg = Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
+                        let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
                         errors.push(msg.clone());
                         actions.push(CleanActionResult {
                             item_id: gc_item_id,
@@ -623,8 +616,8 @@ impl CleanerModule for NixStoreModule {
         if let Some(opt_item) = run_optimise_item {
             let nix_prog = resolve_nix_bin(
                 ctx.scan.runner.as_ref(),
-                &ctx.scan.home_dir,
-                &ctx.scan.xdg_state_home,
+                &ctx.scan.paths.home_dir,
+                &ctx.scan.paths.xdg_state_home,
                 "nix",
             )
             .unwrap_or_else(|| "nix".to_string());
@@ -665,7 +658,7 @@ impl CleanerModule for NixStoreModule {
                         });
                     }
                     Err(err) => {
-                        let msg = Self::append_daemon_hint_if_needed(&err, ctx.scan.platform);
+                        let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
                         errors.push(msg.clone());
                         actions.push(CleanActionResult {
                             item_id: opt_item.id,
@@ -777,7 +770,7 @@ mod tests {
 
         // Case 1: /nix/store exists, but no Nix CLI in PATH
         let ctx_store_only = ScanContext::for_home(Arc::new(MockCommandRunner::new()), home1);
-        fs::create_dir_all(&ctx_store_only.nix_store_dir).unwrap();
+        fs::create_dir_all(&ctx_store_only.paths.nix_store_dir).unwrap();
         let rep1 = NixStoreModule::new().scan(&ctx_store_only).expect("scan");
         assert!(!rep1.available);
         assert!(
@@ -846,7 +839,7 @@ mod tests {
         );
 
         let ctx = ScanContext::for_home(runner.clone(), home);
-        fs::create_dir_all(&ctx.nix_store_dir).unwrap();
+        fs::create_dir_all(&ctx.paths.nix_store_dir).unwrap();
 
         let module = NixStoreModule::new();
         let scan = module.scan(&ctx).expect("scan");
@@ -854,8 +847,7 @@ mod tests {
         assert!(scan.items.iter().any(|i| i.id == "nix_store:gc"));
         assert!(scan.items.iter().any(|i| i.id == "nix_store:optimise"));
 
-        let mut clean_ctx = CleanContext::new(ctx);
-        clean_ctx.optimise_store = true;
+        let clean_ctx = CleanContext::new(ctx).with_opt_in(OptInKind::NixStoreOptimise);
         let clean = module.clean(&clean_ctx, false).expect("clean");
         assert!(clean.errors.is_empty());
         assert!(clean.bytes_reclaimed >= 6 * 1024 * 1024);
@@ -884,10 +876,10 @@ mod tests {
             ),
         );
         let mut ctx = ScanContext::for_home(runner, home);
-        fs::create_dir_all(&ctx.nix_store_dir).unwrap();
+        fs::create_dir_all(&ctx.paths.nix_store_dir).unwrap();
         let socket_dir = dir.path().join("daemon-socket");
         fs::create_dir_all(&socket_dir).unwrap();
-        ctx.nix_daemon_socket = socket_dir.join("socket");
+        ctx.paths.nix_daemon_socket = socket_dir.join("socket");
 
         let module = NixStoreModule::new();
         let scan = module.scan(&ctx).expect("scan");
@@ -979,8 +971,8 @@ mod tests {
 
         let runner = Arc::new(MockCommandRunner::new().with_available("nix-collect-garbage"));
         let mut ctx = ScanContext::for_macos_home(runner, home.clone());
-        fs::create_dir_all(&ctx.nix_store_dir).unwrap();
-        ctx.gc_root_max_depth = 4;
+        fs::create_dir_all(&ctx.paths.nix_store_dir).unwrap();
+        ctx.policy.gc_root_max_depth = 4;
 
         let report = NixStoreModule::new()
             .scan(&ctx)
@@ -1018,10 +1010,10 @@ mod tests {
             ),
         );
         let mut ctx = ScanContext::for_macos_home(runner, home);
-        fs::create_dir_all(&ctx.nix_store_dir).unwrap();
+        fs::create_dir_all(&ctx.paths.nix_store_dir).unwrap();
         let socket_dir = dir.path().join("daemon-socket");
         fs::create_dir_all(&socket_dir).unwrap();
-        ctx.nix_daemon_socket = socket_dir.join("socket");
+        ctx.paths.nix_daemon_socket = socket_dir.join("socket");
 
         let module = NixStoreModule::new();
         let scan = module.scan(&ctx).expect("scan");

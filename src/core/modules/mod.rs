@@ -9,6 +9,7 @@ pub mod macos_apfs_snapshots;
 pub mod macos_app_caches;
 pub mod macos_homebrew;
 pub mod macos_xcode;
+pub mod nix_common;
 pub mod nix_store;
 pub mod opensuse_zypper;
 pub mod snapper;

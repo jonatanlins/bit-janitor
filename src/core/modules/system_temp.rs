@@ -4,10 +4,11 @@ use crate::core::format::{format_bytes, parse_human_size};
 use crate::core::safety::{
     canonical_or_normalized, measure_path_bytes, safe_remove_dir_all, safe_remove_file,
 };
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::sys::current_uid;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::fs;
@@ -31,6 +32,31 @@ pub struct SystemTempModule;
 impl SystemTempModule {
     pub fn new() -> Self {
         Self
+    }
+
+    fn platform_name(platform: HostPlatform) -> &'static str {
+        match platform {
+            HostPlatform::Linux => "System Logs & Temp Files",
+            HostPlatform::MacOs => "Temporary Files",
+        }
+    }
+
+    fn platform_short_name(platform: HostPlatform) -> &'static str {
+        match platform {
+            HostPlatform::Linux => "Logs & Temp",
+            HostPlatform::MacOs => "Temp Files",
+        }
+    }
+
+    fn platform_description(platform: HostPlatform) -> &'static str {
+        match platform {
+            HostPlatform::Linux => {
+                "Vacuums systemd journal logs above target size and removes old user-owned files from /tmp and /var/tmp"
+            }
+            HostPlatform::MacOs => {
+                "Removes stale user-owned temporary files from /tmp, /var/tmp, and $TMPDIR"
+            }
+        }
     }
 
     /// Parses `journalctl --disk-usage` output into total journal bytes.
@@ -117,6 +143,7 @@ impl SystemTempModule {
                 size_estimated: false,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
@@ -129,28 +156,15 @@ impl CleanerModule for SystemTempModule {
     }
 
     fn name(&self) -> &'static str {
-        match HostPlatform::current() {
-            HostPlatform::Linux => "System Logs & Temp Files",
-            HostPlatform::MacOs => "Temporary Files",
-        }
+        Self::platform_name(HostPlatform::current())
     }
 
     fn short_name(&self) -> &'static str {
-        match HostPlatform::current() {
-            HostPlatform::Linux => "Logs & Temp",
-            HostPlatform::MacOs => "Temp Files",
-        }
+        Self::platform_short_name(HostPlatform::current())
     }
 
     fn description(&self) -> &'static str {
-        match HostPlatform::current() {
-            HostPlatform::Linux => {
-                "Vacuums systemd journal logs above target size and removes old user-owned files from /tmp and /var/tmp"
-            }
-            HostPlatform::MacOs => {
-                "Removes stale user-owned temporary files from /tmp, /var/tmp, and $TMPDIR"
-            }
-        }
+        Self::platform_description(HostPlatform::current())
     }
 
     fn category(&self) -> ModuleCategory {
@@ -175,20 +189,20 @@ impl CleanerModule for SystemTempModule {
                 Ok(out) => {
                     let combined = format!("{}\n{}", out.stdout, out.stderr);
                     if let Some(current_bytes) = Self::parse_journal_disk_usage(&combined) {
-                        let target_bytes =
-                            parse_human_size(&ctx.journal_vacuum_size).unwrap_or(200 * 1024 * 1024);
+                        let target_bytes = parse_human_size(&ctx.policy.journal_vacuum_size)
+                            .unwrap_or(200 * 1024 * 1024);
                         let reclaimable = current_bytes.saturating_sub(target_bytes);
                         if reclaimable > 0 {
                             items.push(ScanItem {
                                 id: "system_temp:journal".to_string(),
                                 title: format!(
                                     "Systemd journal logs (vacuum to {})",
-                                    ctx.journal_vacuum_size
+                                    ctx.policy.journal_vacuum_size
                                 ),
                                 description: format!(
                                     "Currently using {}, vacuuming to {} frees ~{}",
                                     format_bytes(current_bytes),
-                                    ctx.journal_vacuum_size,
+                                    ctx.policy.journal_vacuum_size,
                                     format_bytes(reclaimable)
                                 ),
                                 path: Some("/var/log/journal".into()),
@@ -196,6 +210,7 @@ impl CleanerModule for SystemTempModule {
                                 size_estimated: true,
                                 risk_level: RiskLevel::Safe,
                                 selected_by_default: true,
+                                opt_in: None,
                                 requires_root: true,
                             });
                         }
@@ -208,15 +223,15 @@ impl CleanerModule for SystemTempModule {
         }
 
         let uid = current_uid();
-        let cutoff = ctx.now - Duration::days(ctx.tmp_min_age_days as i64);
-        for tmp_dir in &ctx.tmp_dirs {
+        let cutoff = ctx.now - Duration::days(ctx.policy.tmp_min_age_days as i64);
+        for tmp_dir in &ctx.paths.tmp_dirs {
             Self::scan_tmp_dir(tmp_dir, uid, ctx.now, cutoff, &mut items, &mut warnings);
         }
 
         Ok(ScanReport {
             module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
+            module_name: Self::platform_name(ctx.platform).to_string(),
+            module_description: Self::platform_description(ctx.platform).to_string(),
             category: self.category(),
             retention_mode: self.retention_mode(),
             risk_level: self.risk_level(),
@@ -230,10 +245,7 @@ impl CleanerModule for SystemTempModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {
@@ -241,111 +253,57 @@ impl CleanerModule for SystemTempModule {
             }
 
             if item.id == "system_temp:journal" {
-                let vacuum_arg = format!("--vacuum-size={}", ctx.scan.journal_vacuum_size);
+                let vacuum_arg = format!("--vacuum-size={}", ctx.scan.policy.journal_vacuum_size);
                 let spec = CommandSpec::new("journalctl", [vacuum_arg.as_str()], true);
                 let cmd_display = spec.display_command();
-                let backend = ctx.scan.runner.privilege_backend_label();
-
-                if dry_run {
-                    logs.push(format!(
-                        "[dry-run] Would execute ({backend}): {cmd_display}"
-                    ));
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                    actions.push(CleanActionResult {
+                let backend = session.privilege_backend();
+                session.submit_privileged(
+                    item.id.clone(),
+                    item.title.clone(),
+                    vec![spec],
+                    vec![PendingAction {
                         item_id: item.id.clone(),
                         description: item.title.clone(),
                         bytes_reclaimed: item.size_bytes,
                         bytes_estimated: true,
-                        command: Some(cmd_display),
-                        status: ActionStatus::DryRun,
-                    });
-                } else if let Some(queue) = &ctx.privileged_queue {
-                    let mut q = queue.lock().expect("lock privileged queue");
-                    q.push(PrivilegedTask {
-                        module_id: self.id().to_string(),
-                        item_id: item.id.clone(),
-                        item_ids: vec![item.id.clone()],
-                        description: item.title.clone(),
-                        estimated_bytes: item.size_bytes,
-                        commands: vec![spec],
-                    });
-                    logs.push(format!(
+                    }],
+                    Some(format!(
                         "Queued privileged journal vacuum ({cmd_display}) for single {backend} batch"
-                    ));
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_display),
-                        status: ActionStatus::Skipped,
-                    });
-                } else {
-                    match ctx.scan.runner.run_privileged_batch(&[spec]) {
-                        Ok(_) => {
-                            logs.push(format!("Executed ({backend}): {cmd_display}"));
-                            bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: item.size_bytes,
-                                bytes_estimated: true,
-                                command: Some(cmd_display),
-                                status: ActionStatus::Cleaned,
-                            });
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            errors.push(msg.clone());
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: 0,
-                                bytes_estimated: true,
-                                command: Some(cmd_display),
-                                status: ActionStatus::Failed(msg),
-                            });
-                        }
-                    }
-                }
+                    )),
+                );
             } else if item.id.starts_with("system_temp:tmp:")
                 && let Some(path) = &item.path
             {
-                let parent_allowed = path.parent().is_some_and(|p| {
-                    let canon_p = canonical_or_normalized(p);
-                    ctx.scan
-                        .tmp_dirs
-                        .iter()
-                        .any(|allowed| allowed == p || canonical_or_normalized(allowed) == canon_p)
-                });
-                if !parent_allowed {
-                    let msg = format!(
-                        "Refusing to remove tmp item outside configured tmp_dirs: {}",
-                        path.display()
-                    );
-                    errors.push(msg.clone());
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: 0,
-                        bytes_estimated: false,
-                        command: None,
-                        status: ActionStatus::Failed(msg),
+                let parent_allowed =
+                    path.parent().is_some_and(|p| {
+                        let canon_p = canonical_or_normalized(p);
+                        ctx.scan.paths.tmp_dirs.iter().any(|allowed| {
+                            allowed == p || canonical_or_normalized(allowed) == canon_p
+                        })
                     });
+                if !parent_allowed {
+                    session.record_failed(
+                        item.id.clone(),
+                        item.title.clone(),
+                        false,
+                        None,
+                        format!(
+                            "Refusing to remove tmp item outside configured tmp_dirs: {}",
+                            path.display()
+                        ),
+                    );
                     continue;
                 }
 
                 if dry_run {
-                    logs.push(format!("[dry-run] Would remove {}", path.display()));
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: false,
-                        command: Some(format!("rm -rf {}", path.display())),
-                        status: ActionStatus::DryRun,
-                    });
+                    session.record_dry_run(
+                        item.id.clone(),
+                        item.title.clone(),
+                        item.size_bytes,
+                        false,
+                        Some(format!("rm -rf {}", path.display())),
+                        format!("[dry-run] Would remove {}", path.display()),
+                    );
                 } else {
                     let res = match fs::symlink_metadata(path) {
                         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
@@ -356,44 +314,27 @@ impl CleanerModule for SystemTempModule {
                     };
 
                     match res {
-                        Ok(()) => {
-                            logs.push(format!("Removed stale temp item: {}", path.display()));
-                            bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: item.size_bytes,
-                                bytes_estimated: false,
-                                command: Some(format!("rm -rf {}", path.display())),
-                                status: ActionStatus::Cleaned,
-                            });
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            errors.push(msg.clone());
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: 0,
-                                bytes_estimated: false,
-                                command: Some(format!("rm -rf {}", path.display())),
-                                status: ActionStatus::Failed(msg),
-                            });
-                        }
+                        Ok(()) => session.record_cleaned(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            false,
+                            Some(format!("rm -rf {}", path.display())),
+                            format!("Removed stale temp item: {}", path.display()),
+                        ),
+                        Err(err) => session.record_failed(
+                            item.id.clone(),
+                            item.title.clone(),
+                            false,
+                            Some(format!("rm -rf {}", path.display())),
+                            err.to_string(),
+                        ),
                     }
                 }
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -456,11 +397,13 @@ mod tests {
 
         let runner = Arc::new(MockCommandRunner::new());
         let mut ctx = ScanContext::for_macos_home(runner.clone(), home);
-        ctx.tmp_dirs = vec![tmpdir];
+        ctx.paths.tmp_dirs = vec![tmpdir];
 
         let module = SystemTempModule::new();
         let scan = module.scan(&ctx).expect("scan");
         assert!(scan.available);
+        assert_eq!(scan.module_name, "Temporary Files");
+        assert!(scan.module_description.contains("$TMPDIR"));
         assert!(!scan.requires_root);
         assert!(scan.warnings.is_empty());
         assert_eq!(scan.items.len(), 1);

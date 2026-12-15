@@ -1,13 +1,14 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::{CleanerError, Result};
+use crate::core::error::Result;
 use crate::core::format::parse_human_size;
+use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::safety::{
-    assert_safe_direct_delete, assert_safe_user_clean_dir, measure_path_bytes, safe_remove_dir_all,
-    safe_remove_file,
+    DirInspectOutcome, inspect_user_clean_dir, safe_remove_dir_contents_filtered,
 };
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RetentionMode, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RetentionMode, RiskLevel,
+    ScanContext, ScanItem, ScanReport,
 };
 use std::fs;
 use std::path::Path;
@@ -81,7 +82,7 @@ impl ArchPacmanModule {
     }
 
     fn effective_keep(ctx: &ScanContext, warnings: &mut Option<&mut Vec<String>>) -> usize {
-        let raw = ctx.retention.keep_generations.unwrap_or(3);
+        let raw = ctx.policy.retention.keep_generations.unwrap_or(3);
         if raw == 0 {
             if let Some(w) = warnings.as_deref_mut() {
                 w.push(
@@ -156,103 +157,18 @@ impl ArchPacmanModule {
         home_dir: &Path,
         warnings: &mut Vec<String>,
     ) -> Option<u64> {
-        let meta = match fs::symlink_metadata(dir) {
-            Ok(m) => m,
-            Err(_) => return None,
-        };
-        if meta.file_type().is_symlink() {
-            warnings.push(format!(
-                "Skipping AUR cache {} because it is a symlink",
-                dir.display()
-            ));
-            return None;
-        }
-        if !meta.is_dir() {
-            return None;
-        }
-        if let Err(err) = assert_safe_user_clean_dir(dir, home_dir) {
-            warnings.push(format!(
-                "Skipped unsafe AUR cache path {}: {err}",
-                dir.display()
-            ));
-            return None;
-        }
-
-        let entries = match fs::read_dir(dir) {
-            Ok(rd) => rd,
-            Err(err) => {
-                warnings.push(format!("Cannot inspect {}: {err}", dir.display()));
-                return None;
+        match inspect_user_clean_dir(dir, home_dir, "AUR cache", |n| n == preserved_file) {
+            DirInspectOutcome::Safe(info) => (info.bytes > 0).then_some(info.bytes),
+            DirInspectOutcome::Warning(w) => {
+                warnings.push(w);
+                None
             }
-        };
-
-        let mut total = 0u64;
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            if entry.file_name().to_string_lossy() == preserved_file {
-                continue;
-            }
-            total = total.saturating_add(measure_path_bytes(&entry.path()));
+            DirInspectOutcome::Missing => None,
         }
-
-        (total > 0).then_some(total)
     }
 
     fn clean_aur_cache(dir: &Path, preserved_file: &str, home_dir: &Path) -> Result<u64> {
-        let meta = fs::symlink_metadata(dir).map_err(|e| CleanerError::io(dir, e))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CleanerError::UnsafePath {
-                path: dir.to_path_buf(),
-                reason: "refusing to clean AUR cache through a symlink or non-directory"
-                    .to_string(),
-            });
-        }
-        assert_safe_user_clean_dir(dir, home_dir)?;
-
-        let mut freed = 0u64;
-        for entry_res in fs::read_dir(dir).map_err(|e| CleanerError::io(dir, e))? {
-            let entry = entry_res.map_err(|e| CleanerError::io(dir, e))?;
-            if entry.file_name().to_string_lossy() == preserved_file {
-                continue;
-            }
-            let child = entry.path();
-            assert_safe_direct_delete(&child)?;
-            let child_bytes = measure_path_bytes(&child);
-            let child_meta =
-                fs::symlink_metadata(&child).map_err(|e| CleanerError::io(&child, e))?;
-            if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
-                safe_remove_dir_all(&child)?;
-            } else {
-                safe_remove_file(&child)?;
-            }
-            freed = freed.saturating_add(child_bytes);
-        }
-        Ok(freed)
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        let requires_root = items.iter().any(|i| i.requires_root);
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root,
-            available,
-            unavailable_reason,
-            items,
-            warnings,
-        }
+        safe_remove_dir_contents_filtered(dir, Some(home_dir), |n| n == preserved_file)
     }
 }
 
@@ -289,28 +205,31 @@ impl CleanerModule for ArchPacmanModule {
         true
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::Linux
+            && (caps.distro == Some(LinuxDistro::Arch) || caps.has_pacman)
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::Linux {
-            return Ok(self.scan_report(
-                false,
-                Some("Arch Linux Pacman / AUR is only supported on Linux".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Arch Linux Pacman / AUR is only supported on Linux",
                 Vec::new(),
             ));
         }
 
         let has_pacman = ctx.runner.command_exists("pacman");
         let has_paccache = ctx.runner.command_exists("paccache");
-        let yay_dir = ctx.xdg_cache_home.join("yay");
-        let paru_dir = ctx.xdg_cache_home.join("paru");
+        let yay_dir = ctx.paths.xdg_cache_home.join("yay");
+        let paru_dir = ctx.paths.xdg_cache_home.join("paru");
         let has_yay_dir = fs::symlink_metadata(&yay_dir).is_ok();
         let has_paru_dir = fs::symlink_metadata(&paru_dir).is_ok();
 
         if !has_pacman && !has_paccache && !has_yay_dir && !has_paru_dir {
-            return Ok(self.scan_report(
-                false,
-                Some("Neither Pacman nor yay/paru caches were found on this host".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Neither Pacman nor yay/paru caches were found on this host",
                 Vec::new(),
             ));
         }
@@ -336,13 +255,14 @@ impl CleanerModule for ArchPacmanModule {
                                 ),
                                 description: format!(
                                     "Runs `paccache -r -k {keep}` on {}",
-                                    ctx.pacman_cache_dir.display()
+                                    ctx.paths.pacman_cache_dir.display()
                                 ),
-                                path: Some(ctx.pacman_cache_dir.clone()),
+                                path: Some(ctx.paths.pacman_cache_dir.clone()),
                                 size_bytes: bytes,
                                 size_estimated: true,
                                 risk_level: RiskLevel::Safe,
                                 selected_by_default: true,
+                                opt_in: None,
                                 requires_root: true,
                             });
                         }
@@ -366,11 +286,12 @@ impl CleanerModule for ArchPacmanModule {
                         title: format!("Prune uninstalled Pacman packages ({count} pkg(s))"),
                         description: "Runs `paccache -r -u -k 0` for packages no longer installed"
                             .to_string(),
-                        path: Some(ctx.pacman_cache_dir.clone()),
+                        path: Some(ctx.paths.pacman_cache_dir.clone()),
                         size_bytes: bytes,
                         size_estimated: true,
                         risk_level: RiskLevel::Safe,
                         selected_by_default: true,
+                        opt_in: None,
                         requires_root: true,
                     });
                 }
@@ -407,6 +328,7 @@ impl CleanerModule for ArchPacmanModule {
                     size_estimated: true,
                     risk_level: RiskLevel::Caution,
                     selected_by_default: false,
+                    opt_in: Some(OptInKind::PacmanOrphans),
                     requires_root: true,
                 });
             }
@@ -427,7 +349,7 @@ impl CleanerModule for ArchPacmanModule {
             ),
         ] {
             if let Some(bytes) =
-                Self::inspect_aur_cache(dir, preserved, &ctx.home_dir, &mut warnings)
+                Self::inspect_aur_cache(dir, preserved, &ctx.paths.home_dir, &mut warnings)
             {
                 items.push(ScanItem {
                     id: id.to_string(),
@@ -441,37 +363,26 @@ impl CleanerModule for ArchPacmanModule {
                     size_estimated: false,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: false,
                 });
             }
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         let keep = Self::effective_keep(&ctx.scan, &mut None);
         let keep_str = keep.to_string();
-        let backend = ctx.scan.runner.privilege_backend_label();
-        let mut local_tasks: Vec<PrivilegedTask> = Vec::new();
+        let backend = session.privilege_backend();
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {
@@ -481,48 +392,37 @@ impl CleanerModule for ArchPacmanModule {
             match item.id.as_str() {
                 "arch_pacman:aur_yay" | "arch_pacman:aur_paru" => {
                     let (dir, preserved) = if item.id == "arch_pacman:aur_yay" {
-                        (ctx.scan.xdg_cache_home.join("yay"), "vcs.json")
+                        (ctx.scan.paths.xdg_cache_home.join("yay"), "vcs.json")
                     } else {
-                        (ctx.scan.xdg_cache_home.join("paru"), "devel.toml")
+                        (ctx.scan.paths.xdg_cache_home.join("paru"), "devel.toml")
                     };
                     let cmd_note = format!("clear {} (preserving {preserved})", dir.display());
                     if dry_run {
-                        logs.push(format!("[dry-run] Would {cmd_note}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: false,
-                            command: Some(cmd_note),
-                            status: ActionStatus::DryRun,
-                        });
+                        session.record_dry_run(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            false,
+                            Some(cmd_note.clone()),
+                            format!("[dry-run] Would {cmd_note}"),
+                        );
                     } else {
-                        match Self::clean_aur_cache(&dir, preserved, &ctx.scan.home_dir) {
-                            Ok(freed) => {
-                                logs.push(format!("Cleared: {}", dir.display()));
-                                bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: freed,
-                                    bytes_estimated: false,
-                                    command: Some(cmd_note),
-                                    status: ActionStatus::Cleaned,
-                                });
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                errors.push(msg.clone());
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: 0,
-                                    bytes_estimated: false,
-                                    command: Some(cmd_note),
-                                    status: ActionStatus::Failed(msg),
-                                });
-                            }
+                        match Self::clean_aur_cache(&dir, preserved, &ctx.scan.paths.home_dir) {
+                            Ok(freed) => session.record_cleaned(
+                                item.id.clone(),
+                                item.title.clone(),
+                                freed,
+                                false,
+                                Some(cmd_note),
+                                format!("Cleared: {}", dir.display()),
+                            ),
+                            Err(err) => session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                false,
+                                Some(cmd_note),
+                                err.to_string(),
+                            ),
                         }
                     }
                 }
@@ -549,123 +449,26 @@ impl CleanerModule for ArchPacmanModule {
                     };
 
                     let cmd_display = spec.display_command();
-                    if dry_run {
-                        logs.push(format!(
-                            "[dry-run] Would execute ({backend}): {cmd_display}"
-                        ));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
+                    session.submit_privileged(
+                        item.id.clone(),
+                        item.title.clone(),
+                        vec![spec],
+                        vec![PendingAction {
                             item_id: item.id.clone(),
                             description: item.title.clone(),
                             bytes_reclaimed: item.size_bytes,
                             bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::DryRun,
-                        });
-                    } else {
-                        let task = PrivilegedTask {
-                            module_id: self.id().to_string(),
-                            item_id: item.id.clone(),
-                            item_ids: vec![item.id.clone()],
-                            description: item.title.clone(),
-                            estimated_bytes: item.size_bytes,
-                            commands: vec![spec],
-                        };
-                        if let Some(queue) = &ctx.privileged_queue {
-                            let mut q = queue.lock().expect("lock privileged queue");
-                            q.push(task);
-                            logs.push(format!(
-                                "Queued privileged Arch task ({cmd_display}) for single {backend} batch"
-                            ));
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: item.size_bytes,
-                                bytes_estimated: true,
-                                command: Some(cmd_display),
-                                status: ActionStatus::Skipped,
-                            });
-                        } else {
-                            local_tasks.push(task);
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: item.size_bytes,
-                                bytes_estimated: true,
-                                command: Some(cmd_display),
-                                status: ActionStatus::Skipped,
-                            });
-                        }
-                    }
+                        }],
+                        Some(format!(
+                            "Queued privileged Arch task ({cmd_display}) for single {backend} batch"
+                        )),
+                    );
                 }
                 _ => {}
             }
         }
 
-        if !dry_run && !local_tasks.is_empty() {
-            match ctx.scan.runner.run_privileged_tasks(&local_tasks) {
-                Ok(outcomes) => {
-                    for (idx, task) in local_tasks.iter().enumerate() {
-                        let cmd_display = task
-                            .commands
-                            .iter()
-                            .map(CommandSpec::display_command)
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let outcome = outcomes.get(idx);
-                        if outcome.is_some_and(|o| o.success()) {
-                            logs.push(format!("Executed ({backend}): {cmd_display}"));
-                            for action in &mut actions {
-                                if action.item_id == task.item_id {
-                                    action.status = ActionStatus::Cleaned;
-                                    bytes_reclaimed =
-                                        bytes_reclaimed.saturating_add(action.bytes_reclaimed);
-                                }
-                            }
-                        } else {
-                            let msg = match outcome {
-                                Some(o) if !o.output.trim().is_empty() => format!(
-                                    "command `{cmd_display}` failed (exit {}): {}",
-                                    o.exit_code,
-                                    o.output.trim()
-                                ),
-                                Some(o) => {
-                                    format!("command `{cmd_display}` failed (exit {})", o.exit_code)
-                                }
-                                None => format!("missing outcome for `{cmd_display}`"),
-                            };
-                            errors.push(msg.clone());
-                            for action in &mut actions {
-                                if action.item_id == task.item_id {
-                                    action.status = ActionStatus::Failed(msg.clone());
-                                    action.bytes_reclaimed = 0;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    errors.push(msg.clone());
-                    for action in &mut actions {
-                        if action.status == ActionStatus::Skipped {
-                            action.status = ActionStatus::Failed(msg.clone());
-                            action.bytes_reclaimed = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -741,7 +544,7 @@ Installed Size  : 512.00 KiB
         );
 
         let mut ctx = ScanContext::for_home(runner.clone(), home);
-        ctx.retention = RetentionPolicy {
+        ctx.policy.retention = RetentionPolicy {
             keep_generations: Some(0),
             older_than_days: None,
         };
@@ -807,7 +610,7 @@ Installed Size  : 512.00 KiB
         );
 
         let mut ctx = ScanContext::for_home(runner.clone(), home);
-        ctx.retention = RetentionPolicy {
+        ctx.policy.retention = RetentionPolicy {
             keep_generations: Some(2),
             older_than_days: None,
         };
@@ -843,8 +646,7 @@ Installed Size  : 512.00 KiB
         assert_eq!(batches[0][0].args, vec!["-r", "-k", "2"]);
 
         // Opt-in orphans clean
-        let mut optin_ctx = CleanContext::new(ctx);
-        optin_ctx.include_orphans = true;
+        let optin_ctx = CleanContext::new(ctx).with_opt_in(OptInKind::PacmanOrphans);
         let clean_optin = module.clean(&optin_ctx, false).expect("optin clean");
         assert!(clean_optin.errors.is_empty());
         let batches2 = runner.recorded_privileged_batches();

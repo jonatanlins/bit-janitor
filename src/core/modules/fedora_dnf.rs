@@ -1,13 +1,13 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
-use crate::core::safety::measure_path_bytes;
+use crate::core::platform::{HostCapabilities, LinuxDistro};
+use crate::core::safety::measure_cache_dir;
+use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    PrivilegedTask, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
+    ScanItem, ScanReport,
 };
 use serde::Deserialize;
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
 struct DnfBins {
@@ -121,21 +121,6 @@ impl FedoraDnfModule {
         Ok(parsed.deployments)
     }
 
-    fn measure_cache_dir(dir: &Path, warnings: &mut Vec<String>) -> u64 {
-        match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                warnings.push(format!(
-                    "Skipping cache directory {} because it is a symlink",
-                    dir.display()
-                ));
-                0
-            }
-            Ok(meta) if meta.is_dir() => measure_path_bytes(dir),
-            Ok(_) => 0,
-            Err(_) => 0,
-        }
-    }
-
     fn format_pkg_sample(pkgs: &[(String, u64)]) -> String {
         const MAX_SHOWN: usize = 5;
         let shown: Vec<&str> = pkgs
@@ -147,28 +132,6 @@ impl FedoraDnfModule {
             format!("{} (+{} more)", shown.join(", "), pkgs.len() - MAX_SHOWN)
         } else {
             shown.join(", ")
-        }
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: available && !items.is_empty(),
-            available,
-            unavailable_reason,
-            items,
-            warnings,
         }
     }
 }
@@ -202,12 +165,16 @@ impl CleanerModule for FedoraDnfModule {
         true
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::Linux
+            && (caps.distro == Some(LinuxDistro::Fedora) || caps.has_dnf || caps.has_rpm_ostree)
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::Linux {
-            return Ok(self.scan_report(
-                false,
-                Some("Fedora DNF / rpm-ostree is only supported on Linux".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Fedora DNF / rpm-ostree is only supported on Linux",
                 Vec::new(),
             ));
         }
@@ -232,7 +199,7 @@ impl CleanerModule for FedoraDnfModule {
                     }
                 }
                 Ok(out) => {
-                    if ctx.capabilities.is_ostree || ctx.ostree_booted_path.exists() {
+                    if ctx.capabilities.is_ostree || ctx.paths.ostree_booted_path.exists() {
                         ostree_active = true;
                         let msg = out.stderr.trim();
                         if !msg.is_empty() {
@@ -241,13 +208,13 @@ impl CleanerModule for FedoraDnfModule {
                     }
                 }
                 Err(err) => {
-                    if ctx.capabilities.is_ostree || ctx.ostree_booted_path.exists() {
+                    if ctx.capabilities.is_ostree || ctx.paths.ostree_booted_path.exists() {
                         ostree_active = true;
                         warnings.push(format!("Could not run rpm-ostree status: {err}"));
                     }
                 }
             }
-        } else if ctx.capabilities.is_ostree || ctx.ostree_booted_path.exists() {
+        } else if ctx.capabilities.is_ostree || ctx.paths.ostree_booted_path.exists() {
             ostree_active = true;
             warnings.push(
                 "Detected OSTree-booted host, but `rpm-ostree` binary was not found in PATH"
@@ -256,10 +223,9 @@ impl CleanerModule for FedoraDnfModule {
         }
 
         if !dnf_bins.any() && !ostree_active {
-            return Ok(self.scan_report(
-                false,
-                Some("Neither DNF (dnf/dnf4/dnf5) nor rpm-ostree is installed".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Neither DNF (dnf/dnf4/dnf5) nor rpm-ostree is installed",
                 warnings,
             ));
         }
@@ -267,26 +233,27 @@ impl CleanerModule for FedoraDnfModule {
         let mut items = Vec::new();
 
         if dnf_bins.dnf5.is_some() {
-            let bytes = Self::measure_cache_dir(&ctx.dnf5_cache_dir, &mut warnings);
+            let bytes = measure_cache_dir(&ctx.paths.dnf5_cache_dir, &mut warnings);
             if bytes > 0 {
                 items.push(ScanItem {
                     id: "fedora_dnf:cache_dnf5".to_string(),
                     title: "DNF5 package & metadata cache".to_string(),
                     description: format!(
                         "Cached metadata and RPMs in {} (cleaned via clean all)",
-                        ctx.dnf5_cache_dir.display()
+                        ctx.paths.dnf5_cache_dir.display()
                     ),
-                    path: Some(ctx.dnf5_cache_dir.clone()),
+                    path: Some(ctx.paths.dnf5_cache_dir.clone()),
                     size_bytes: bytes,
                     size_estimated: false,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: true,
                 });
             }
         }
 
-        let dnf4_bytes = Self::measure_cache_dir(&ctx.dnf4_cache_dir, &mut warnings);
+        let dnf4_bytes = measure_cache_dir(&ctx.paths.dnf4_cache_dir, &mut warnings);
         if dnf4_bytes > 0 {
             if dnf_bins.dnf4.is_some() {
                 items.push(ScanItem {
@@ -294,19 +261,20 @@ impl CleanerModule for FedoraDnfModule {
                     title: "DNF4 package & metadata cache".to_string(),
                     description: format!(
                         "Cached metadata and RPMs in {} (cleaned via clean all)",
-                        ctx.dnf4_cache_dir.display()
+                        ctx.paths.dnf4_cache_dir.display()
                     ),
-                    path: Some(ctx.dnf4_cache_dir.clone()),
+                    path: Some(ctx.paths.dnf4_cache_dir.clone()),
                     size_bytes: dnf4_bytes,
                     size_estimated: false,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: true,
                 });
             } else if dnf_bins.dnf5.is_some() {
                 warnings.push(format!(
                     "Legacy DNF4 cache at {} occupies {} bytes, but `dnf4` is not installed to clean it safely",
-                    ctx.dnf4_cache_dir.display(),
+                    ctx.paths.dnf4_cache_dir.display(),
                     dnf4_bytes
                 ));
             }
@@ -344,6 +312,7 @@ impl CleanerModule for FedoraDnfModule {
                             size_estimated: true,
                             risk_level: RiskLevel::Caution,
                             selected_by_default: false,
+                            opt_in: Some(OptInKind::DnfAutoremove),
                             requires_root: true,
                         });
                     }
@@ -363,20 +332,21 @@ impl CleanerModule for FedoraDnfModule {
         }
 
         if ostree_active && has_rpm_ostree_bin {
-            let meta_bytes = Self::measure_cache_dir(&ctx.rpm_ostree_cache_dir, &mut warnings);
+            let meta_bytes = measure_cache_dir(&ctx.paths.rpm_ostree_cache_dir, &mut warnings);
             if meta_bytes > 0 {
                 items.push(ScanItem {
                     id: "fedora_dnf:ostree_metadata".to_string(),
                     title: "rpm-ostree base & repomd cache".to_string(),
                     description: format!(
                         "Clears OSTree repo metadata and base cache in {} (`rpm-ostree cleanup --base --repomd`)",
-                        ctx.rpm_ostree_cache_dir.display()
+                        ctx.paths.rpm_ostree_cache_dir.display()
                     ),
-                    path: Some(ctx.rpm_ostree_cache_dir.clone()),
+                    path: Some(ctx.paths.rpm_ostree_cache_dir.clone()),
                     size_bytes: meta_bytes,
                     size_estimated: true,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: true,
                 });
             }
@@ -410,36 +380,25 @@ impl CleanerModule for FedoraDnfModule {
                     size_estimated: true,
                     risk_level: RiskLevel::Caution,
                     selected_by_default: false,
+                    opt_in: Some(OptInKind::OstreeRollback),
                     requires_root: true,
                 });
             }
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         let dnf_bins = Self::detect_dnf_bins(&ctx.scan);
-        let backend = ctx.scan.runner.privilege_backend_label();
-        let mut local_tasks: Vec<PrivilegedTask> = Vec::new();
+        let backend = session.privilege_backend();
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {
@@ -475,120 +434,23 @@ impl CleanerModule for FedoraDnfModule {
             };
 
             let cmd_display = spec.display_command();
-            if dry_run {
-                logs.push(format!(
-                    "[dry-run] Would execute ({backend}): {cmd_display}"
-                ));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                actions.push(CleanActionResult {
+            session.submit_privileged(
+                item.id.clone(),
+                item.title.clone(),
+                vec![spec],
+                vec![PendingAction {
                     item_id: item.id.clone(),
                     description: item.title.clone(),
                     bytes_reclaimed: item.size_bytes,
                     bytes_estimated: item.size_estimated,
-                    command: Some(cmd_display),
-                    status: ActionStatus::DryRun,
-                });
-            } else {
-                let task = PrivilegedTask {
-                    module_id: self.id().to_string(),
-                    item_id: item.id.clone(),
-                    item_ids: vec![item.id.clone()],
-                    description: item.title.clone(),
-                    estimated_bytes: item.size_bytes,
-                    commands: vec![spec],
-                };
-                if let Some(queue) = &ctx.privileged_queue {
-                    let mut q = queue.lock().expect("lock privileged queue");
-                    q.push(task);
-                    logs.push(format!(
-                        "Queued privileged Fedora task ({cmd_display}) for single {backend} batch"
-                    ));
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: item.size_estimated,
-                        command: Some(cmd_display),
-                        status: ActionStatus::Skipped,
-                    });
-                } else {
-                    local_tasks.push(task);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: item.size_estimated,
-                        command: Some(cmd_display),
-                        status: ActionStatus::Skipped,
-                    });
-                }
-            }
+                }],
+                Some(format!(
+                    "Queued privileged Fedora task ({cmd_display}) for single {backend} batch"
+                )),
+            );
         }
 
-        if !dry_run && !local_tasks.is_empty() {
-            match ctx.scan.runner.run_privileged_tasks(&local_tasks) {
-                Ok(outcomes) => {
-                    for (idx, task) in local_tasks.iter().enumerate() {
-                        let cmd_display = task
-                            .commands
-                            .iter()
-                            .map(CommandSpec::display_command)
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        let outcome = outcomes.get(idx);
-                        if outcome.is_some_and(|o| o.success()) {
-                            logs.push(format!("Executed ({backend}): {cmd_display}"));
-                            for action in &mut actions {
-                                if action.item_id == task.item_id {
-                                    action.status = ActionStatus::Cleaned;
-                                    bytes_reclaimed =
-                                        bytes_reclaimed.saturating_add(action.bytes_reclaimed);
-                                }
-                            }
-                        } else {
-                            let msg = match outcome {
-                                Some(o) if !o.output.trim().is_empty() => format!(
-                                    "command `{cmd_display}` failed (exit {}): {}",
-                                    o.exit_code,
-                                    o.output.trim()
-                                ),
-                                Some(o) => {
-                                    format!("command `{cmd_display}` failed (exit {})", o.exit_code)
-                                }
-                                None => format!("missing outcome for `{cmd_display}`"),
-                            };
-                            errors.push(msg.clone());
-                            for action in &mut actions {
-                                if action.item_id == task.item_id {
-                                    action.status = ActionStatus::Failed(msg.clone());
-                                    action.bytes_reclaimed = 0;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    errors.push(msg.clone());
-                    for action in &mut actions {
-                        if action.status == ActionStatus::Skipped {
-                            action.status = ActionStatus::Failed(msg.clone());
-                            action.bytes_reclaimed = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -596,6 +458,7 @@ impl CleanerModule for FedoraDnfModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -676,8 +539,7 @@ mod tests {
         assert_eq!(batches[0][0].args, vec!["clean", "all"]);
 
         // Opt-in autoremove batches `dnf autoremove -y`
-        let mut optin_clean = CleanContext::new(ctx);
-        optin_clean.include_autoremove = true;
+        let optin_clean = CleanContext::new(ctx).with_opt_in(OptInKind::DnfAutoremove);
         let live_opt = module.clean(&optin_clean, false).expect("optin live");
         assert!(live_opt.errors.is_empty());
         let batches2 = runner.recorded_privileged_batches();
@@ -775,8 +637,7 @@ mod tests {
         assert_eq!(rb_item.risk_level, RiskLevel::Caution);
         assert!(!rb_item.selected_by_default);
 
-        let mut clean_ctx = CleanContext::new(ctx_rb);
-        clean_ctx.include_ostree_rollback = true;
+        let clean_ctx = CleanContext::new(ctx_rb).with_opt_in(OptInKind::OstreeRollback);
         let live = module.clean(&clean_ctx, false).expect("clean");
         assert!(live.errors.is_empty());
         let batches = runner_rb.recorded_privileged_batches();

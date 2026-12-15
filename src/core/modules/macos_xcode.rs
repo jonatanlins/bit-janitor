@@ -1,12 +1,13 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
+use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
-    assert_safe_user_clean_dir, canonical_or_normalized, measure_path_bytes,
-    safe_remove_dir_contents,
+    DirInspectOutcome, canonical_or_normalized, inspect_user_clean_dir, measure_path_bytes,
+    safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -61,48 +62,14 @@ impl XcodeModule {
         label: &str,
         warnings: &mut Vec<String>,
     ) -> Option<u64> {
-        match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                warnings.push(format!(
-                    "Skipping Xcode {label} directory {} because it is a symlink",
-                    dir.display()
-                ));
+        let label = format!("Xcode {label}");
+        match inspect_user_clean_dir(dir, home_dir, &label, |_| false) {
+            DirInspectOutcome::Safe(info) => Some(info.bytes),
+            DirInspectOutcome::Warning(w) => {
+                warnings.push(w);
                 None
             }
-            Ok(meta) if meta.is_dir() => {
-                if let Err(err) = assert_safe_user_clean_dir(dir, home_dir) {
-                    warnings.push(format!(
-                        "Skipped unsafe Xcode {label} directory {}: {err}",
-                        dir.display()
-                    ));
-                    None
-                } else {
-                    Some(measure_path_bytes(dir))
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn scan_report(
-        &self,
-        available: bool,
-        unavailable_reason: Option<String>,
-        items: Vec<ScanItem>,
-        warnings: Vec<String>,
-    ) -> ScanReport {
-        ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: false,
-            available,
-            unavailable_reason,
-            items,
-            warnings,
+            DirInspectOutcome::Missing => None,
         }
     }
 }
@@ -136,18 +103,21 @@ impl CleanerModule for XcodeModule {
         false
     }
 
+    fn is_relevant(&self, caps: &HostCapabilities) -> bool {
+        caps.platform == HostPlatform::MacOs && caps.has_xcode
+    }
+
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         if ctx.platform != HostPlatform::MacOs {
-            return Ok(self.scan_report(
-                false,
-                Some("Xcode cleaner is only available on macOS".to_string()),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Xcode cleaner is only available on macOS",
                 Vec::new(),
             ));
         }
 
         let mut warnings = Vec::new();
-        let xcode_root = ctx.home_dir.join("Library/Developer/Xcode");
+        let xcode_root = ctx.paths.home_dir.join("Library/Developer/Xcode");
         let xcode_root_exists = match fs::symlink_metadata(&xcode_root) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 warnings.push(format!(
@@ -209,13 +179,9 @@ impl CleanerModule for XcodeModule {
         }
 
         if !xcode_root_exists && !simctl_available {
-            return Ok(self.scan_report(
-                false,
-                Some(
-                    "Xcode is not installed (~/Library/Developer/Xcode and simctl unavailable)"
-                        .to_string(),
-                ),
-                Vec::new(),
+            return Ok(ScanReport::unavailable(
+                self,
+                "Xcode is not installed (~/Library/Developer/Xcode and simctl unavailable)",
                 warnings,
             ));
         }
@@ -224,9 +190,12 @@ impl CleanerModule for XcodeModule {
 
         if xcode_root_exists {
             let derived = xcode_root.join("DerivedData");
-            if let Some(bytes) =
-                Self::inspect_xcode_subdir(&derived, &ctx.home_dir, "DerivedData", &mut warnings)
-                && bytes > 0
+            if let Some(bytes) = Self::inspect_xcode_subdir(
+                &derived,
+                &ctx.paths.home_dir,
+                "DerivedData",
+                &mut warnings,
+            ) && bytes > 0
             {
                 items.push(ScanItem {
                     id: "xcode:derived_data".to_string(),
@@ -240,14 +209,18 @@ impl CleanerModule for XcodeModule {
                     size_estimated: false,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
+                    opt_in: None,
                     requires_root: false,
                 });
             }
 
             let archives = xcode_root.join("Archives");
-            if let Some(bytes) =
-                Self::inspect_xcode_subdir(&archives, &ctx.home_dir, "Archives", &mut warnings)
-                && bytes > 0
+            if let Some(bytes) = Self::inspect_xcode_subdir(
+                &archives,
+                &ctx.paths.home_dir,
+                "Archives",
+                &mut warnings,
+            ) && bytes > 0
             {
                 items.push(ScanItem {
                     id: "xcode:archives".to_string(),
@@ -261,6 +234,7 @@ impl CleanerModule for XcodeModule {
                     size_estimated: false,
                     risk_level: RiskLevel::Caution,
                     selected_by_default: false,
+                    opt_in: Some(OptInKind::XcodeArchives),
                     requires_root: false,
                 });
             }
@@ -278,11 +252,12 @@ impl CleanerModule for XcodeModule {
                 size_estimated: true,
                 risk_level: RiskLevel::Safe,
                 selected_by_default: true,
+                opt_in: None,
                 requires_root: false,
             });
         }
 
-        Ok(self.scan_report(true, None, items, warnings))
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
@@ -326,20 +301,7 @@ impl CleanerModule for XcodeModule {
                             status: ActionStatus::DryRun,
                         });
                     } else {
-                        let check = fs::symlink_metadata(dir)
-                            .map_err(|e| CleanerError::io(dir, e))
-                            .and_then(|meta| {
-                                if meta.file_type().is_symlink() {
-                                    Err(CleanerError::UnsafePath {
-                                        path: dir.clone(),
-                                        reason: "refusing to clear symlinked Xcode directory"
-                                            .to_string(),
-                                    })
-                                } else {
-                                    assert_safe_user_clean_dir(dir, &ctx.scan.home_dir)
-                                }
-                            });
-                        match check.and_then(|()| safe_remove_dir_contents(dir)) {
+                        match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
                             Ok(freed) => {
                                 logs.push(format!("Cleared: {}", dir.display()));
                                 bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
@@ -548,8 +510,7 @@ mod tests {
         );
 
         // Opt-in clean removes Archives
-        let mut opt_ctx = CleanContext::new(ctx);
-        opt_ctx.include_xcode_archives = true;
+        let opt_ctx = CleanContext::new(ctx).with_opt_in(OptInKind::XcodeArchives);
         let opt_clean = module.clean(&opt_ctx, false).expect("opt clean");
         assert_eq!(opt_clean.bytes_reclaimed, 8192 + 2048);
         assert!(!archive_file.exists());

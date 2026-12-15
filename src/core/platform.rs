@@ -1,8 +1,12 @@
-use crate::core::command::{CommandRunner, HostPlatform, resolve_nix_bin};
+use crate::core::command::{CommandRunner, HostPlatform};
+use crate::core::error::{CleanerError, Result};
+use crate::core::modules::nix_common::resolve_nix_bin;
+use crate::core::safety::{assert_safe_user_clean_dir, canonical_or_normalized};
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Linux distribution family classified from `/etc/os-release`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,58 +151,204 @@ impl OsReleaseInfo {
     }
 }
 
-/// Filesystem paths inspected by [`HostCapabilities::detect`], parameterized for hermetic tests.
+/// Unified filesystem path layout shared by [`HostCapabilities::detect`] and [`crate::core::types::ScanContext`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilityProbePaths {
-    pub ostree_booted: PathBuf,
-    pub coredump_dir: PathBuf,
-    pub nix_store_dir: PathBuf,
+pub struct HostPaths {
+    pub home_dir: PathBuf,
+    pub xdg_cache_home: PathBuf,
+    pub xdg_data_home: PathBuf,
+    pub xdg_state_home: PathBuf,
     pub system_profiles_dir: PathBuf,
     pub hm_profiles_dir: PathBuf,
-    pub home_dir: PathBuf,
-    pub xdg_state_home: PathBuf,
+    pub legacy_hm_profiles_dir: Option<PathBuf>,
+    pub nix_store_dir: PathBuf,
+    pub nix_daemon_socket: PathBuf,
+    pub switch_to_configuration_bin: PathBuf,
+    pub ostree_booted_path: PathBuf,
+    pub dnf4_cache_dir: PathBuf,
+    pub dnf5_cache_dir: PathBuf,
+    pub rpm_ostree_cache_dir: PathBuf,
+    pub pacman_cache_dir: PathBuf,
+    pub zypper_cache_dir: PathBuf,
+    pub coredump_dir: PathBuf,
     pub xcode_dir: PathBuf,
     pub homebrew_cache_dir: PathBuf,
+    pub cargo_home: PathBuf,
+    pub go_path: PathBuf,
+    pub go_cache: PathBuf,
+    pub npm_cache: Option<PathBuf>,
+    pub tmp_dirs: Vec<PathBuf>,
 }
 
-impl CapabilityProbePaths {
-    /// Returns standard host probe paths for the given platform and user directories.
-    pub fn for_host(platform: HostPlatform, home_dir: PathBuf, xdg_state_home: PathBuf) -> Self {
-        let hm_profiles_dir = xdg_state_home.join("nix/profiles");
-        let xcode_dir = home_dir.join("Library/Developer/Xcode");
-        let homebrew_cache_dir = home_dir.join("Library/Caches/Homebrew");
-
-        match platform {
-            HostPlatform::Linux => Self {
-                ostree_booted: PathBuf::from("/run/ostree-booted"),
-                coredump_dir: PathBuf::from("/var/lib/systemd/coredump"),
-                nix_store_dir: PathBuf::from("/nix/store"),
-                system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
-                hm_profiles_dir,
-                home_dir,
-                xdg_state_home,
-                xcode_dir,
-                homebrew_cache_dir,
-            },
-            HostPlatform::MacOs => Self {
-                ostree_booted: PathBuf::new(),
-                coredump_dir: PathBuf::new(),
-                nix_store_dir: PathBuf::from("/nix/store"),
-                system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
-                hm_profiles_dir,
-                home_dir,
-                xdg_state_home,
-                xcode_dir,
-                homebrew_cache_dir,
-            },
-        }
+impl HostPaths {
+    fn has_parent_dir_component(path: &Path) -> bool {
+        path.components()
+            .any(|comp| matches!(comp, Component::ParentDir))
     }
 
-    /// Returns hermetic test probe paths rooted under `home_dir`.
+    /// Resolves an optional absolute directory path from an environment value, rejecting
+    /// empty strings, relative paths, and `..` parent traversal segments.
+    pub fn resolve_optional_abs_dir(raw: Option<&OsStr>) -> Option<PathBuf> {
+        raw.map(PathBuf::from).filter(|p| {
+            !p.as_os_str().is_empty() && p.is_absolute() && !Self::has_parent_dir_component(p)
+        })
+    }
+
+    /// Resolves an XDG base directory path from an optional environment value.
+    pub fn resolve_xdg_dir(raw: Option<&OsStr>, home: &Path, fallback_rel: &str) -> PathBuf {
+        Self::resolve_optional_abs_dir(raw).unwrap_or_else(|| home.join(fallback_rel))
+    }
+
+    /// Resolves `$GOPATH`, taking the first valid absolute entry from a path-list string.
+    pub fn resolve_gopath(raw: Option<&OsStr>, home: &Path) -> PathBuf {
+        raw.and_then(|val| {
+            env::split_paths(val).find(|p| {
+                !p.as_os_str().is_empty() && p.is_absolute() && !Self::has_parent_dir_component(p)
+            })
+        })
+        .unwrap_or_else(|| home.join("go"))
+    }
+
+    /// Resolves `$GOCACHE`, rejecting sentinel values such as `off` or relative paths.
+    pub fn resolve_gocache(raw: Option<&OsStr>, xdg_cache_home: &Path) -> PathBuf {
+        Self::resolve_gocache_for_platform(raw, xdg_cache_home, xdg_cache_home, HostPlatform::Linux)
+    }
+
+    /// Resolves `$GOCACHE` with platform-appropriate defaults (`~/Library/Caches/go-build` on
+    /// macOS, `$XDG_CACHE_HOME/go-build` on Linux).
+    pub fn resolve_gocache_for_platform(
+        raw: Option<&OsStr>,
+        home: &Path,
+        xdg_cache_home: &Path,
+        platform: HostPlatform,
+    ) -> PathBuf {
+        Self::resolve_optional_abs_dir(raw).unwrap_or_else(|| match platform {
+            HostPlatform::MacOs => home.join("Library/Caches/go-build"),
+            HostPlatform::Linux => xdg_cache_home.join("go-build"),
+        })
+    }
+
+    /// Resolves candidate temporary directories for `system_temp`, appending validated macOS `$TMPDIR`
+    /// and deduplicating canonical equivalents (such as `/tmp` vs `/private/tmp`).
+    pub fn resolve_tmp_dirs(
+        platform: HostPlatform,
+        tmpdir_env: Option<&OsStr>,
+        home: &Path,
+    ) -> Vec<PathBuf> {
+        let mut candidates = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+
+        if platform == HostPlatform::MacOs
+            && let Some(raw_tmp) = Self::resolve_optional_abs_dir(tmpdir_env)
+        {
+            let normalized: PathBuf = raw_tmp.components().collect();
+            if assert_safe_user_clean_dir(&normalized, home).is_ok() {
+                candidates.push(normalized);
+            }
+        }
+
+        let mut deduped = Vec::with_capacity(candidates.len());
+        let mut seen_canonical = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let canon = canonical_or_normalized(&cand);
+            if !seen_canonical.contains(&canon) {
+                seen_canonical.push(canon);
+                deduped.push(cand);
+            }
+        }
+        deduped
+    }
+
+    /// Resolves standard host paths from the live environment.
+    pub fn from_host(platform: HostPlatform) -> Result<Self> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CleanerError::InvalidConfig(
+                    "HOME environment variable is not set or is empty".to_string(),
+                )
+            })?;
+
+        let xdg_cache_home =
+            Self::resolve_xdg_dir(env::var_os("XDG_CACHE_HOME").as_deref(), &home, ".cache");
+        let xdg_data_home = Self::resolve_xdg_dir(
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            &home,
+            ".local/share",
+        );
+        let xdg_state_home = Self::resolve_xdg_dir(
+            env::var_os("XDG_STATE_HOME").as_deref(),
+            &home,
+            ".local/state",
+        );
+        let legacy_hm_profiles_dir = env::var("USER")
+            .ok()
+            .filter(|u| !u.is_empty())
+            .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
+
+        let hm_profiles_dir = xdg_state_home.join("nix/profiles");
+        let cargo_home =
+            Self::resolve_xdg_dir(env::var_os("CARGO_HOME").as_deref(), &home, ".cargo");
+        let go_path = Self::resolve_gopath(env::var_os("GOPATH").as_deref(), &home);
+        let go_cache = Self::resolve_gocache_for_platform(
+            env::var_os("GOCACHE").as_deref(),
+            &home,
+            &xdg_cache_home,
+            platform,
+        );
+        let npm_cache = Self::resolve_optional_abs_dir(env::var_os("NPM_CONFIG_CACHE").as_deref())
+            .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
+        let tmp_dirs = Self::resolve_tmp_dirs(platform, env::var_os("TMPDIR").as_deref(), &home);
+        let (switch_to_configuration_bin, ostree_booted_path, coredump_dir) = match platform {
+            HostPlatform::Linux => (
+                PathBuf::from("/run/current-system/bin/switch-to-configuration"),
+                PathBuf::from("/run/ostree-booted"),
+                PathBuf::from("/var/lib/systemd/coredump"),
+            ),
+            HostPlatform::MacOs => (PathBuf::new(), PathBuf::new(), PathBuf::new()),
+        };
+
+        Ok(Self {
+            xcode_dir: home.join("Library/Developer/Xcode"),
+            homebrew_cache_dir: home.join("Library/Caches/Homebrew"),
+            home_dir: home,
+            xdg_cache_home,
+            xdg_data_home,
+            xdg_state_home,
+            system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
+            hm_profiles_dir,
+            legacy_hm_profiles_dir,
+            nix_store_dir: PathBuf::from("/nix/store"),
+            nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
+            switch_to_configuration_bin,
+            ostree_booted_path,
+            dnf4_cache_dir: PathBuf::from("/var/cache/dnf"),
+            dnf5_cache_dir: PathBuf::from("/var/cache/libdnf5"),
+            rpm_ostree_cache_dir: PathBuf::from("/var/cache/rpm-ostree"),
+            pacman_cache_dir: PathBuf::from("/var/cache/pacman/pkg"),
+            zypper_cache_dir: PathBuf::from("/var/cache/zypp"),
+            coredump_dir,
+            cargo_home,
+            go_path,
+            go_cache,
+            npm_cache,
+            tmp_dirs,
+        })
+    }
+
+    /// Constructs hermetic test paths rooted under `home_dir`.
     pub fn for_home(platform: HostPlatform, home_dir: PathBuf) -> Self {
+        let xdg_cache_home = home_dir.join(".cache");
+        let xdg_data_home = home_dir.join(".local/share");
         let xdg_state_home = home_dir.join(".local/state");
+        let hm_profiles_dir = xdg_state_home.join("nix/profiles");
+        let go_cache = match platform {
+            HostPlatform::Linux => xdg_cache_home.join("go-build"),
+            HostPlatform::MacOs => home_dir.join("Library/Caches/go-build"),
+        };
+
         Self {
-            ostree_booted: match platform {
+            ostree_booted_path: match platform {
                 HostPlatform::Linux => home_dir.join("run/ostree-booted"),
                 HostPlatform::MacOs => PathBuf::new(),
             },
@@ -206,12 +356,30 @@ impl CapabilityProbePaths {
                 HostPlatform::Linux => home_dir.join("var_lib_systemd_coredump"),
                 HostPlatform::MacOs => PathBuf::new(),
             },
-            nix_store_dir: home_dir.join("nix_store"),
-            system_profiles_dir: home_dir.join("sys_profiles"),
-            hm_profiles_dir: xdg_state_home.join("nix/profiles"),
+            switch_to_configuration_bin: match platform {
+                HostPlatform::Linux => home_dir.join("switch-to-configuration"),
+                HostPlatform::MacOs => PathBuf::new(),
+            },
             xcode_dir: home_dir.join("Library/Developer/Xcode"),
             homebrew_cache_dir: home_dir.join("Library/Caches/Homebrew"),
+            system_profiles_dir: home_dir.join("sys_profiles"),
+            hm_profiles_dir,
+            legacy_hm_profiles_dir: None,
+            nix_store_dir: home_dir.join("nix_store"),
+            nix_daemon_socket: home_dir.join("nix_daemon_socket"),
+            dnf4_cache_dir: home_dir.join("var_cache_dnf"),
+            dnf5_cache_dir: home_dir.join("var_cache_libdnf5"),
+            rpm_ostree_cache_dir: home_dir.join("var_cache_rpm_ostree"),
+            pacman_cache_dir: home_dir.join("var_cache_pacman_pkg"),
+            zypper_cache_dir: home_dir.join("var_cache_zypp"),
+            cargo_home: home_dir.join(".cargo"),
+            go_path: home_dir.join("go"),
+            go_cache,
+            npm_cache: None,
+            tmp_dirs: Vec::new(),
             home_dir,
+            xdg_cache_home,
+            xdg_data_home,
             xdg_state_home,
         }
     }
@@ -264,7 +432,7 @@ impl HostCapabilities {
         platform: HostPlatform,
         os_release_content: Option<&str>,
         runner: &dyn CommandRunner,
-        probes: &CapabilityProbePaths,
+        paths: &HostPaths,
     ) -> Self {
         let os_release = os_release_content.map(OsReleaseInfo::parse);
         let distro = match platform {
@@ -284,7 +452,8 @@ impl HostCapabilities {
         };
 
         let is_ostree = platform == HostPlatform::Linux
-            && ((!probes.ostree_booted.as_os_str().is_empty() && probes.ostree_booted.exists())
+            && ((!paths.ostree_booted_path.as_os_str().is_empty()
+                && paths.ostree_booted_path.exists())
                 || os_release
                     .as_ref()
                     .and_then(|info| info.variant_id.as_deref())
@@ -295,20 +464,18 @@ impl HostCapabilities {
                         )
                     }));
 
-        let has_nix = (!probes.nix_store_dir.as_os_str().is_empty()
-            && probes.nix_store_dir.is_dir())
-            || resolve_nix_bin(runner, &probes.home_dir, &probes.xdg_state_home, "nix").is_some()
-            || resolve_nix_bin(runner, &probes.home_dir, &probes.xdg_state_home, "nix-env")
-                .is_some()
+        let has_nix = (!paths.nix_store_dir.as_os_str().is_empty() && paths.nix_store_dir.is_dir())
+            || resolve_nix_bin(runner, &paths.home_dir, &paths.xdg_state_home, "nix").is_some()
+            || resolve_nix_bin(runner, &paths.home_dir, &paths.xdg_state_home, "nix-env").is_some()
             || resolve_nix_bin(
                 runner,
-                &probes.home_dir,
-                &probes.xdg_state_home,
+                &paths.home_dir,
+                &paths.xdg_state_home,
                 "nix-collect-garbage",
             )
             .is_some()
-            || Self::has_profile_symlink(&probes.system_profiles_dir, "system")
-            || Self::has_profile_symlink(&probes.hm_profiles_dir, "home-manager");
+            || Self::has_profile_symlink(&paths.system_profiles_dir, "system")
+            || Self::has_profile_symlink(&paths.hm_profiles_dir, "home-manager");
 
         let (
             has_dnf,
@@ -331,8 +498,7 @@ impl HostCapabilities {
                 runner.command_exists("snapper"),
                 runner.command_exists("flatpak"),
                 runner.command_exists("coredumpctl")
-                    || (!probes.coredump_dir.as_os_str().is_empty()
-                        && probes.coredump_dir.is_dir()),
+                    || (!paths.coredump_dir.as_os_str().is_empty() && paths.coredump_dir.is_dir()),
             )
         } else {
             (false, false, false, false, false, false, false, false)
@@ -341,9 +507,9 @@ impl HostCapabilities {
         let (has_homebrew, has_xcode, has_tmutil) = if platform == HostPlatform::MacOs {
             (
                 runner.command_exists("brew")
-                    || (!probes.homebrew_cache_dir.as_os_str().is_empty()
-                        && probes.homebrew_cache_dir.is_dir()),
-                (!probes.xcode_dir.as_os_str().is_empty() && probes.xcode_dir.is_dir())
+                    || (!paths.homebrew_cache_dir.as_os_str().is_empty()
+                        && paths.homebrew_cache_dir.is_dir()),
+                (!paths.xcode_dir.as_os_str().is_empty() && paths.xcode_dir.is_dir())
                     || runner.command_exists("xcrun"),
                 runner.command_exists("tmutil"),
             )
@@ -372,7 +538,7 @@ impl HostCapabilities {
     }
 
     /// Probes the live host environment for platform, `/etc/os-release`, and cleaner binaries.
-    pub fn from_host(runner: &dyn CommandRunner, home_dir: &Path, xdg_state_home: &Path) -> Self {
+    pub fn from_host(runner: &dyn CommandRunner, paths: &HostPaths) -> Self {
         let platform = HostPlatform::current();
         let os_release_content = match platform {
             HostPlatform::Linux => fs::read_to_string("/etc/os-release")
@@ -380,25 +546,15 @@ impl HostCapabilities {
                 .ok(),
             HostPlatform::MacOs => None,
         };
-        let probes = CapabilityProbePaths::for_host(
-            platform,
-            home_dir.to_path_buf(),
-            xdg_state_home.to_path_buf(),
-        );
-        Self::detect(platform, os_release_content.as_deref(), runner, &probes)
+        Self::detect(platform, os_release_content.as_deref(), runner, paths)
     }
 
     /// Probes the live host environment using `$HOME` / `$XDG_STATE_HOME` (never fails if unset).
     pub fn from_host_env(runner: &dyn CommandRunner) -> Self {
-        let home_dir = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let xdg_state_home = env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-            .unwrap_or_else(|| home_dir.join(".local/state"));
-        Self::from_host(runner, &home_dir, &xdg_state_home)
+        let platform = HostPlatform::current();
+        let paths = HostPaths::from_host(platform)
+            .unwrap_or_else(|_| HostPaths::for_home(platform, PathBuf::from("/")));
+        Self::from_host(runner, &paths)
     }
 
     /// Constructs a baseline Linux capability preset for tests.
@@ -461,39 +617,6 @@ impl HostCapabilities {
             (HostPlatform::MacOs, _) => "macOS".to_string(),
             (HostPlatform::Linux, Some(distro)) => distro.display_name().to_string(),
             (HostPlatform::Linux, None) => "Linux".to_string(),
-        }
-    }
-
-    /// Dynamic sidebar subtitle shown in the Iced GUI.
-    pub fn sidebar_subtitle(&self) -> String {
-        let base = match (self.platform, self.distro) {
-            (HostPlatform::MacOs, _) => {
-                if self.has_nix {
-                    "macOS & Nix"
-                } else {
-                    "macOS"
-                }
-            }
-            (HostPlatform::Linux, Some(LinuxDistro::NixOs)) => "NixOS",
-            (HostPlatform::Linux, Some(LinuxDistro::Fedora)) => {
-                if self.is_ostree {
-                    "Fedora Atomic"
-                } else {
-                    "Fedora"
-                }
-            }
-            (HostPlatform::Linux, Some(LinuxDistro::Arch)) => "Arch Linux",
-            (HostPlatform::Linux, Some(LinuxDistro::OpenSuse)) => "openSUSE",
-            (HostPlatform::Linux, Some(LinuxDistro::DebianUbuntu)) => "Debian / Ubuntu",
-            (HostPlatform::Linux, _) => "Linux",
-        };
-        if self.has_nix
-            && self.distro != Some(LinuxDistro::NixOs)
-            && self.platform != HostPlatform::MacOs
-        {
-            format!("{base} & Nix Maintenance")
-        } else {
-            format!("{base} · System Maintenance")
         }
     }
 }
@@ -585,16 +708,16 @@ EMPTY=
 
         // 1. Fedora Silverblue with Flatpak + systemd coredumps + ostree-booted
         let sb_home = dir.path().join("silverblue");
-        let sb_probes = CapabilityProbePaths::for_home(HostPlatform::Linux, sb_home);
-        fs::create_dir_all(sb_probes.ostree_booted.parent().unwrap()).unwrap();
-        fs::write(&sb_probes.ostree_booted, b"").unwrap();
-        fs::create_dir_all(&sb_probes.coredump_dir).unwrap();
+        let sb_paths = HostPaths::for_home(HostPlatform::Linux, sb_home);
+        fs::create_dir_all(sb_paths.ostree_booted_path.parent().unwrap()).unwrap();
+        fs::write(&sb_paths.ostree_booted_path, b"").unwrap();
+        fs::create_dir_all(&sb_paths.coredump_dir).unwrap();
         let sb_runner = MockCommandRunner::new().with_available_all(["rpm-ostree", "flatpak"]);
         let sb_caps = HostCapabilities::detect(
             HostPlatform::Linux,
             Some("ID=fedora\nVARIANT_ID=silverblue\nPRETTY_NAME=\"Fedora Linux 41 (Silverblue)\""),
             &sb_runner,
-            &sb_probes,
+            &sb_paths,
         );
         assert_eq!(sb_caps.distro, Some(LinuxDistro::Fedora));
         assert!(sb_caps.is_ostree);
@@ -607,13 +730,13 @@ EMPTY=
 
         // 2. Fedora Workstation (DNF5)
         let fed_home = dir.path().join("fedora");
-        let fed_probes = CapabilityProbePaths::for_home(HostPlatform::Linux, fed_home);
+        let fed_paths = HostPaths::for_home(HostPlatform::Linux, fed_home);
         let fed_runner = MockCommandRunner::new().with_available_all(["dnf5", "coredumpctl"]);
         let fed_caps = HostCapabilities::detect(
             HostPlatform::Linux,
             Some("ID=fedora\nPRETTY_NAME=\"Fedora Linux 41 (Workstation Edition)\""),
             &fed_runner,
-            &fed_probes,
+            &fed_paths,
         );
         assert_eq!(fed_caps.distro, Some(LinuxDistro::Fedora));
         assert!(!fed_caps.is_ostree);
@@ -623,11 +746,11 @@ EMPTY=
 
         // 3. Arch Linux with pacman, paccache, and standalone Nix
         let arch_home = dir.path().join("arch");
-        let arch_probes = CapabilityProbePaths::for_home(HostPlatform::Linux, arch_home);
-        fs::create_dir_all(&arch_probes.hm_profiles_dir).unwrap();
+        let arch_paths = HostPaths::for_home(HostPlatform::Linux, arch_home);
+        fs::create_dir_all(&arch_paths.hm_profiles_dir).unwrap();
         symlink(
             "/nix/store/1111-hm",
-            arch_probes.hm_profiles_dir.join("home-manager"),
+            arch_paths.hm_profiles_dir.join("home-manager"),
         )
         .unwrap();
         let arch_runner =
@@ -636,7 +759,7 @@ EMPTY=
             HostPlatform::Linux,
             Some("ID=arch\nPRETTY_NAME=\"Arch Linux\""),
             &arch_runner,
-            &arch_probes,
+            &arch_paths,
         );
         assert_eq!(arch_caps.distro, Some(LinuxDistro::Arch));
         assert!(arch_caps.has_pacman);
@@ -645,13 +768,13 @@ EMPTY=
 
         // 4. openSUSE Tumbleweed with zypper + snapper
         let suse_home = dir.path().join("tumbleweed");
-        let suse_probes = CapabilityProbePaths::for_home(HostPlatform::Linux, suse_home);
+        let suse_paths = HostPaths::for_home(HostPlatform::Linux, suse_home);
         let suse_runner = MockCommandRunner::new().with_available_all(["zypper", "snapper"]);
         let suse_caps = HostCapabilities::detect(
             HostPlatform::Linux,
             Some("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\""),
             &suse_runner,
-            &suse_probes,
+            &suse_paths,
         );
         assert_eq!(suse_caps.distro, Some(LinuxDistro::OpenSuse));
         assert!(suse_caps.has_zypper);
@@ -660,12 +783,11 @@ EMPTY=
 
         // 5. macOS gates Linux tools off and detects Homebrew/Xcode/tmutil
         let mac_home = dir.path().join("macos");
-        let mac_probes = CapabilityProbePaths::for_home(HostPlatform::MacOs, mac_home);
-        fs::create_dir_all(&mac_probes.xcode_dir).unwrap();
+        let mac_paths = HostPaths::for_home(HostPlatform::MacOs, mac_home);
+        fs::create_dir_all(&mac_paths.xcode_dir).unwrap();
         let mac_runner = MockCommandRunner::new()
             .with_available_all(["brew", "tmutil", "dnf", "pacman", "flatpak"]);
-        let mac_caps =
-            HostCapabilities::detect(HostPlatform::MacOs, None, &mac_runner, &mac_probes);
+        let mac_caps = HostCapabilities::detect(HostPlatform::MacOs, None, &mac_runner, &mac_paths);
         assert_eq!(mac_caps.platform, HostPlatform::MacOs);
         assert_eq!(mac_caps.distro, None);
         assert!(mac_caps.has_homebrew);
@@ -675,5 +797,167 @@ EMPTY=
         assert!(!mac_caps.has_pacman);
         assert!(!mac_caps.has_flatpak);
         assert!(!mac_caps.has_systemd_coredump);
+    }
+
+    #[test]
+    fn resolves_xdg_dirs_per_spec() {
+        let home = Path::new("/home/alice");
+
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(Some(OsStr::new("/custom/cache")), home, ".cache"),
+            PathBuf::from("/custom/cache")
+        );
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(Some(OsStr::new("relative/cache")), home, ".cache"),
+            home.join(".cache")
+        );
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(Some(OsStr::new("")), home, ".cache"),
+            home.join(".cache")
+        );
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(None, home, ".local/share"),
+            home.join(".local/share")
+        );
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(Some(OsStr::new("/tmp/../etc")), home, ".cache"),
+            home.join(".cache")
+        );
+    }
+
+    #[test]
+    fn resolves_xdg_and_toolchain_env_dirs_with_safe_fallbacks() {
+        let home = Path::new("/home/alice");
+        let xdg_cache = Path::new("/fast-ssd/cache");
+
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(Some(OsStr::new("/var/tmp/state")), home, ".local/state"),
+            PathBuf::from("/var/tmp/state")
+        );
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(Some(OsStr::new("/opt/cargo")), home, ".cargo"),
+            PathBuf::from("/opt/cargo")
+        );
+        assert_eq!(
+            HostPaths::resolve_xdg_dir(None, home, ".cargo"),
+            home.join(".cargo")
+        );
+
+        assert_eq!(
+            HostPaths::resolve_gopath(Some(OsStr::new("/work/go")), home),
+            PathBuf::from("/work/go")
+        );
+        assert_eq!(
+            HostPaths::resolve_gopath(Some(OsStr::new("rel:/first/go:/second/go")), home),
+            PathBuf::from("/first/go")
+        );
+        assert_eq!(
+            HostPaths::resolve_gopath(Some(OsStr::new("relative/go:/../traversal")), home),
+            home.join("go")
+        );
+        assert_eq!(
+            HostPaths::resolve_gopath(Some(OsStr::new("")), home),
+            home.join("go")
+        );
+        assert_eq!(HostPaths::resolve_gopath(None, home), home.join("go"));
+
+        assert_eq!(
+            HostPaths::resolve_gocache(Some(OsStr::new("/fast/go-build")), xdg_cache),
+            PathBuf::from("/fast/go-build")
+        );
+        assert_eq!(
+            HostPaths::resolve_gocache(Some(OsStr::new("off")), xdg_cache),
+            xdg_cache.join("go-build")
+        );
+        assert_eq!(
+            HostPaths::resolve_gocache(Some(OsStr::new("/tmp/../go")), xdg_cache),
+            xdg_cache.join("go-build")
+        );
+        assert_eq!(
+            HostPaths::resolve_gocache(None, xdg_cache),
+            xdg_cache.join("go-build")
+        );
+
+        assert_eq!(
+            HostPaths::resolve_optional_abs_dir(Some(OsStr::new("/tmp/npm-cache"))),
+            Some(PathBuf::from("/tmp/npm-cache"))
+        );
+        assert_eq!(
+            HostPaths::resolve_optional_abs_dir(Some(OsStr::new("relative-npm"))),
+            None
+        );
+        assert_eq!(
+            HostPaths::resolve_optional_abs_dir(Some(OsStr::new("/tmp/../npm"))),
+            None
+        );
+        assert_eq!(HostPaths::resolve_optional_abs_dir(None), None);
+    }
+
+    #[test]
+    fn resolves_macos_gocache_and_tmp_dirs_safely() {
+        let mac_home = Path::new("/Users/alice");
+        let xdg_cache = Path::new("/Users/alice/.cache");
+
+        assert_eq!(
+            HostPaths::resolve_gocache_for_platform(None, mac_home, xdg_cache, HostPlatform::MacOs),
+            PathBuf::from("/Users/alice/Library/Caches/go-build")
+        );
+        assert_eq!(
+            HostPaths::resolve_gocache_for_platform(
+                Some(OsStr::new("/fast/go-build")),
+                mac_home,
+                xdg_cache,
+                HostPlatform::MacOs
+            ),
+            PathBuf::from("/fast/go-build")
+        );
+        assert_eq!(
+            HostPaths::resolve_gocache_for_platform(None, mac_home, xdg_cache, HostPlatform::Linux),
+            PathBuf::from("/Users/alice/.cache/go-build")
+        );
+
+        let dirs = HostPaths::resolve_tmp_dirs(
+            HostPlatform::MacOs,
+            Some(OsStr::new("/var/folders/ab/cdef/T/")),
+            mac_home,
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+                PathBuf::from("/var/folders/ab/cdef/T"),
+            ]
+        );
+
+        let dedup_tmp =
+            HostPaths::resolve_tmp_dirs(HostPlatform::MacOs, Some(OsStr::new("/tmp/")), mac_home);
+        assert_eq!(
+            dedup_tmp,
+            vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        );
+
+        for unsafe_tmp in ["/", "/Users/alice", "/Users/alice/Library", "/var/folders"] {
+            let safe = HostPaths::resolve_tmp_dirs(
+                HostPlatform::MacOs,
+                Some(OsStr::new(unsafe_tmp)),
+                mac_home,
+            );
+            assert_eq!(
+                safe,
+                vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")],
+                "unsafe TMPDIR `{unsafe_tmp}` must not be added"
+            );
+        }
+
+        let linux_dirs = HostPaths::resolve_tmp_dirs(
+            HostPlatform::Linux,
+            Some(OsStr::new("/var/folders/ab/cdef/T")),
+            mac_home,
+        );
+        assert_eq!(
+            linux_dirs,
+            vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        );
     }
 }
