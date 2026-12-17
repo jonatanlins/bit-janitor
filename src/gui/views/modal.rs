@@ -12,11 +12,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let needs_root = summary.requires_root;
     let has_caution = summary.has_caution;
 
-    let title = if app.dry_run_mode {
-        "Confirm Dry-Run Preview"
-    } else {
-        "Confirm Cleanup"
-    };
+    let title = "Confirm Cleanup";
 
     let mut breakdown = column![].spacing(6);
     for mod_summary in app.selection.selected_module_summaries() {
@@ -39,24 +35,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let mut notices = column![].spacing(8);
 
-    if app.dry_run_mode {
-        notices = notices.push(
-            container(
-                text("Dry-Run mode is enabled: no files will be deleted and no privilege escalation prompt will occur.")
-                    .size(12)
-                    .color(theme::RISK_SAFE_FG),
-            )
-            .padding(10)
-            .width(Fill)
-            .style(|_| {
-                theme::badge_container_style(
-                    theme::RISK_SAFE_FG,
-                    theme::RISK_SAFE_BG,
-                    theme::RISK_SAFE_BORDER,
-                )
-            }),
-        );
-    } else if needs_root {
+    if needs_root {
         notices = notices.push(
             container(
                 text(crate::gui::copy::privilege_modal_notice(
@@ -110,19 +89,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    let confirm_text = if app.dry_run_mode {
-        "Run Dry-Run"
-    } else {
-        "Clean Now"
-    };
-
-    let confirm_btn = button(text(confirm_text).size(14))
+    let confirm_btn = button(text("Clean Now").size(14))
         .padding([9, 18])
-        .style(if app.dry_run_mode {
-            theme::primary_button
-        } else {
-            theme::danger_button
-        })
+        .style(theme::danger_button)
         .on_press(Message::ConfirmClean);
 
     let cancel_btn = button(text("Cancel").size(14))

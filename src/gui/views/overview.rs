@@ -65,8 +65,6 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     let clean_label = if app.phase == AppPhase::Cleaning {
         "Cleaning..."
-    } else if app.dry_run_mode {
-        "Preview Clean"
     } else {
         "Clean Selected"
     };
@@ -148,18 +146,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(12);
 
     if let Some(summary) = &app.last_clean_summary {
-        let banner_text = if summary.dry_run {
-            format!(
-                "Last Dry-Run: ~{} would be reclaimed.",
-                format_bytes(summary.bytes_reclaimed)
-            )
-        } else {
-            format!(
-                "Last Clean: ~{} reclaimed ({} error(s)).",
-                format_bytes(summary.bytes_reclaimed),
-                summary.errors
-            )
-        };
+        let banner_text = format!(
+            "Last Clean: ~{} reclaimed ({} error(s)).",
+            format_bytes(summary.bytes_reclaimed),
+            summary.errors
+        );
         hero_col = hero_col.push(
             container(text(banner_text).size(12).color(theme::RISK_SAFE_FG))
                 .padding([6, 10])

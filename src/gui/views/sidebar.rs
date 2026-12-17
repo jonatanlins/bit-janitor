@@ -1,7 +1,7 @@
 use crate::core::format::format_bytes;
 use crate::gui::app::{App, Message, NavPage};
 use crate::gui::theme;
-use iced::widget::{button, checkbox, column, container, row, rule, scrollable, space, text};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -72,11 +72,6 @@ pub fn view(app: &App) -> Element<'_, Message> {
         category_list = category_list.push(btn);
     }
 
-    let dry_run_toggle = checkbox(app.dry_run_mode)
-        .label("Dry-Run Preview")
-        .text_size(13)
-        .on_toggle(Message::ToggleDryRun);
-
     let log_label = if app.show_log_drawer {
         format!("Hide Logs ({})", app.execution_logs.len())
     } else {
@@ -95,7 +90,6 @@ pub fn view(app: &App) -> Element<'_, Message> {
         text("CATEGORIES").size(11).color(theme::TEXT_MUTED),
         scrollable(category_list).height(Fill),
         rule::horizontal(1),
-        dry_run_toggle,
         log_btn,
     ]
     .spacing(12)

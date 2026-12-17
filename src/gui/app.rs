@@ -34,7 +34,6 @@ pub struct ScanOutcome {
 
 #[derive(Debug, Clone)]
 pub struct CleanSummary {
-    pub dry_run: bool,
     pub bytes_reclaimed: u64,
     pub errors: usize,
 }
@@ -54,7 +53,6 @@ pub enum Message {
     ClearCategory(String),
     AdjustKeepGenerations(isize),
     AdjustOlderThanDays(Option<u64>),
-    ToggleDryRun(bool),
     OpenCleanModal,
     CancelCleanModal,
     ConfirmClean,
@@ -73,7 +71,6 @@ pub struct App {
     pub selection: CleanupSelection,
     pub keep_generations: usize,
     pub older_than_days: Option<u64>,
-    pub dry_run_mode: bool,
     pub show_confirm_modal: bool,
     pub show_log_drawer: bool,
     pub execution_logs: Vec<String>,
@@ -95,7 +92,6 @@ impl App {
             selection: CleanupSelection::empty(),
             keep_generations: 5,
             older_than_days: None,
-            dry_run_mode: false,
             show_confirm_modal: false,
             show_log_drawer: false,
             execution_logs: vec!["BitJanitor ready. Starting initial smart scan...".to_string()],
@@ -153,7 +149,6 @@ impl App {
         let engine = Arc::clone(&self.engine);
         let keep = self.keep_generations;
         let older_than_days = self.older_than_days;
-        let dry_run = self.dry_run_mode;
         let selection = self.selection.to_item_selection();
 
         Task::perform(
@@ -167,7 +162,7 @@ impl App {
                     };
                     let clean_ctx = CleanContext::new(scan_ctx).with_selection(selection);
                     engine
-                        .clean_all(&clean_ctx, None, dry_run)
+                        .clean_all(&clean_ctx, None, false)
                         .map_err(|e| e.to_string())
                 })
                 .await
@@ -283,10 +278,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ToggleDryRun(val) => {
-                self.dry_run_mode = val;
-                Task::none()
-            }
             Message::OpenCleanModal => {
                 if !self.is_busy() && self.selection.summary().selected_item_count > 0 {
                     self.show_confirm_modal = true;
@@ -306,9 +297,7 @@ impl App {
                 self.show_confirm_modal = false;
                 self.phase = AppPhase::Cleaning;
                 self.show_log_drawer = true;
-                self.status_message = if self.dry_run_mode {
-                    "Running dry-run preview...".to_string()
-                } else if summary.requires_root {
+                self.status_message = if summary.requires_root {
                     crate::gui::copy::cleaning_prompt_status(HostPlatform::current()).to_string()
                 } else {
                     "Cleaning selected items...".to_string()
@@ -321,7 +310,6 @@ impl App {
                 self.phase = AppPhase::Idle;
                 let mut total_freed = 0u64;
                 let mut total_errors = 0usize;
-                let dry_run = clean_reports.first().is_some_and(|r| r.dry_run);
 
                 for report in clean_reports {
                     total_freed = total_freed.saturating_add(report.bytes_reclaimed);
@@ -337,30 +325,19 @@ impl App {
                 }
 
                 self.last_clean_summary = Some(CleanSummary {
-                    dry_run,
                     bytes_reclaimed: total_freed,
                     errors: total_errors,
                 });
 
-                self.status_message = if dry_run {
-                    format!(
-                        "Dry-run preview complete: ~{} would be reclaimed.",
-                        format_bytes(total_freed)
-                    )
-                } else {
-                    format!(
-                        "Clean complete: ~{} reclaimed ({} error(s)).",
-                        format_bytes(total_freed),
-                        total_errors
-                    )
-                };
+                self.status_message = format!(
+                    "Clean complete: ~{} reclaimed ({} error(s)).",
+                    format_bytes(total_freed),
+                    total_errors
+                );
 
-                if !dry_run {
-                    // Refresh scan results and disk usage after live clean
-                    self.phase = AppPhase::Scanning;
-                    return self.spawn_scan_task();
-                }
-                Task::none()
+                // Refresh scan results and disk usage after clean
+                self.phase = AppPhase::Scanning;
+                self.spawn_scan_task()
             }
             Message::CleanFinished(Err(err)) => {
                 self.phase = AppPhase::Idle;

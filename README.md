@@ -40,7 +40,7 @@
   - **Linux GUI:** Uses Polkit (`pkexec`) and provides actionable diagnostics if `pkexec` or a Polkit authentication agent is missing.
   - **macOS GUI:** Uses a single native macOS SecurityAgent prompt (`osascript ... with administrator privileges`, supporting Touch ID and password) with strict POSIX + AppleScript quoting and root-owned Nix `PATH` hygiene.
   - **CLI:** Supports `--elevator <auto|pkexec|osascript|sudo>` (default `auto`: runs directly when already `root`; uses `pkexec` in graphical Linux sessions when available, or `sudo` on macOS, headless/SSH sessions, and when `pkexec` is absent).
-- **Dry-Run Support:** Both CLI (`--dry-run`) and GUI (`Dry-Run Preview`) inspect and report planned actions without mutating disk state or escalating privileges.
+- **Dry-Run Support:** The CLI (`bit-janitor clean --dry-run`) inspects and reports planned actions without mutating disk state or escalating privileges.
 - **APFS Disk Reporting Note (macOS):** Disk usage queries `/System/Volumes/Data` via 64-bit `statfs(2)` and reports conservative non-purgeable free space (matching `df`), rather than counting volatile purgeable Time Machine snapshots/caches as available free space.
 
 ## NixOS, `nix-darwin` & Nix Flake Installation
@@ -304,7 +304,7 @@ See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-i
 
 - `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform.rs`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
 - `src/cli/` (`bit_janitor::cli`) — `clap` CLI (`modules`, `scan`, `clean`) and human/JSON formatters.
-- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode hardware-instrument GUI (`BITJANITOR · BJ-01`) with dynamic channel sidebar, bento overview + disk meter, category badges, retention/min-age controls, warnings, dynamic Caution confirmation modal, and collapsible execution log drawer.
+- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode GUI with capability-driven sidebar, overview + disk usage meter, category & risk badges, retention/min-age controls, warnings, dynamic Caution confirmation modal, and collapsible execution log drawer.
 - `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
 - `.github/workflows/` & `release-please-config.json` — CI checks (`ci.yml`) and automated semantic versioning, changelog generation, and multi-platform binary release publishing (`release.yml` via `release-please`).
 
