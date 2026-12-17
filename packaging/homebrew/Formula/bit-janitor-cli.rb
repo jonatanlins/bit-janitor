@@ -1,7 +1,7 @@
 class BitJanitorCli < Formula
   desc "Nix-first multi-OS disk-cleaning CLI for macOS (Homebrew, Xcode, APFS, Nix), NixOS, and Linux"
   homepage "https://github.com/jonatanlins/bit-janitor"
-  url "https://github.com/jonatanlins/bit-janitor/archive/refs/tags/v0.1.0.tar.gz" # x-release-please-version
+  url "https://github.com/jonatanlins/bit-janitor/archive/refs/tags/v0.2.0.tar.gz" # x-release-please-version
   sha256 "REPLACE_WITH_SOURCE_TARBALL_SHA256"
   license "MIT"
   head "https://github.com/jonatanlins/bit-janitor.git", branch: "main"
