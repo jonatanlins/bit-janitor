@@ -3,20 +3,26 @@ use crate::core::command::{HostPlatform, SystemCommandRunner};
 use crate::core::format::format_bytes;
 use crate::core::platform::HostCapabilities;
 use crate::core::selection::CleanupSelection;
-use crate::core::sys::{DiskUsage, primary_disk_usage};
+use crate::core::sys::{DiskUsage, VolumeInfo, primary_disk_usage, primary_volume_info};
 use crate::core::types::{CleanContext, CleanReport, RetentionPolicy, ScanContext, ScanReport};
 use crate::gui::theme;
 use crate::gui::views;
+use chrono::Local;
 use iced::event::{self, Event};
 use iced::keyboard::{self, key};
-use iced::widget::{column, container, row, stack};
-use iced::{Element, Fill, Subscription, Task, Theme};
+use iced::time::Instant;
+use iced::widget::{container, row, stack};
+use iced::{Element, Fill, Subscription, Task, Theme, window};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavPage {
-    Overview,
-    Category(String),
+    SmartScan,
+    ModuleDetail(String),
+    ExecutionLogs,
+    DiskAnalyzer,
+    ScheduledClean,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,9 +32,44 @@ pub enum AppPhase {
     Cleaning,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogCategory {
+    Scan,
+    Clean,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    Scan,
+    Clean,
+    Errors,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub category: LogCategory,
+    pub is_notice: bool,
+    pub message: String,
+}
+
+impl LogEntry {
+    pub fn matches(&self, filter: LogFilter) -> bool {
+        match filter {
+            LogFilter::All => true,
+            LogFilter::Scan => self.category == LogCategory::Scan,
+            LogFilter::Clean => self.category == LogCategory::Clean,
+            LogFilter::Errors => self.category == LogCategory::Error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanOutcome {
     pub disk_usage: Option<DiskUsage>,
+    pub volume_info: VolumeInfo,
     pub reports: Vec<ScanReport>,
 }
 
@@ -57,25 +98,33 @@ pub enum Message {
     CancelCleanModal,
     ConfirmClean,
     CleanFinished(Result<Vec<CleanReport>, String>),
-    ToggleLogDrawer,
+    SetLogFilter(LogFilter),
     ClearLogs,
+    DismissBanner,
+    AnimationTick(Instant),
     Event(Event),
 }
 
 pub struct App {
     pub engine: Arc<Engine>,
     pub capabilities: HostCapabilities,
+    pub home_dir: Option<PathBuf>,
     pub active_page: NavPage,
     pub phase: AppPhase,
     pub disk_usage: Option<DiskUsage>,
+    pub volume_info: VolumeInfo,
     pub selection: CleanupSelection,
     pub keep_generations: usize,
     pub older_than_days: Option<u64>,
     pub show_confirm_modal: bool,
-    pub show_log_drawer: bool,
-    pub execution_logs: Vec<String>,
+    pub execution_logs: Vec<LogEntry>,
+    pub log_filter: LogFilter,
     pub last_clean_summary: Option<CleanSummary>,
+    pub last_error: Option<String>,
+    pub banner_dismissed: bool,
     pub status_message: String,
+    pub anim_phase: f32,
+    pub last_frame: Option<Instant>,
 }
 
 impl App {
@@ -83,21 +132,33 @@ impl App {
         let runner = SystemCommandRunner::new();
         let capabilities = HostCapabilities::from_host_env(&runner);
         let engine = Arc::new(Engine::for_capabilities(&capabilities));
-        let state = Self {
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let mut state = Self {
             engine,
             capabilities,
-            active_page: NavPage::Overview,
+            home_dir,
+            active_page: NavPage::SmartScan,
             phase: AppPhase::Idle,
             disk_usage: primary_disk_usage().ok(),
+            volume_info: primary_volume_info(),
             selection: CleanupSelection::empty(),
             keep_generations: 5,
             older_than_days: None,
             show_confirm_modal: false,
-            show_log_drawer: false,
-            execution_logs: vec!["BitJanitor ready. Starting initial smart scan...".to_string()],
+            execution_logs: Vec::new(),
+            log_filter: LogFilter::All,
             last_clean_summary: None,
+            last_error: None,
+            banner_dismissed: false,
             status_message: "Scanning system...".to_string(),
+            anim_phase: 0.0,
+            last_frame: None,
         };
+        state.push_log(
+            LogCategory::Scan,
+            false,
+            "BitJanitor ready. Starting initial smart scan...",
+        );
         (state, Task::done(Message::StartScan))
     }
 
@@ -110,11 +171,33 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        event::listen().map(Message::Event)
+        let events = event::listen().map(Message::Event);
+        if self.is_busy() {
+            Subscription::batch([events, window::frames().map(Message::AnimationTick)])
+        } else {
+            events
+        }
     }
 
     pub fn is_busy(&self) -> bool {
         self.phase != AppPhase::Idle
+    }
+
+    pub fn module_short_name<'a>(&'a self, module_id: &'a str) -> &'a str {
+        self.engine
+            .modules()
+            .iter()
+            .find(|m| m.id() == module_id)
+            .map_or(module_id, |m| m.short_name())
+    }
+
+    pub fn push_log(&mut self, category: LogCategory, is_notice: bool, message: impl Into<String>) {
+        self.execution_logs.push(LogEntry {
+            timestamp: Local::now().format("%H:%M:%S").to_string(),
+            category,
+            is_notice,
+            message: message.into(),
+        });
     }
 
     fn spawn_scan_task(&self) -> Task<Message> {
@@ -132,9 +215,11 @@ impl App {
                         older_than_days,
                     };
                     let du = primary_disk_usage().ok();
+                    let vol = primary_volume_info();
                     let reports = engine.scan_all(&ctx, None).map_err(|e| e.to_string())?;
                     Ok(ScanOutcome {
                         disk_usage: du,
+                        volume_info: vol,
                         reports,
                     })
                 })
@@ -183,6 +268,8 @@ impl App {
                     return Task::none();
                 }
                 self.phase = AppPhase::Scanning;
+                self.last_frame = None;
+                self.last_error = None;
                 let module_count = self.engine.modules().len();
                 let mod_noun = if module_count == 1 {
                     "module"
@@ -194,16 +281,21 @@ impl App {
                     Some(d) => format!(", min age {d}d"),
                     None => String::new(),
                 };
-                self.execution_logs.push(format!(
-                    "[scan] Starting smart scan (keep newest {}{age_note})...",
-                    self.keep_generations
-                ));
+                self.push_log(
+                    LogCategory::Scan,
+                    false,
+                    format!(
+                        "[scan] Starting smart scan (keep newest {}{age_note})...",
+                        self.keep_generations
+                    ),
+                );
                 self.spawn_scan_task()
             }
             Message::ScanFinished(Ok(outcome)) => {
                 self.phase = AppPhase::Idle;
+                self.last_frame = None;
                 self.disk_usage = outcome.disk_usage;
-
+                self.volume_info = outcome.volume_info;
                 self.selection = CleanupSelection::from_reports(outcome.reports);
 
                 let summary = self.selection.summary();
@@ -213,16 +305,24 @@ impl App {
                     format_bytes(summary.selected_bytes),
                     summary.selected_item_count
                 );
-                self.execution_logs
-                    .push(format!("[scan] {}", self.status_message));
+                self.push_log(
+                    LogCategory::Scan,
+                    false,
+                    format!("[scan] {}", self.status_message),
+                );
                 Task::none()
             }
             Message::ScanFinished(Err(err)) => {
                 self.phase = AppPhase::Idle;
+                self.last_frame = None;
+                self.banner_dismissed = false;
+                self.last_error = Some(format!("Scan failed: {err}"));
                 self.status_message = format!("Scan failed: {err}");
-                self.execution_logs
-                    .push(format!("[error] Scan failed: {err}"));
-                self.show_log_drawer = true;
+                self.push_log(
+                    LogCategory::Error,
+                    false,
+                    format!("[error] Scan failed: {err}"),
+                );
                 Task::none()
             }
             Message::ToggleCategory(module_id, checked) => {
@@ -296,18 +396,25 @@ impl App {
                 }
                 self.show_confirm_modal = false;
                 self.phase = AppPhase::Cleaning;
-                self.show_log_drawer = true;
+                self.last_frame = None;
+                self.last_error = None;
+                self.banner_dismissed = false;
                 self.status_message = if summary.requires_root {
                     crate::gui::copy::cleaning_prompt_status(HostPlatform::current()).to_string()
                 } else {
                     "Cleaning selected items...".to_string()
                 };
-                self.execution_logs
-                    .push(format!("[clean] {}", self.status_message));
+                self.push_log(
+                    LogCategory::Clean,
+                    summary.requires_root,
+                    format!("[clean] {}", self.status_message),
+                );
                 self.spawn_clean_task()
             }
             Message::CleanFinished(Ok(clean_reports)) => {
                 self.phase = AppPhase::Idle;
+                self.last_frame = None;
+                self.banner_dismissed = false;
                 let mut total_freed = 0u64;
                 let mut total_errors = 0usize;
 
@@ -315,12 +422,18 @@ impl App {
                     total_freed = total_freed.saturating_add(report.bytes_reclaimed);
                     total_errors += report.errors.len();
                     for log in report.logs {
-                        self.execution_logs
-                            .push(format!("[{}] {}", report.module_id, log));
+                        self.push_log(
+                            LogCategory::Clean,
+                            false,
+                            format!("[{}] {}", report.module_id, log),
+                        );
                     }
                     for err in report.errors {
-                        self.execution_logs
-                            .push(format!("[error:{}] {}", report.module_id, err));
+                        self.push_log(
+                            LogCategory::Error,
+                            false,
+                            format!("[error:{}] {}", report.module_id, err),
+                        );
                     }
                 }
 
@@ -334,6 +447,15 @@ impl App {
                     format_bytes(total_freed),
                     total_errors
                 );
+                self.push_log(
+                    if total_errors > 0 {
+                        LogCategory::Error
+                    } else {
+                        LogCategory::Clean
+                    },
+                    false,
+                    format!("[clean] {}", self.status_message),
+                );
 
                 // Refresh scan results and disk usage after clean
                 self.phase = AppPhase::Scanning;
@@ -341,18 +463,37 @@ impl App {
             }
             Message::CleanFinished(Err(err)) => {
                 self.phase = AppPhase::Idle;
+                self.last_frame = None;
+                self.banner_dismissed = false;
+                self.last_error = Some(format!("Clean failed: {err}"));
                 self.status_message = format!("Clean failed: {err}");
-                self.execution_logs
-                    .push(format!("[error] Clean failed: {err}"));
-                self.show_log_drawer = true;
+                self.push_log(
+                    LogCategory::Error,
+                    false,
+                    format!("[error] Clean failed: {err}"),
+                );
                 Task::none()
             }
-            Message::ToggleLogDrawer => {
-                self.show_log_drawer = !self.show_log_drawer;
+            Message::SetLogFilter(filter) => {
+                self.log_filter = filter;
                 Task::none()
             }
             Message::ClearLogs => {
                 self.execution_logs.clear();
+                Task::none()
+            }
+            Message::DismissBanner => {
+                self.banner_dismissed = true;
+                Task::none()
+            }
+            Message::AnimationTick(now) => {
+                if self.is_busy() {
+                    if let Some(prev) = self.last_frame {
+                        let dt = now.duration_since(prev).as_secs_f32().min(0.05);
+                        self.anim_phase = (self.anim_phase + dt * 0.85) % 1.0;
+                    }
+                    self.last_frame = Some(now);
+                }
                 Task::none()
             }
             Message::Event(Event::Keyboard(keyboard::Event::KeyPressed {
@@ -371,20 +512,17 @@ impl App {
     pub fn view(&self) -> Element<'_, Message> {
         let sidebar = views::sidebar::view(self);
         let main_body = match &self.active_page {
-            NavPage::Overview => views::overview::view(self),
-            NavPage::Category(id) => views::detail::view(self, id),
+            NavPage::SmartScan => views::overview::view(self),
+            NavPage::ModuleDetail(id) => views::detail::view(self, id),
+            NavPage::ExecutionLogs => views::logs::view(self),
+            NavPage::DiskAnalyzer => views::roadmap::disk_analyzer_view(),
+            NavPage::ScheduledClean => views::roadmap::scheduled_clean_view(),
         };
-
-        let mut right_pane = column![main_body].spacing(14).width(Fill).height(Fill);
-        if self.show_log_drawer {
-            right_pane = right_pane.push(views::logs::view(self));
-        }
 
         let base = container(
             row![
                 sidebar,
-                container(right_pane)
-                    .padding(20)
+                container(main_body)
                     .width(Fill)
                     .height(Fill)
                     .style(theme::canvas_style),
@@ -422,5 +560,45 @@ impl App {
         } else {
             base.into()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_entry_matches_filters_accurately() {
+        let scan = LogEntry {
+            timestamp: "12:00:00".into(),
+            category: LogCategory::Scan,
+            is_notice: false,
+            message: "[scan] ok".into(),
+        };
+        let clean = LogEntry {
+            timestamp: "12:00:01".into(),
+            category: LogCategory::Clean,
+            is_notice: true,
+            message: "[clean] running".into(),
+        };
+        let err = LogEntry {
+            timestamp: "12:00:02".into(),
+            category: LogCategory::Error,
+            is_notice: false,
+            message: "[error] failed".into(),
+        };
+
+        assert!(scan.matches(LogFilter::All));
+        assert!(scan.matches(LogFilter::Scan));
+        assert!(!scan.matches(LogFilter::Clean));
+        assert!(!scan.matches(LogFilter::Errors));
+
+        assert!(clean.matches(LogFilter::All));
+        assert!(clean.matches(LogFilter::Clean));
+        assert!(!clean.matches(LogFilter::Scan));
+
+        assert!(err.matches(LogFilter::All));
+        assert!(err.matches(LogFilter::Errors));
+        assert!(!err.matches(LogFilter::Clean));
     }
 }

@@ -29,6 +29,25 @@ pub struct DiskUsage {
     pub used_bytes: u64,
 }
 
+/// Optional device and filesystem type metadata for a mounted volume.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    pub device: Option<String>,
+    pub fs_type: Option<String>,
+}
+
+impl VolumeInfo {
+    /// Formats a concise telemetry label such as `nvme0n1p1 · BTRFS` or `APFS`.
+    pub fn display_label(&self) -> Option<String> {
+        match (&self.device, &self.fs_type) {
+            (Some(dev), Some(fs)) => Some(format!("{dev} · {fs}")),
+            (Some(dev), None) => Some(dev.clone()),
+            (None, Some(fs)) => Some(fs.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
 impl DiskUsage {
     /// Returns used space ratio in `[0.0, 1.0]`.
     pub fn used_ratio(&self) -> f32 {
@@ -145,6 +164,79 @@ pub fn primary_disk_usage() -> Result<DiskUsage> {
     disk_usage(primary_disk_path())
 }
 
+/// Queries device and filesystem metadata for [`primary_disk_path`].
+#[cfg(target_os = "macos")]
+pub fn primary_volume_info() -> VolumeInfo {
+    let path = primary_disk_path();
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return VolumeInfo::default();
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return VolumeInfo::default();
+    }
+    let device = unsafe { std::ffi::CStr::from_ptr(stat.f_mntfromname.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .strip_prefix("/dev/")
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_ascii_uppercase();
+    VolumeInfo {
+        device,
+        fs_type: (!fs_type.is_empty()).then_some(fs_type),
+    }
+}
+
+/// Parses `/proc/mounts`-formatted lines and returns [`VolumeInfo`] for `mount_point`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn parse_proc_mounts(content: &str, mount_point: &str) -> VolumeInfo {
+    let mut matched = VolumeInfo::default();
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let target_unescaped = target.replace("\\040", " ");
+        if target_unescaped != mount_point || fstype == "rootfs" {
+            continue;
+        }
+        let device = if source == "none" || source.is_empty() {
+            None
+        } else if let Some(rest) = source.strip_prefix("/dev/") {
+            Path::new(rest)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .or_else(|| Some(rest.to_string()))
+        } else {
+            Some(source.to_string())
+        };
+        let fs_upper = fstype.trim().to_ascii_uppercase();
+        matched = VolumeInfo {
+            device,
+            fs_type: (!fs_upper.is_empty()).then_some(fs_upper),
+        };
+    }
+    matched
+}
+
+/// Queries device and filesystem metadata for [`primary_disk_path`].
+#[cfg(not(target_os = "macos"))]
+pub fn primary_volume_info() -> VolumeInfo {
+    let Ok(content) = std::fs::read_to_string("/proc/mounts") else {
+        return VolumeInfo::default();
+    };
+    let mount_point = primary_disk_path().to_string_lossy();
+    parse_proc_mounts(&content, &mount_point)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +254,45 @@ mod tests {
         assert!(usage.total_bytes > 0);
         assert!((0.0..=100.0).contains(&usage.used_percent()));
         assert!(!primary_disk_label().is_empty());
+    }
+
+    #[test]
+    fn volume_info_display_label_formats_device_and_fs() {
+        assert_eq!(
+            VolumeInfo {
+                device: Some("nvme0n1p1".into()),
+                fs_type: Some("BTRFS".into()),
+            }
+            .display_label()
+            .as_deref(),
+            Some("nvme0n1p1 · BTRFS")
+        );
+        assert_eq!(
+            VolumeInfo {
+                device: None,
+                fs_type: Some("APFS".into()),
+            }
+            .display_label()
+            .as_deref(),
+            Some("APFS")
+        );
+        assert_eq!(VolumeInfo::default().display_label(), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn parse_proc_mounts_extracts_last_real_root_mount() {
+        let sample = "\
+rootfs / rootfs rw 0 0
+/dev/nvme0n1p2 / btrfs rw,relatime,ssd,space_cache=v2 0 0
+proc /proc proc rw,nosuid,nodev,noexec 0 0
+/dev/nvme0n1p1 /boot vfat rw 0 0
+";
+        let info = parse_proc_mounts(sample, "/");
+        assert_eq!(info.device.as_deref(), Some("nvme0n1p2"));
+        assert_eq!(info.fs_type.as_deref(), Some("BTRFS"));
+
+        let missing = parse_proc_mounts(sample, "/mnt/missing");
+        assert_eq!(missing, VolumeInfo::default());
     }
 }

@@ -1,103 +1,188 @@
 use crate::core::format::format_bytes;
+use crate::core::sys::primary_disk_label;
 use crate::gui::app::{App, Message, NavPage};
-use crate::gui::theme;
-use iced::widget::{button, column, container, row, rule, scrollable, space, text};
+use crate::gui::{icons, theme};
+use iced::widget::{button, column, container, progress_bar, row, space, text};
 use iced::{Alignment, Element, Fill};
 
-pub fn view(app: &App) -> Element<'_, Message> {
-    let header = column![
-        text("BitJanitor").size(22).color(theme::TEXT_PRIMARY),
-        text(crate::gui::copy::sidebar_subtitle(&app.capabilities))
-            .size(12)
-            .color(theme::TEXT_MUTED),
-    ]
-    .spacing(2);
-
-    let overview_active = app.active_page == NavPage::Overview;
-    let total_badge = if app.selection.is_empty() {
-        "—".to_string()
+fn nav_item<'a>(
+    label: &'static str,
+    svg_bytes: &'static [u8],
+    active: bool,
+    badge: Option<(String, bool)>,
+    target: NavPage,
+) -> Element<'a, Message> {
+    let icon_color = if active {
+        theme::PRIMARY
     } else {
-        format_bytes(app.selection.summary().total_reclaimable_bytes)
+        theme::ON_SURFACE_VARIANT
     };
 
-    let overview_btn = button(
-        row![
-            text("Overview").size(14),
-            space::horizontal(),
-            text(total_badge).size(12).color(if overview_active {
-                theme::ACCENT_BLUE
-            } else {
-                theme::TEXT_MUTED
-            }),
-        ]
-        .align_y(Alignment::Center)
-        .width(Fill),
-    )
-    .width(Fill)
-    .padding([10, 12])
-    .style(theme::nav_button(overview_active))
-    .on_press(Message::Navigate(NavPage::Overview));
+    let mut content = row![
+        icons::icon(svg_bytes, 18.0, icon_color),
+        text(label).size(13).font(theme::FONT_SANS_SEMIBOLD),
+        space::horizontal(),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Fill);
 
-    let mut category_list = column![].spacing(6);
-    for module in app.engine.modules() {
-        let mod_id = module.id().to_string();
-        let active = app.active_page == NavPage::Category(mod_id.clone());
-        let report = app.selection.report(&mod_id);
-        let size_label = match report {
-            Some(r) if !r.available => "N/A".to_string(),
-            Some(r) => format_bytes(r.total_bytes()),
-            None => "—".to_string(),
+    if let Some((badge_text, highlight)) = badge {
+        let fg = if highlight {
+            theme::PRIMARY
+        } else {
+            theme::ON_SURFACE_VARIANT
         };
+        let pill = container(text(badge_text).size(11).font(theme::FONT_MONO).color(fg))
+            .padding([2, 7])
+            .style(move |_| {
+                theme::pill_badge_style(fg, theme::SURFACE_CONTAINER, theme::OUTLINE_VARIANT)
+            });
+        content = content.push(pill);
+    }
 
-        let short_name = module.short_name();
-
-        let btn = button(
-            row![
-                text(short_name).size(13),
-                space::horizontal(),
-                text(size_label).size(12).color(if active {
-                    theme::ACCENT_BLUE
-                } else {
-                    theme::TEXT_MUTED
-                }),
-            ]
-            .align_y(Alignment::Center)
-            .width(Fill),
-        )
+    button(content)
         .width(Fill)
         .padding([9, 12])
         .style(theme::nav_button(active))
-        .on_press(Message::Navigate(NavPage::Category(mod_id)));
+        .on_press(Message::Navigate(target))
+        .into()
+}
 
-        category_list = category_list.push(btn);
+pub fn view(app: &App) -> Element<'_, Message> {
+    let brand_icon = container(icons::icon(icons::BRAND_CLEAN, 18.0, theme::ON_PRIMARY))
+        .width(32)
+        .height(32)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(theme::brand_icon_box_style);
+
+    let brand_header = row![
+        brand_icon,
+        column![
+            text("BitJanitor")
+                .size(14)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::ON_SURFACE),
+            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::ON_SURFACE_VARIANT),
+        ]
+        .spacing(1),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let smart_scan_active = matches!(
+        app.active_page,
+        NavPage::SmartScan | NavPage::ModuleDetail(_)
+    );
+    let logs_active = app.active_page == NavPage::ExecutionLogs;
+    let analyzer_active = app.active_page == NavPage::DiskAnalyzer;
+    let scheduled_active = app.active_page == NavPage::ScheduledClean;
+
+    let nav_items = column![
+        nav_item(
+            "Smart Scan",
+            icons::RADAR,
+            smart_scan_active,
+            None,
+            NavPage::SmartScan,
+        ),
+        nav_item(
+            "Execution Logs",
+            icons::TERMINAL,
+            logs_active,
+            Some((app.execution_logs.len().to_string(), logs_active)),
+            NavPage::ExecutionLogs,
+        ),
+        nav_item(
+            "Disk Analyzer",
+            icons::DONUT_LARGE,
+            analyzer_active,
+            Some(("Soon".to_string(), analyzer_active)),
+            NavPage::DiskAnalyzer,
+        ),
+        nav_item(
+            "Scheduled Clean",
+            icons::SCHEDULE,
+            scheduled_active,
+            Some(("Soon".to_string(), scheduled_active)),
+            NavPage::ScheduledClean,
+        ),
+    ]
+    .spacing(4);
+
+    let mut volume_col = column![
+        row![
+            text(primary_disk_label())
+                .size(12)
+                .font(theme::FONT_SANS_SEMIBOLD)
+                .color(theme::ON_SURFACE),
+            space::horizontal(),
+            container(space::horizontal())
+                .width(8)
+                .height(8)
+                .style(theme::status_dot_style(theme::SECONDARY)),
+        ]
+        .align_y(Alignment::Center)
+        .width(Fill),
+    ]
+    .spacing(6);
+
+    if let Some(vol_label) = app.volume_info.display_label() {
+        volume_col = volume_col.push(
+            text(vol_label)
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::ON_SURFACE_VARIANT),
+        );
     }
 
-    let log_label = if app.show_log_drawer {
-        format!("Hide Logs ({})", app.execution_logs.len())
+    if let Some(du) = app.disk_usage {
+        volume_col = volume_col
+            .push(
+                progress_bar(0.0..=100.0, du.used_percent())
+                    .girth(6)
+                    .style(theme::disk_bar_style),
+            )
+            .push(
+                text(format!(
+                    "{} free / {}",
+                    format_bytes(du.available_bytes),
+                    format_bytes(du.total_bytes)
+                ))
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::PRIMARY),
+            );
     } else {
-        format!("Execution Logs ({})", app.execution_logs.len())
-    };
-    let log_btn = button(text(log_label).size(13))
+        volume_col = volume_col.push(
+            text("Disk usage unavailable")
+                .size(11)
+                .font(theme::FONT_MONO)
+                .color(theme::ON_SURFACE_VARIANT),
+        );
+    }
+
+    let volume_card = container(volume_col)
+        .padding(12)
         .width(Fill)
-        .padding([8, 12])
-        .style(theme::secondary_button)
-        .on_press(Message::ToggleLogDrawer);
+        .style(theme::volume_card_style);
 
     let content = column![
-        header,
-        rule::horizontal(1),
-        overview_btn,
-        text("CATEGORIES").size(11).color(theme::TEXT_MUTED),
-        scrollable(category_list).height(Fill),
-        rule::horizontal(1),
-        log_btn,
+        container(brand_header).padding([4, 6]),
+        nav_items,
+        space::vertical(),
+        volume_card,
     ]
-    .spacing(12)
+    .spacing(20)
     .width(Fill)
     .height(Fill);
 
     container(content)
-        .width(260)
+        .width(224)
         .height(Fill)
         .padding(16)
         .style(theme::sidebar_style)

@@ -1,8 +1,8 @@
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::gui::app::{App, Message};
-use crate::gui::theme;
-use iced::widget::{button, column, container, row, rule, space, text};
+use crate::gui::{icons, theme};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -12,45 +12,59 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let needs_root = summary.requires_root;
     let has_caution = summary.has_caution;
 
-    let title = "Confirm Cleanup";
-
-    let mut breakdown = column![].spacing(6);
+    let mut breakdown = column![].spacing(8);
     for mod_summary in app.selection.selected_module_summaries() {
+        let item_noun = if mod_summary.selected_count == 1 {
+            "item"
+        } else {
+            "items"
+        };
         breakdown = breakdown.push(
             row![
                 text(format!(
-                    "{} ({} item(s))",
+                    "{} ({} {item_noun})",
                     mod_summary.module_name, mod_summary.selected_count
                 ))
-                .size(13)
-                .color(theme::TEXT_PRIMARY),
+                .size(14)
+                .color(theme::ON_SURFACE),
                 space::horizontal(),
                 text(format!("~{}", format_bytes(mod_summary.selected_bytes)))
                     .size(13)
-                    .color(theme::ACCENT_BLUE),
+                    .font(theme::FONT_MONO_MEDIUM)
+                    .color(theme::PRIMARY),
             ]
+            .align_y(Alignment::Center)
             .width(Fill),
         );
     }
+
+    let breakdown_scroll = container(scrollable(breakdown).width(Fill))
+        .max_height(220.0)
+        .width(Fill);
 
     let mut notices = column![].spacing(8);
 
     if needs_root {
         notices = notices.push(
             container(
-                text(crate::gui::copy::privilege_modal_notice(
-                    HostPlatform::current(),
-                ))
-                .size(12)
-                .color(theme::RISK_MODERATE_FG),
+                row![
+                    icons::icon(icons::ADMIN_SHIELD, 18.0, theme::ON_TERTIARY_CONTAINER),
+                    text(crate::gui::copy::privilege_modal_notice(
+                        HostPlatform::current(),
+                    ))
+                    .size(13)
+                    .color(theme::ON_TERTIARY_CONTAINER),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Start),
             )
             .padding(10)
             .width(Fill)
             .style(|_| {
-                theme::badge_container_style(
-                    theme::RISK_MODERATE_FG,
-                    theme::RISK_MODERATE_BG,
-                    theme::RISK_MODERATE_BORDER,
+                theme::banner_style(
+                    theme::ON_TERTIARY_CONTAINER,
+                    theme::TERTIARY_CONTAINER,
+                    theme::with_alpha(theme::TERTIARY, 0.35),
                 )
             }),
         );
@@ -76,50 +90,63 @@ pub fn view(app: &App) -> Element<'_, Message> {
         };
 
         notices = notices.push(
-            container(text(caution_copy).size(12).color(theme::RISK_CAUTION_FG))
-                .padding(10)
-                .width(Fill)
-                .style(|_| {
-                    theme::badge_container_style(
-                        theme::RISK_CAUTION_FG,
-                        theme::RISK_CAUTION_BG,
-                        theme::RISK_CAUTION_BORDER,
-                    )
-                }),
+            container(
+                row![
+                    icons::icon(icons::WARNING, 18.0, theme::ON_ERROR_CONTAINER),
+                    text(caution_copy).size(13).color(theme::ON_ERROR_CONTAINER),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Start),
+            )
+            .padding(10)
+            .width(Fill)
+            .style(|_| {
+                theme::banner_style(
+                    theme::ON_ERROR_CONTAINER,
+                    theme::ERROR_CONTAINER,
+                    theme::with_alpha(theme::ERROR, 0.35),
+                )
+            }),
         );
     }
 
-    let confirm_btn = button(text("Clean Now").size(14))
-        .padding([9, 18])
+    let confirm_btn = button(text("Clean Now").size(13).font(theme::FONT_SANS_SEMIBOLD))
+        .padding([8, 18])
         .style(theme::danger_button)
         .on_press(Message::ConfirmClean);
 
-    let cancel_btn = button(text("Cancel").size(14))
-        .padding([9, 18])
+    let cancel_btn = button(text("Cancel").size(13).font(theme::FONT_SANS_SEMIBOLD))
+        .padding([8, 18])
         .style(theme::secondary_button)
         .on_press(Message::CancelCleanModal);
 
     container(
         column![
-            text(title).size(20).color(theme::TEXT_PRIMARY),
-            text(format!(
-                "{total_items} item(s) selected · ~{} estimated space to free",
-                format_bytes(total_bytes)
-            ))
-            .size(13)
-            .color(theme::TEXT_MUTED),
+            column![
+                text("Confirm Cleanup")
+                    .size(20)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::ON_SURFACE),
+                text(format!(
+                    "{total_items} item(s) selected · ~{} estimated space to free",
+                    format_bytes(total_bytes)
+                ))
+                .size(13)
+                .color(theme::ON_SURFACE_VARIANT),
+            ]
+            .spacing(4),
             rule::horizontal(1),
-            breakdown,
+            breakdown_scroll,
             notices,
             row![space::horizontal(), cancel_btn, confirm_btn]
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .width(Fill),
         ]
-        .spacing(14),
+        .spacing(16),
     )
     .width(520)
-    .padding(22)
+    .padding(24)
     .style(theme::modal_card_style)
     .into()
 }

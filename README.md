@@ -304,7 +304,7 @@ See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-i
 
 - `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform.rs`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
 - `src/cli/` (`bit_janitor::cli`) — `clap` CLI (`modules`, `scan`, `clean`) and human/JSON formatters.
-- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode GUI with capability-driven sidebar, overview + disk usage meter, category & risk badges, retention/min-age controls, warnings, dynamic Caution confirmation modal, and collapsible execution log drawer.
+- `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode GUI ("Midnight Utility System") with persistent navigation + root/data volume telemetry sidebar, Smart Scan circular hero ring + responsive module gauge card grid, Module Detail table with retention/min-age controls and warnings, dynamic Caution confirmation modal, full-page timestamped Execution Logs with severity filters, and Coming Soon roadmap previews.
 - `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
 - `.github/workflows/` & `release-please-config.json` — CI checks (`ci.yml`) and automated semantic versioning, changelog generation, and multi-platform binary release publishing (`release.yml` via `release-please`).
 

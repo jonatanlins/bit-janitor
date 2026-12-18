@@ -1,50 +1,85 @@
 use crate::core::types::RiskLevel;
-use iced::widget::{button, container, progress_bar};
-use iced::{Border, Color, Theme};
+use iced::font::{self, Family, Weight};
+use iced::widget::{button, checkbox, container, progress_bar};
+use iced::{Border, Color, Font, Shadow, Theme, Vector};
 
-pub const BG_CANVAS: Color = Color::from_rgb(0.059, 0.067, 0.090); // #0F1117
-pub const BG_SIDEBAR: Color = Color::from_rgb(0.082, 0.094, 0.133); // #151822
-pub const BG_CARD: Color = Color::from_rgb(0.106, 0.122, 0.173); // #1B1F2C
-pub const BG_CARD_ALT: Color = Color::from_rgb(0.133, 0.153, 0.216); // #222737
-pub const BORDER_SUBTLE: Color = Color::from_rgb(0.157, 0.180, 0.251); // #282E40
+// BitJanitor Midnight Utility System — Dark Mode Palette
+pub const SURFACE: Color = Color::from_rgb8(0x15, 0x19, 0x2B);
+pub const SURFACE_DIM: Color = Color::from_rgb8(0x10, 0x14, 0x23);
+pub const SURFACE_CONTAINER_LOW: Color = Color::from_rgb8(0x1B, 0x21, 0x38);
+pub const SURFACE_CONTAINER: Color = Color::from_rgb8(0x21, 0x28, 0x42);
+pub const SURFACE_BRIGHT: Color = Color::from_rgb8(0x2A, 0x33, 0x52);
+pub const SURFACE_CONTAINER_HIGHEST: Color = Color::from_rgb8(0x33, 0x3E, 0x63);
+pub const SURFACE_VARIANT: Color = Color::from_rgb8(0x1E, 0x3A, 0x5F);
 
-pub const TEXT_PRIMARY: Color = Color::from_rgb(0.886, 0.910, 0.941); // #E2E8F0
-pub const TEXT_MUTED: Color = Color::from_rgb(0.580, 0.639, 0.722); // #94A3B8
+pub const OUTLINE: Color = Color::from_rgb8(0x64, 0x74, 0x8B);
+pub const OUTLINE_VARIANT: Color = Color::from_rgb8(0x2E, 0x38, 0x59);
 
-pub const ACCENT_BLUE: Color = Color::from_rgb(0.424, 0.620, 0.973); // #6C9EF8
-pub const ACCENT_BLUE_HOVER: Color = Color::from_rgb(0.498, 0.690, 0.980);
-pub const ACCENT_BLUE_TINT: Color = Color::from_rgb(0.118, 0.165, 0.267);
+pub const ON_SURFACE: Color = Color::from_rgb8(0xF1, 0xF5, 0xF9);
+pub const ON_SURFACE_VARIANT: Color = Color::from_rgb8(0x95, 0xA4, 0xB8);
 
-pub const RISK_SAFE_FG: Color = Color::from_rgb(0.204, 0.827, 0.600); // #34D399
-pub const RISK_SAFE_BG: Color = Color::from_rgb(0.071, 0.192, 0.157);
-pub const RISK_SAFE_BORDER: Color = Color::from_rgb(0.133, 0.353, 0.282);
+pub const PRIMARY: Color = Color::from_rgb8(0x38, 0xBD, 0xF8);
+pub const ON_PRIMARY: Color = Color::from_rgb8(0x08, 0x2F, 0x49);
+pub const PRIMARY_CONTAINER: Color = Color::from_rgb8(0x02, 0x84, 0xC7);
 
-pub const RISK_MODERATE_FG: Color = Color::from_rgb(0.984, 0.749, 0.141); // #FBBF24
-pub const RISK_MODERATE_BG: Color = Color::from_rgb(0.200, 0.157, 0.078);
-pub const RISK_MODERATE_BORDER: Color = Color::from_rgb(0.400, 0.302, 0.118);
+pub const SECONDARY: Color = Color::from_rgb8(0x34, 0xD3, 0x99);
+pub const SECONDARY_CONTAINER: Color = Color::from_rgb8(0x06, 0x4E, 0x3B);
+pub const ON_SECONDARY_CONTAINER: Color = Color::from_rgb8(0xA7, 0xF3, 0xD0);
 
-pub const RISK_CAUTION_FG: Color = Color::from_rgb(0.973, 0.443, 0.443); // #F87171
-pub const RISK_CAUTION_BG: Color = Color::from_rgb(0.220, 0.098, 0.114);
-pub const RISK_CAUTION_BORDER: Color = Color::from_rgb(0.431, 0.161, 0.196);
+pub const TERTIARY: Color = Color::from_rgb8(0xFB, 0xBF, 0x24);
+pub const TERTIARY_CONTAINER: Color = Color::from_rgb8(0x78, 0x35, 0x0F);
+pub const ON_TERTIARY_CONTAINER: Color = Color::from_rgb8(0xFD, 0xE6, 0x8A);
 
-pub const CATEGORY_BADGE_FG: Color = TEXT_MUTED;
-pub const CATEGORY_BADGE_BG: Color = BG_CARD_ALT;
-pub const CATEGORY_BADGE_BORDER: Color = BORDER_SUBTLE;
+pub const ERROR: Color = Color::from_rgb8(0xF8, 0x71, 0x71);
+pub const ON_ERROR: Color = Color::from_rgb8(0x45, 0x0A, 0x0A);
+pub const ERROR_CONTAINER: Color = Color::from_rgb8(0x7F, 0x1D, 0x1D);
+pub const ON_ERROR_CONTAINER: Color = Color::from_rgb8(0xFE, 0xCA, 0xCA);
+
+// Typography helpers (system sans + Font::MONOSPACE)
+pub const FONT_SANS_MEDIUM: Font = Font {
+    weight: Weight::Medium,
+    ..Font::DEFAULT
+};
+pub const FONT_SANS_SEMIBOLD: Font = Font {
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
+pub const FONT_SANS_BOLD: Font = Font {
+    weight: Weight::Bold,
+    ..Font::DEFAULT
+};
+pub const FONT_MONO: Font = Font::MONOSPACE;
+pub const FONT_MONO_MEDIUM: Font = Font {
+    family: Family::Monospace,
+    weight: Weight::Medium,
+    stretch: font::Stretch::Normal,
+    style: font::Style::Normal,
+};
+pub const FONT_MONO_SEMIBOLD: Font = Font {
+    family: Family::Monospace,
+    weight: Weight::Semibold,
+    stretch: font::Stretch::Normal,
+    style: font::Style::Normal,
+};
+
+pub fn with_alpha(color: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..color }
+}
 
 pub fn canvas_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(BG_CANVAS.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(SURFACE.into()),
+        text_color: Some(ON_SURFACE),
         ..container::Style::default()
     }
 }
 
 pub fn sidebar_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(BG_SIDEBAR.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(SURFACE_CONTAINER_LOW.into()),
+        text_color: Some(ON_SURFACE),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: OUTLINE_VARIANT,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -52,12 +87,25 @@ pub fn sidebar_style(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn card_style(_theme: &Theme) -> container::Style {
+pub fn top_bar_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(BG_CARD.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(SURFACE.into()),
+        text_color: Some(ON_SURFACE),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn volume_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE_CONTAINER.into()),
+        text_color: Some(ON_SURFACE),
+        border: Border {
+            color: OUTLINE_VARIANT,
             width: 1.0,
             radius: 12.0.into(),
         },
@@ -65,12 +113,102 @@ pub fn card_style(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn item_row_style(_theme: &Theme) -> container::Style {
+pub fn card_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(BG_CARD_ALT.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(SURFACE_CONTAINER.into()),
+        text_color: Some(ON_SURFACE),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn module_card_style(selected: bool, dimmed: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let border_color = if selected {
+            with_alpha(PRIMARY, 0.72)
+        } else {
+            OUTLINE_VARIANT
+        };
+        let shadow = if selected {
+            Shadow {
+                color: with_alpha(PRIMARY, 0.14),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 16.0,
+            }
+        } else {
+            Shadow::default()
+        };
+        let bg = if dimmed && !selected {
+            SURFACE_CONTAINER_LOW
+        } else {
+            SURFACE_CONTAINER
+        };
+        container::Style {
+            background: Some(bg.into()),
+            text_color: Some(if dimmed && !selected {
+                ON_SURFACE_VARIANT
+            } else {
+                ON_SURFACE
+            }),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            shadow,
+            ..container::Style::default()
+        }
+    }
+}
+
+pub fn table_container_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE_CONTAINER.into()),
+        text_color: Some(ON_SURFACE),
+        border: Border {
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn table_header_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE_CONTAINER_LOW.into()),
+        text_color: Some(ON_SURFACE_VARIANT),
+        border: Border {
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn table_row_style(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(if selected {
+            SURFACE_VARIANT.into()
+        } else {
+            SURFACE_CONTAINER.into()
+        }),
+        text_color: Some(ON_SURFACE),
+        ..container::Style::default()
+    }
+}
+
+pub fn stepper_pill_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE_CONTAINER_LOW.into()),
+        text_color: Some(ON_SURFACE),
+        border: Border {
+            color: OUTLINE_VARIANT,
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -78,40 +216,83 @@ pub fn item_row_style(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn log_panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE_DIM.into()),
+        text_color: Some(ON_SURFACE),
+        border: Border {
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn modal_card_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(BG_SIDEBAR.into()),
-        text_color: Some(TEXT_PRIMARY),
+        background: Some(SURFACE_CONTAINER_LOW.into()),
+        text_color: Some(ON_SURFACE),
         border: Border {
-            color: ACCENT_BLUE,
+            color: PRIMARY,
             width: 1.0,
-            radius: 14.0.into(),
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: with_alpha(Color::BLACK, 0.55),
+            offset: Vector::new(0.0, 12.0),
+            blur_radius: 32.0,
         },
         ..container::Style::default()
     }
 }
 
-pub fn log_drawer_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(BG_SIDEBAR.into()),
-        text_color: Some(TEXT_PRIMARY),
-        border: Border {
-            color: BORDER_SUBTLE,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-pub fn badge_container_style(fg: Color, bg: Color, border_color: Color) -> container::Style {
+pub fn pill_badge_style(fg: Color, bg: Color, border_color: Color) -> container::Style {
     container::Style {
         background: Some(bg.into()),
         text_color: Some(fg),
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 9999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn banner_style(fg: Color, bg: Color, border_color: Color) -> container::Style {
+    container::Style {
+        background: Some(bg.into()),
+        text_color: Some(fg),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn brand_icon_box_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(PRIMARY.into()),
+        text_color: Some(ON_PRIMARY),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn status_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(color.into()),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 9999.0.into(),
         },
         ..container::Style::default()
     }
@@ -119,21 +300,37 @@ pub fn badge_container_style(fg: Color, bg: Color, border_color: Color) -> conta
 
 pub fn risk_colors(risk: RiskLevel) -> (Color, Color, Color) {
     match risk {
-        RiskLevel::Safe => (RISK_SAFE_FG, RISK_SAFE_BG, RISK_SAFE_BORDER),
-        RiskLevel::Moderate => (RISK_MODERATE_FG, RISK_MODERATE_BG, RISK_MODERATE_BORDER),
-        RiskLevel::Caution => (RISK_CAUTION_FG, RISK_CAUTION_BG, RISK_CAUTION_BORDER),
+        RiskLevel::Safe => (
+            ON_SECONDARY_CONTAINER,
+            SECONDARY_CONTAINER,
+            with_alpha(SECONDARY, 0.35),
+        ),
+        RiskLevel::Moderate => (
+            ON_TERTIARY_CONTAINER,
+            TERTIARY_CONTAINER,
+            with_alpha(TERTIARY, 0.35),
+        ),
+        RiskLevel::Caution => (ON_ERROR_CONTAINER, ERROR_CONTAINER, with_alpha(ERROR, 0.35)),
+    }
+}
+
+pub fn risk_accent_color(risk: RiskLevel) -> Color {
+    match risk {
+        RiskLevel::Safe => SECONDARY,
+        RiskLevel::Moderate => TERTIARY,
+        RiskLevel::Caution => ERROR,
     }
 }
 
 pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => ACCENT_BLUE_HOVER,
-        button::Status::Disabled => Color::from_rgb(0.22, 0.27, 0.36),
-        button::Status::Active => ACCENT_BLUE,
+        button::Status::Hovered | button::Status::Pressed => PRIMARY_CONTAINER,
+        button::Status::Disabled => SURFACE_CONTAINER_HIGHEST,
+        button::Status::Active => PRIMARY,
     };
     let fg = match status {
-        button::Status::Disabled => TEXT_MUTED,
-        _ => Color::from_rgb(0.05, 0.07, 0.11),
+        button::Status::Disabled => ON_SURFACE_VARIANT,
+        _ => ON_PRIMARY,
     };
     button::Style {
         background: Some(bg.into()),
@@ -149,14 +346,19 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
 
 pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.18, 0.21, 0.29),
-        _ => BG_CARD_ALT,
+        button::Status::Hovered | button::Status::Pressed => SURFACE_BRIGHT,
+        button::Status::Disabled => SURFACE_CONTAINER_LOW,
+        button::Status::Active => SURFACE_CONTAINER,
+    };
+    let fg = match status {
+        button::Status::Disabled => OUTLINE,
+        _ => ON_SURFACE,
     };
     button::Style {
         background: Some(bg.into()),
-        text_color: TEXT_PRIMARY,
+        text_color: fg,
         border: Border {
-            color: BORDER_SUBTLE,
+            color: OUTLINE_VARIANT,
             width: 1.0,
             radius: 8.0.into(),
         },
@@ -166,13 +368,13 @@ pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style
 
 pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.98, 0.36, 0.36),
-        button::Status::Disabled => Color::from_rgb(0.28, 0.17, 0.18),
-        button::Status::Active => Color::from_rgb(0.88, 0.29, 0.29),
+        button::Status::Hovered | button::Status::Pressed => with_alpha(ERROR, 0.88),
+        button::Status::Disabled => ERROR_CONTAINER,
+        button::Status::Active => ERROR,
     };
     let fg = match status {
-        button::Status::Disabled => TEXT_MUTED,
-        _ => Color::WHITE,
+        button::Status::Disabled => ON_SURFACE_VARIANT,
+        _ => ON_ERROR,
     };
     button::Style {
         background: Some(bg.into()),
@@ -189,20 +391,27 @@ pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
 pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let bg = if active {
-            ACCENT_BLUE_TINT
+            SURFACE_VARIANT
         } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            BG_CARD_ALT
+            SURFACE_CONTAINER
         } else {
             Color::TRANSPARENT
         };
         let border_color = if active {
-            ACCENT_BLUE
+            with_alpha(PRIMARY, 0.45)
         } else {
             Color::TRANSPARENT
         };
+        let text_color = if active {
+            PRIMARY
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            ON_SURFACE
+        } else {
+            ON_SURFACE_VARIANT
+        };
         button::Style {
             background: Some(bg.into()),
-            text_color: if active { ACCENT_BLUE } else { TEXT_PRIMARY },
+            text_color,
             border: Border {
                 color: border_color,
                 width: if active { 1.0 } else { 0.0 },
@@ -213,14 +422,134 @@ pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
+pub fn pill_filter_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            PRIMARY
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            SURFACE_BRIGHT
+        } else {
+            SURFACE_CONTAINER_LOW
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: if active {
+                ON_PRIMARY
+            } else {
+                ON_SURFACE_VARIANT
+            },
+            border: Border {
+                color: if active {
+                    Color::TRANSPARENT
+                } else {
+                    OUTLINE_VARIANT
+                },
+                width: if active { 0.0 } else { 1.0 },
+                radius: 9999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn circular_check_button(
+    checked: bool,
+    disabled: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if checked {
+            if disabled {
+                SURFACE_CONTAINER_HIGHEST
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                PRIMARY_CONTAINER
+            } else {
+                PRIMARY
+            }
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) && !disabled {
+            SURFACE_BRIGHT
+        } else {
+            SURFACE_CONTAINER_LOW
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: if checked { ON_PRIMARY } else { OUTLINE },
+            border: Border {
+                color: if checked { PRIMARY } else { OUTLINE },
+                width: 1.5,
+                radius: 9999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn transparent_card_button(_theme: &Theme, _status: button::Status) -> button::Style {
+    button::Style {
+        background: None,
+        text_color: ON_SURFACE,
+        border: Border::default(),
+        ..button::Style::default()
+    }
+}
+
+pub fn hero_ring_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => with_alpha(SURFACE_BRIGHT, 0.25),
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: ON_SURFACE,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 9999.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn link_text_button(_theme: &Theme, _status: button::Status) -> button::Style {
+    button::Style {
+        background: None,
+        text_color: ON_SURFACE,
+        border: Border::default(),
+        ..button::Style::default()
+    }
+}
+
 pub fn disk_bar_style(_theme: &Theme) -> progress_bar::Style {
     progress_bar::Style {
-        background: BG_CARD_ALT.into(),
-        bar: ACCENT_BLUE.into(),
+        background: SURFACE_CONTAINER_LOW.into(),
+        bar: PRIMARY.into(),
         border: Border {
-            color: BORDER_SUBTLE,
-            width: 1.0,
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 9999.0.into(),
+        },
+    }
+}
+
+pub fn checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let (is_checked, is_hovered) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false),
+    };
+    checkbox::Style {
+        background: if is_checked {
+            PRIMARY.into()
+        } else if is_hovered {
+            SURFACE_BRIGHT.into()
+        } else {
+            Color::TRANSPARENT.into()
+        },
+        icon_color: ON_PRIMARY,
+        border: Border {
+            color: if is_checked { PRIMARY } else { OUTLINE },
+            width: 1.5,
             radius: 5.0.into(),
         },
+        text_color: Some(ON_SURFACE),
     }
 }
