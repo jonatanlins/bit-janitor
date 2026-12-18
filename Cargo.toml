@@ -16,7 +16,7 @@ gui = ["dep:iced", "dep:tokio"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive"] }
-iced = { version = "0.14", features = ["tokio"], optional = true }
+iced = { version = "0.14", features = ["tokio", "canvas", "svg"], optional = true }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

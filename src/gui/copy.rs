@@ -1,5 +1,6 @@
 use crate::core::command::HostPlatform;
 use crate::core::platform::{HostCapabilities, LinuxDistro};
+use std::path::Path;
 
 /// Short GUI badge label for items requiring root privilege escalation.
 pub const fn privilege_badge(platform: HostPlatform) -> &'static str {
@@ -82,6 +83,20 @@ pub fn sidebar_subtitle(caps: &HostCapabilities) -> String {
     }
 }
 
+/// Shortens paths under `home` to `~/...` for compact monospace table display.
+pub fn shorten_home_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home_dir) = home
+        && let Ok(rel) = path.strip_prefix(home_dir)
+    {
+        let rel_str = rel.to_string_lossy();
+        if rel_str.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{rel_str}");
+    }
+    path.to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +126,24 @@ mod tests {
         assert_eq!(
             sidebar_subtitle(&mac_nix),
             "macOS & Nix · System Maintenance"
+        );
+    }
+
+    #[test]
+    fn shortens_home_prefix_to_tilde() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            shorten_home_path(Path::new("/home/alice/.cache/pip"), Some(home)),
+            "~/.cache/pip"
+        );
+        assert_eq!(shorten_home_path(home, Some(home)), "~");
+        assert_eq!(
+            shorten_home_path(Path::new("/nix/var/nix/profiles/system-1-link"), Some(home)),
+            "/nix/var/nix/profiles/system-1-link"
+        );
+        assert_eq!(
+            shorten_home_path(Path::new("/var/log/journal"), None),
+            "/var/log/journal"
         );
     }
 }
