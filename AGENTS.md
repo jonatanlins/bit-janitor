@@ -35,18 +35,20 @@ nix build --no-link .#default .#cli
 3. **No silent fallbacks:** Fail loudly on invalid state or missing configuration instead of swallowing errors.
 4. **Dependencies:** Do not add new third-party dependencies without justifying why the standard library or existing packages are insufficient.
 5. **Documentation hygiene:**
-   - Always update relevant documentation (`README.md`, `AGENTS.md`, `docs/architecture.md`, `docs/adr/`, or `CHANGELOG.md`) whenever code changes affect architecture, behavior, commands, or structure.
+   - Always update relevant documentation (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `docs/architecture.md`, or `docs/adr/`) whenever code changes affect architecture, behavior, commands, or structure.
    - Whenever you notice any documentation that is outdated, inaccurate, or contradicts the current codebase—even outside the immediate task—update it (or flag it explicitly if it involves an architectural decision).
 
-## Versioning & Commits
+## Git Workflow, Versioning & Releases
 
-- **Conventional Commits:** All commits and PR titles must strictly follow **Conventional Commits** (`feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `ci:`, `test:`, or `feat!:` / `BREAKING CHANGE:`). Scope when helpful (e.g., `feat(core): ...`, `feat(gui): ...`).
-- **Automated Releases:** Agents and developers must **never** manually edit `version` fields in manifests (`Cargo.toml`, `flake.nix`, `packaging/*`) or manually edit `CHANGELOG.md`; all version bumps, changelog updates, and Git tags are managed automatically by `release-please` (`release-please-config.json`, `.release-please-manifest.json`, `.github/workflows/release.yml`).
+- **Branch & PR Workflow:** Always create a dedicated branch from `main` following [Conventional Branch](https://conventionalbranch.org/) (`feature/<description>`, `bugfix/<description>` / `fix/<description>`, `hotfix/<description>`, `chore/<description>` — always use `feature/`, never `feat/`, lowercase with hyphens) and deliver every change via a Pull Request targeting `main` (squash-merged; see [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the full PR and release lifecycle).
+- **Conventional Commits:** All commits and PR titles must strictly follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`<type>[optional scope]: <description>` — `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `ci:`, `test:`, or `feat!:` / `BREAKING CHANGE:`). Scope when helpful (e.g., `feat(core): ...`, `feat(gui): ...`). Because `main` uses squash merge, the PR title drives `release-please`.
+- **Automated Release Consolidation:** Merging PRs to `main` opens or updates the `release-please` Release PR (`chore(main): release X.Y.Z`); changes are consolidated into a versioned release (tag, GitHub Release, and binary artifacts) only when that Release PR is merged. Agents and developers must **never** manually edit `version` fields in manifests (`Cargo.toml`, `flake.nix`, `packaging/*`) or manually edit `CHANGELOG.md` (`release-please-config.json`, `.release-please-manifest.json`, `.github/workflows/release.yml`).
 - Keep commit messages in English, imperative mood, concise subject line (< 72 chars).
 - Never commit secrets, `.env` files, or local scratch artifacts. Keep `Cargo.lock` and `flake.lock` tracked.
 
 ## Boundaries (Do Not)
 
+- Never commit or push directly to `main`—always work on a separate Conventional Branch (`feature/`, `bugfix/`, `hotfix/`, `chore/`) and merge via a Pull Request.
 - Never run the GUI as root, delete files directly inside `/nix/store` or `/var/lib/{rpm,dnf,pacman,flatpak}` or `/var/cache/pacman/pkg`, or perform blanket deletion of `~/Library/Caches/*` or `~/Library/Logs/*`.
 - Do not modify files outside the scope of the request (except for fixing outdated documentation under Documentation Hygiene).
 - Do not disable lint rules or skip tests to make CI pass.
