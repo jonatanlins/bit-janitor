@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Existing release tag to build and upload assets for (e.g. v0.3.1)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -13,18 +19,46 @@ jobs:
   release:
     runs-on: ubuntu-latest
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - name: Run release-please
+        if: github.event_name == 'push'
+        uses: googleapis/release-please-action@v4
         id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+      - name: Resolve release target
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag_name }}
+          RP_CREATED: ${{ steps.release.outputs.release_created }}
+          RP_TAG: ${{ steps.release.outputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -z "$DISPATCH_TAG" ]; then
+              echo "Error: tag_name input is required for workflow_dispatch" >&2
+              exit 1
+            fi
+            gh release view "$DISPATCH_TAG" >/dev/null
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$DISPATCH_TAG" >> "$GITHUB_OUTPUT"
+          elif [ "$RP_CREATED" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$RP_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "tag_name=" >> "$GITHUB_OUTPUT"
+          fi
+
   build-gui:
     needs: release
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.should_build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -101,7 +135,7 @@ jobs:
 
   build-cli-musl:
     needs: release
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.should_build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -158,7 +192,7 @@ jobs:
 
   build-macos-gui:
     needs: release
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.should_build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -255,7 +289,7 @@ jobs:
 
   build-macos-cli:
     needs: release
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.should_build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -310,7 +344,7 @@ jobs:
 
   publish-release:
     needs: [release, build-gui, build-cli-musl, build-macos-gui, build-macos-cli]
-    if: ${{ needs.release.outputs.release_created == 'true' }}
+    if: ${{ needs.release.outputs.should_build == 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

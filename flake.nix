@@ -65,7 +65,6 @@
             terminal = false;
             categories = [
               "System"
-              "Utility"
             ];
             keywords = [
               "nix"

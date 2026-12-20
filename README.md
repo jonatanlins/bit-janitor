@@ -168,18 +168,16 @@ environment.systemPackages = [
 ### Option 1: GitHub Release Archives (`aarch64` & `x86_64`)
 
 - **GUI + CLI (`bit-janitor-v*-macos.zip`):** Contains `BitJanitor.app` (with embedded `Contents/MacOS/bit-janitor` CLI binary):
-  <!-- x-release-please-start-version -->
   ```bash
-  ditto -xk bit-janitor-v0.3.0 /Applications/
+  ditto -xk bit-janitor-v<version>-aarch64-macos.zip /Applications/
   # Optional: symlink CLI onto PATH
   sudo ln -sf /Applications/BitJanitor.app/Contents/MacOS/bit-janitor /usr/local/bin/bit-janitor
   ```
 - **Headless CLI (`bit-janitor-cli-v*-macos.tar.gz`):**
   ```bash
-  tar -xzf bit-janitor-cli-v0.3.0
-  sudo install -m755 bit-janitor-cli-v0.3.0/bit-janitor /usr/local/bin/bit-janitor
+  tar -xzf bit-janitor-cli-v<version>-aarch64-macos.tar.gz
+  sudo install -m755 bit-janitor-cli-v<version>-aarch64-macos/bit-janitor /usr/local/bin/bit-janitor
   ```
-  <!-- x-release-please-end -->
 
 > **Gatekeeper & macOS Permissions Notes:**
 > - **Gatekeeper (unsigned/ad-hoc releases):** If you see *"BitJanitor cannot be opened because the developer cannot be verified"*, allow it under **System Settings → Privacy & Security** or run `xattr -dr com.apple.quarantine /Applications/BitJanitor.app`.
@@ -211,21 +209,19 @@ To assemble a `.app` bundle locally from `target/release/bit-janitor`, install `
 ### Option 1: GitHub Release Tarballs (`x86_64` & `aarch64`)
 
 Download the latest archive from GitHub Releases:
-<!-- x-release-please-start-version -->
 - **GUI + CLI (`*-linux.tar.gz`, glibc `2.35+`):** Includes `bit-janitor`, `bit-janitor.desktop`, and `bit-janitor.svg`:
   ```bash
-  tar -xzf bit-janitor-v0.3.0
-  cd bit-janitor-v0.3.0
+  tar -xzf bit-janitor-v<version>-x86_64-linux.tar.gz
+  cd bit-janitor-v<version>-x86_64-linux
   install -Dm755 bit-janitor ~/.local/bin/bit-janitor
   install -Dm644 bit-janitor.desktop ~/.local/share/applications/bit-janitor.desktop
   install -Dm644 bit-janitor.svg ~/.local/share/icons/hicolor/scalable/apps/bit-janitor.svg
   ```
 - **Headless CLI (`*-linux-musl.tar.gz`, statically linked):** Zero runtime dependencies; works on any Linux distro including Alpine and minimal servers:
   ```bash
-  tar -xzf bit-janitor-cli-v0.3.0-musl.tar.gz
-  sudo install -Dm755 bit-janitor-cli-v0.3.0-musl/bit-janitor /usr/local/bin/bit-janitor
+  tar -xzf bit-janitor-cli-v<version>-x86_64-linux-musl.tar.gz
+  sudo install -Dm755 bit-janitor-cli-v<version>-x86_64-linux-musl/bit-janitor /usr/local/bin/bit-janitor
   ```
-<!-- x-release-please-end -->
 
 ### Option 2: Arch Linux (AUR Metadata)
 
