@@ -150,3 +150,71 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .style(theme::modal_card_style)
     .into()
 }
+
+pub fn close_during_clean_view(_app: &App) -> Element<'_, Message> {
+    let notice = container(
+        row![
+            icons::icon(icons::WARNING, 18.0, theme::ON_TERTIARY_CONTAINER),
+            text(
+                "Active privileged or filesystem cleanup operations will not be cancelled and may finish in the background or leave caches partially cleared."
+            )
+            .size(13)
+            .color(theme::ON_TERTIARY_CONTAINER),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Start),
+    )
+    .padding(10)
+    .width(Fill)
+    .style(|_| {
+        theme::banner_style(
+            theme::ON_TERTIARY_CONTAINER,
+            theme::TERTIARY_CONTAINER,
+            theme::with_alpha(theme::TERTIARY, 0.35),
+        )
+    });
+
+    let keep_btn = button(
+        text("Keep Waiting")
+            .size(13)
+            .font(theme::FONT_SANS_SEMIBOLD),
+    )
+    .padding([8, 18])
+    .style(theme::secondary_button)
+    .on_press(Message::DismissCloseModal);
+
+    let force_btn = button(
+        text("Close Anyway")
+            .size(13)
+            .font(theme::FONT_SANS_SEMIBOLD),
+    )
+    .padding([8, 18])
+    .style(theme::danger_button)
+    .on_press(Message::ForceClose);
+
+    container(
+        column![
+            column![
+                text("Cleanup in Progress")
+                    .size(20)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::ON_SURFACE),
+                text("Closing now will not cancel active cleanup tasks.")
+                    .size(13)
+                    .color(theme::ON_SURFACE_VARIANT),
+            ]
+            .spacing(4),
+            rule::horizontal(1),
+            notice,
+            row![space::horizontal(), keep_btn, force_btn]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Fill),
+        ]
+        .spacing(16),
+    )
+    .width(480)
+    .padding(24)
+    .style(theme::modal_card_style)
+    .into()
+}

@@ -1,9 +1,10 @@
+use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
-    DirInspectOutcome, canonical_or_normalized, inspect_user_clean_dir, measure_path_bytes,
-    safe_remove_user_dir_contents,
+    DirInspectOutcome, canonical_or_normalized, inspect_user_clean_dir_cancellable,
+    measure_path_bytes_cancellable, safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
@@ -60,16 +61,17 @@ impl XcodeModule {
         dir: &Path,
         home_dir: &Path,
         label: &str,
+        cancel: &CancelToken,
         warnings: &mut Vec<String>,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>> {
         let label = format!("Xcode {label}");
-        match inspect_user_clean_dir(dir, home_dir, &label, |_| false) {
-            DirInspectOutcome::Safe(info) => Some(info.bytes),
+        match inspect_user_clean_dir_cancellable(dir, home_dir, &label, |_| false, cancel)? {
+            DirInspectOutcome::Safe(info) => Ok(Some(info.bytes)),
             DirInspectOutcome::Warning(w) => {
                 warnings.push(w);
-                None
+                Ok(None)
             }
-            DirInspectOutcome::Missing => None,
+            DirInspectOutcome::Missing => Ok(None),
         }
     }
 }
@@ -134,46 +136,53 @@ impl CleanerModule for XcodeModule {
         let mut unavailable_sim_count = 0usize;
         let mut unavailable_sim_bytes = 0u64;
 
-        if ctx.runner.command_exists("xcrun")
-            && let Ok(out) = ctx
+        if ctx.runner.command_exists("xcrun") {
+            let sim_res = ctx
                 .runner
-                .run_allow_nonzero("xcrun", &["simctl", "list", "devices", "unavailable", "-j"])
-        {
-            if out.success() {
-                simctl_available = true;
-                match Self::parse_simctl_unavailable_json(&out.stdout) {
-                    Ok(devices) => {
-                        unavailable_sim_count = devices.len();
-                        let mut seen_paths = Vec::new();
-                        for (_, data_path) in devices {
-                            if let Some(path) = data_path
-                                && fs::symlink_metadata(&path)
-                                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                            {
-                                let canon = canonical_or_normalized(&path);
-                                if !seen_paths.contains(&canon) {
-                                    seen_paths.push(canon);
-                                    unavailable_sim_bytes = unavailable_sim_bytes
-                                        .saturating_add(measure_path_bytes(&path));
+                .run_allow_nonzero("xcrun", &["simctl", "list", "devices", "unavailable", "-j"]);
+            match sim_res {
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(_) => {}
+                Ok(out) if out.success() => {
+                    simctl_available = true;
+                    match Self::parse_simctl_unavailable_json(&out.stdout) {
+                        Ok(devices) => {
+                            unavailable_sim_count = devices.len();
+                            let mut seen_paths = Vec::new();
+                            for (_, data_path) in devices {
+                                ctx.check_cancelled()?;
+                                if let Some(path) = data_path
+                                    && fs::symlink_metadata(&path)
+                                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                                {
+                                    let canon = canonical_or_normalized(&path);
+                                    if !seen_paths.contains(&canon) {
+                                        seen_paths.push(canon);
+                                        unavailable_sim_bytes =
+                                            unavailable_sim_bytes.saturating_add(
+                                                measure_path_bytes_cancellable(&path, &ctx.cancel)?,
+                                            );
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(err) => {
-                        warnings.push(format!("Could not parse `xcrun simctl` output: {err}"))
+                        Err(err) => {
+                            warnings.push(format!("Could not parse `xcrun simctl` output: {err}"))
+                        }
                     }
                 }
-            } else {
-                let combined = format!("{}\n{}", out.stdout, out.stderr);
-                let lower = combined.to_ascii_lowercase();
-                let is_clt_only = lower.contains("unable to find utility")
-                    || lower.contains("not a developer tool")
-                    || lower.contains("requires xcode");
-                if !is_clt_only && !combined.trim().is_empty() {
-                    warnings.push(format!(
-                        "Could not inspect Xcode simulators: {}",
-                        combined.lines().next().unwrap_or("").trim()
-                    ));
+                Ok(out) => {
+                    let combined = format!("{}\n{}", out.stdout, out.stderr);
+                    let lower = combined.to_ascii_lowercase();
+                    let is_clt_only = lower.contains("unable to find utility")
+                        || lower.contains("not a developer tool")
+                        || lower.contains("requires xcode");
+                    if !is_clt_only && !combined.trim().is_empty() {
+                        warnings.push(format!(
+                            "Could not inspect Xcode simulators: {}",
+                            combined.lines().next().unwrap_or("").trim()
+                        ));
+                    }
                 }
             }
         }
@@ -194,8 +203,9 @@ impl CleanerModule for XcodeModule {
                 &derived,
                 &ctx.paths.home_dir,
                 "DerivedData",
+                &ctx.cancel,
                 &mut warnings,
-            ) && bytes > 0
+            )? && bytes > 0
             {
                 items.push(ScanItem {
                     id: "xcode:derived_data".to_string(),
@@ -219,8 +229,9 @@ impl CleanerModule for XcodeModule {
                 &archives,
                 &ctx.paths.home_dir,
                 "Archives",
+                &ctx.cancel,
                 &mut warnings,
-            ) && bytes > 0
+            )? && bytes > 0
             {
                 items.push(ScanItem {
                     id: "xcode:archives".to_string(),

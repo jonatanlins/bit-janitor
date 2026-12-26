@@ -1,5 +1,5 @@
 use crate::core::command::CommandSpec;
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::session::{ModuleCleanSession, PendingAction};
@@ -182,16 +182,19 @@ impl GenerationsModule {
         ctx: &ScanContext,
         paths: &[PathBuf],
         warnings: &mut Vec<String>,
-    ) -> Option<HashMap<String, u64>> {
+    ) -> Result<Option<HashMap<String, u64>>> {
+        ctx.check_cancelled()?;
         if paths.is_empty() {
-            return Some(HashMap::new());
+            return Ok(Some(HashMap::new()));
         }
-        let nix_bin = resolve_nix_bin(
+        let Some(nix_bin) = resolve_nix_bin(
             ctx.runner.as_ref(),
             &ctx.paths.home_dir,
             &ctx.paths.xdg_state_home,
             "nix",
-        )?;
+        ) else {
+            return Ok(None);
+        };
 
         let mut args: Vec<String> = vec![
             "--extra-experimental-features".to_string(),
@@ -205,10 +208,11 @@ impl GenerationsModule {
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match ctx.runner.run(&nix_bin, &arg_refs) {
-            Ok(out) => Some(Self::parse_path_info_output(&out.stdout)),
+            Ok(out) => Ok(Some(Self::parse_path_info_output(&out.stdout))),
+            Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!("Could not estimate generation closure size: {err}"));
-                None
+                Ok(None)
             }
         }
     }
@@ -218,10 +222,10 @@ impl GenerationsModule {
         all_gens: &[Generation],
         removable: &[Generation],
         warnings: &mut Vec<String>,
-    ) -> HashMap<u64, u64> {
+    ) -> Result<HashMap<u64, u64>> {
         let mut result = HashMap::new();
         if removable.is_empty() {
-            return result;
+            return Ok(result);
         }
 
         let removable_nums: HashSet<u64> = removable.iter().map(|g| g.number).collect();
@@ -232,14 +236,14 @@ impl GenerationsModule {
             .collect();
         let removable_paths: Vec<PathBuf> = removable.iter().map(|g| g.path.clone()).collect();
 
-        let Some(removable_map) = Self::query_closure_nar_sizes(ctx, &removable_paths, warnings)
+        let Some(removable_map) = Self::query_closure_nar_sizes(ctx, &removable_paths, warnings)?
         else {
-            return result;
+            return Ok(result);
         };
         let kept_map = if kept_paths.is_empty() {
             HashMap::new()
         } else {
-            Self::query_closure_nar_sizes(ctx, &kept_paths, warnings).unwrap_or_default()
+            Self::query_closure_nar_sizes(ctx, &kept_paths, warnings)?.unwrap_or_default()
         };
 
         let exclusive_total: u64 = removable_map
@@ -255,7 +259,7 @@ impl GenerationsModule {
             let share = base + if (idx as u64) < rem { 1 } else { 0 };
             result.insert(g.number, share);
         }
-        result
+        Ok(result)
     }
 
     fn build_system_commands(ctx: &ScanContext, gen_numbers: &[u64]) -> Vec<CommandSpec> {
@@ -420,7 +424,7 @@ impl CleanerModule for GenerationsModule {
         let sys_removable =
             Self::select_removable_generations(&sys_gens, &ctx.policy.retention, ctx.now);
         let sys_sizes =
-            Self::estimate_exclusive_bytes(ctx, &sys_gens, &sys_removable, &mut warnings);
+            Self::estimate_exclusive_bytes(ctx, &sys_gens, &sys_removable, &mut warnings)?;
 
         for g in sys_removable {
             let size = sys_sizes.get(&g.number).copied().unwrap_or(0);
@@ -443,7 +447,7 @@ impl CleanerModule for GenerationsModule {
             let hm_removable =
                 Self::select_removable_generations(&hm_gens, &ctx.policy.retention, ctx.now);
             let hm_sizes =
-                Self::estimate_exclusive_bytes(ctx, &hm_gens, &hm_removable, &mut warnings);
+                Self::estimate_exclusive_bytes(ctx, &hm_gens, &hm_removable, &mut warnings)?;
 
             for g in hm_removable {
                 let size = hm_sizes.get(&g.number).copied().unwrap_or(0);

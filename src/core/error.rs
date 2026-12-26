@@ -50,6 +50,10 @@ pub enum CleanerError {
     /// Failed to parse structured or CLI output from an external tool.
     #[error("failed to parse output: {0}")]
     ParseError(String),
+
+    /// Operation was cancelled before completion (e.g., closing the GUI during a scan).
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 impl CleanerError {

@@ -1,7 +1,8 @@
+use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::{
-    measure_path_bytes, safe_remove_dir_contents, safe_remove_dir_contents_filtered,
+    measure_path_bytes_cancellable, safe_remove_dir_contents, safe_remove_dir_contents_filtered,
     safe_remove_file,
 };
 use crate::core::types::{
@@ -40,7 +41,12 @@ impl TrashModule {
         }
     }
 
-    fn inspect_subdir(sub: &Path, warnings: &mut Vec<String>) -> (usize, u64) {
+    fn inspect_subdir(
+        sub: &Path,
+        cancel: &CancelToken,
+        warnings: &mut Vec<String>,
+    ) -> Result<(usize, u64)> {
+        cancel.check()?;
         match fs::symlink_metadata(sub) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
             Ok(_) => {
@@ -48,12 +54,12 @@ impl TrashModule {
                     "Skipping {} because it is a symlink or not a directory",
                     sub.display()
                 ));
-                return (0, 0);
+                return Ok((0, 0));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (0, 0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
             Err(err) => {
                 warnings.push(format!("Cannot inspect {}: {err}", sub.display()));
-                return (0, 0);
+                return Ok((0, 0));
             }
         }
 
@@ -61,21 +67,22 @@ impl TrashModule {
             Ok(rd) => rd,
             Err(err) => {
                 warnings.push(format!("Cannot read {}: {err}", sub.display()));
-                return (0, 0);
+                return Ok((0, 0));
             }
         };
 
         let mut count = 0usize;
         let mut bytes = 0u64;
         for entry_res in entries {
+            cancel.check()?;
             let Ok(entry) = entry_res else {
                 continue;
             };
             count += 1;
-            bytes = bytes.saturating_add(measure_path_bytes(&entry.path()));
+            bytes = bytes.saturating_add(measure_path_bytes_cancellable(&entry.path(), cancel)?);
         }
 
-        (count, bytes)
+        Ok((count, bytes))
     }
 
     fn inspect_directorysizes(path: &Path, warnings: &mut Vec<String>) -> u64 {
@@ -156,7 +163,8 @@ impl TrashModule {
         "macOS denied access to ~/.Trash (grant Full Disk Access to BitJanitor or your terminal in System Settings -> Privacy & Security -> Full Disk Access to inspect and empty Trash)".to_string()
     }
 
-    fn scan_macos_trash(&self, trash_dir: &Path) -> ScanReport {
+    fn scan_macos_trash(&self, trash_dir: &Path, cancel: &CancelToken) -> Result<ScanReport> {
+        cancel.check()?;
         let mut items = Vec::new();
         let mut warnings = Vec::new();
 
@@ -167,34 +175,43 @@ impl TrashModule {
                     "Skipping Trash directory because {} is a symlink or not a directory",
                     trash_dir.display()
                 ));
-                return ScanReport::for_module(self, true, None, items, warnings);
+                return Ok(ScanReport::for_module(self, true, None, items, warnings));
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ScanReport::for_module(self, true, None, items, warnings);
+                return Ok(ScanReport::for_module(self, true, None, items, warnings));
             }
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return ScanReport::unavailable(self, Self::macos_fda_reason(), warnings);
+                return Ok(ScanReport::unavailable(
+                    self,
+                    Self::macos_fda_reason(),
+                    warnings,
+                ));
             }
             Err(err) => {
                 warnings.push(format!("Cannot inspect {}: {err}", trash_dir.display()));
-                return ScanReport::for_module(self, true, None, items, warnings);
+                return Ok(ScanReport::for_module(self, true, None, items, warnings));
             }
         }
 
         let entries = match fs::read_dir(trash_dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                return ScanReport::unavailable(self, Self::macos_fda_reason(), warnings);
+                return Ok(ScanReport::unavailable(
+                    self,
+                    Self::macos_fda_reason(),
+                    warnings,
+                ));
             }
             Err(err) => {
                 warnings.push(format!("Cannot read {}: {err}", trash_dir.display()));
-                return ScanReport::for_module(self, true, None, items, warnings);
+                return Ok(ScanReport::for_module(self, true, None, items, warnings));
             }
         };
 
         let mut count = 0usize;
         let mut total_bytes = 0u64;
         for entry_res in entries {
+            cancel.check()?;
             let Ok(entry) = entry_res else {
                 continue;
             };
@@ -203,7 +220,8 @@ impl TrashModule {
                 continue;
             }
             count += 1;
-            total_bytes = total_bytes.saturating_add(measure_path_bytes(&entry.path()));
+            total_bytes =
+                total_bytes.saturating_add(measure_path_bytes_cancellable(&entry.path(), cancel)?);
         }
 
         if count > 0 {
@@ -221,7 +239,7 @@ impl TrashModule {
             });
         }
 
-        ScanReport::for_module(self, true, None, items, warnings)
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn empty_macos_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> {
@@ -261,7 +279,7 @@ impl CleanerModule for TrashModule {
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
         let trash_dir = Self::trash_dir(ctx);
         if ctx.platform == HostPlatform::MacOs {
-            let mut report = self.scan_macos_trash(&trash_dir);
+            let mut report = self.scan_macos_trash(&trash_dir, &ctx.cancel)?;
             report.module_description = Self::platform_description(ctx.platform).to_string();
             return Ok(report);
         }
@@ -287,11 +305,11 @@ impl CleanerModule for TrashModule {
 
         if inspect_root {
             let (files_count, files_bytes) =
-                Self::inspect_subdir(&trash_dir.join("files"), &mut warnings);
+                Self::inspect_subdir(&trash_dir.join("files"), &ctx.cancel, &mut warnings)?;
             let (info_count, info_bytes) =
-                Self::inspect_subdir(&trash_dir.join("info"), &mut warnings);
+                Self::inspect_subdir(&trash_dir.join("info"), &ctx.cancel, &mut warnings)?;
             let (expunged_count, expunged_bytes) =
-                Self::inspect_subdir(&trash_dir.join("expunged"), &mut warnings);
+                Self::inspect_subdir(&trash_dir.join("expunged"), &ctx.cancel, &mut warnings)?;
             let dirsizes_bytes =
                 Self::inspect_directorysizes(&trash_dir.join("directorysizes"), &mut warnings);
 

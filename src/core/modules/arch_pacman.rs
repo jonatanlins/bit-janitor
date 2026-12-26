@@ -1,9 +1,10 @@
+use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::safety::{
-    DirInspectOutcome, inspect_user_clean_dir, safe_remove_dir_contents_filtered,
+    DirInspectOutcome, inspect_user_clean_dir_cancellable, safe_remove_dir_contents_filtered,
 };
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
@@ -96,12 +97,14 @@ impl ArchPacmanModule {
         }
     }
 
-    fn query_orphans(ctx: &ScanContext, warnings: &mut Vec<String>) -> Vec<String> {
+    fn query_orphans(ctx: &ScanContext, warnings: &mut Vec<String>) -> Result<Vec<String>> {
+        ctx.check_cancelled()?;
         let out = match ctx.runner.run_allow_nonzero("pacman", &["-Qtdq"]) {
             Ok(out) => out,
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!("Failed to query Pacman orphan packages: {err}"));
-                return Vec::new();
+                return Ok(Vec::new());
             }
         };
 
@@ -111,7 +114,7 @@ impl ArchPacmanModule {
             if !err_msg.is_empty() {
                 warnings.push(format!("Pacman orphan query reported: {err_msg}"));
             }
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let mut orphans = Vec::new();
@@ -133,12 +136,12 @@ impl ArchPacmanModule {
             ));
         }
 
-        orphans
+        Ok(orphans)
     }
 
-    fn query_orphans_size(ctx: &ScanContext, orphans: &[String]) -> u64 {
+    fn query_orphans_size(ctx: &ScanContext, orphans: &[String]) -> Result<u64> {
         if orphans.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let mut args = Vec::with_capacity(orphans.len() + 1);
         args.push("-Qi");
@@ -146,8 +149,9 @@ impl ArchPacmanModule {
             args.push(pkg.as_str());
         }
         match ctx.runner.run_allow_nonzero("pacman", &args) {
-            Ok(out) if out.success() => Self::parse_pacman_installed_sizes(&out.stdout),
-            _ => 0,
+            Ok(out) if out.success() => Ok(Self::parse_pacman_installed_sizes(&out.stdout)),
+            Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
+            _ => Ok(0),
         }
     }
 
@@ -155,15 +159,22 @@ impl ArchPacmanModule {
         dir: &Path,
         preserved_file: &str,
         home_dir: &Path,
+        cancel: &CancelToken,
         warnings: &mut Vec<String>,
-    ) -> Option<u64> {
-        match inspect_user_clean_dir(dir, home_dir, "AUR cache", |n| n == preserved_file) {
-            DirInspectOutcome::Safe(info) => (info.bytes > 0).then_some(info.bytes),
+    ) -> Result<Option<u64>> {
+        match inspect_user_clean_dir_cancellable(
+            dir,
+            home_dir,
+            "AUR cache",
+            |n| n == preserved_file,
+            cancel,
+        )? {
+            DirInspectOutcome::Safe(info) => Ok((info.bytes > 0).then_some(info.bytes)),
             DirInspectOutcome::Warning(w) => {
                 warnings.push(w);
-                None
+                Ok(None)
             }
-            DirInspectOutcome::Missing => None,
+            DirInspectOutcome::Missing => Ok(None),
         }
     }
 
@@ -270,31 +281,37 @@ impl CleanerModule for ArchPacmanModule {
                         warnings.push(format!("paccache dry-run failed: {}", combined.trim()));
                     }
                 }
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => warnings.push(format!("Failed to run paccache dry-run: {err}")),
             }
 
-            if let Ok(out) = ctx
+            match ctx
                 .runner
                 .run_allow_nonzero("paccache", &["-d", "-u", "-k", "0"])
             {
-                let combined = format!("{}\n{}", out.stdout, out.stderr);
-                if let Some((count, bytes)) = Self::parse_paccache_dry_run(&combined)
-                    && count > 0
-                {
-                    items.push(ScanItem {
-                        id: "arch_pacman:paccache_uninstalled".to_string(),
-                        title: format!("Prune uninstalled Pacman packages ({count} pkg(s))"),
-                        description: "Runs `paccache -r -u -k 0` for packages no longer installed"
-                            .to_string(),
-                        path: Some(ctx.paths.pacman_cache_dir.clone()),
-                        size_bytes: bytes,
-                        size_estimated: true,
-                        risk_level: RiskLevel::Safe,
-                        selected_by_default: true,
-                        opt_in: None,
-                        requires_root: true,
-                    });
+                Ok(out) => {
+                    let combined = format!("{}\n{}", out.stdout, out.stderr);
+                    if let Some((count, bytes)) = Self::parse_paccache_dry_run(&combined)
+                        && count > 0
+                    {
+                        items.push(ScanItem {
+                            id: "arch_pacman:paccache_uninstalled".to_string(),
+                            title: format!("Prune uninstalled Pacman packages ({count} pkg(s))"),
+                            description:
+                                "Runs `paccache -r -u -k 0` for packages no longer installed"
+                                    .to_string(),
+                            path: Some(ctx.paths.pacman_cache_dir.clone()),
+                            size_bytes: bytes,
+                            size_estimated: true,
+                            risk_level: RiskLevel::Safe,
+                            selected_by_default: true,
+                            opt_in: None,
+                            requires_root: true,
+                        });
+                    }
                 }
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(_) => {}
             }
         } else if has_pacman {
             warnings.push(
@@ -304,9 +321,9 @@ impl CleanerModule for ArchPacmanModule {
         }
 
         if has_pacman {
-            let orphans = Self::query_orphans(ctx, &mut warnings);
+            let orphans = Self::query_orphans(ctx, &mut warnings)?;
             if !orphans.is_empty() {
-                let bytes = Self::query_orphans_size(ctx, &orphans);
+                let bytes = Self::query_orphans_size(ctx, &orphans)?;
                 const MAX_SHOWN: usize = 5;
                 let sample: Vec<&str> =
                     orphans.iter().take(MAX_SHOWN).map(String::as_str).collect();
@@ -348,9 +365,13 @@ impl CleanerModule for ArchPacmanModule {
                 "devel.toml",
             ),
         ] {
-            if let Some(bytes) =
-                Self::inspect_aur_cache(dir, preserved, &ctx.paths.home_dir, &mut warnings)
-            {
+            if let Some(bytes) = Self::inspect_aur_cache(
+                dir,
+                preserved,
+                &ctx.paths.home_dir,
+                &ctx.cancel,
+                &mut warnings,
+            )? {
                 items.push(ScanItem {
                     id: id.to_string(),
                     title: label.to_string(),
@@ -435,7 +456,7 @@ impl CleanerModule for ArchPacmanModule {
                         CommandSpec::new("paccache", ["-r", "-u", "-k", "0"], true)
                     } else {
                         let mut dummy_warnings = Vec::new();
-                        let orphans = Self::query_orphans(&ctx.scan, &mut dummy_warnings);
+                        let orphans = Self::query_orphans(&ctx.scan, &mut dummy_warnings)?;
                         if orphans.is_empty() {
                             continue;
                         }

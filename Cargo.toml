@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "gui", "os::linux-apis", "os::macos-apis
 
 [features]
 default = ["gui"]
-gui = ["dep:iced", "dep:tokio"]
+gui = ["dep:iced"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -21,7 +21,6 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 walkdir = "2"
 
 [dev-dependencies]

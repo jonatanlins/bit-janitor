@@ -137,9 +137,9 @@ impl ContainersModule {
         engine: ContainerEngine,
         items: &mut Vec<ScanItem>,
         warnings: &mut Vec<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         if !runner.command_exists(engine.program()) {
-            return false;
+            return Ok(false);
         }
 
         let output = match runner.run(
@@ -147,12 +147,13 @@ impl ContainersModule {
             &["system", "df", "--format", "{{json .}}"],
         ) {
             Ok(out) => out,
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!(
                     "{} is installed but daemon is unreachable: {err}",
                     engine.display_name()
                 ));
-                return false;
+                return Ok(false);
             }
         };
 
@@ -163,7 +164,7 @@ impl ContainersModule {
                     "Failed to parse {} df output: {err}",
                     engine.display_name()
                 ));
-                return true;
+                return Ok(true);
             }
         };
 
@@ -190,7 +191,7 @@ impl ContainersModule {
             });
         }
 
-        true
+        Ok(true)
     }
 
     fn plan_engine_commands(
@@ -282,13 +283,14 @@ impl CleanerModule for ContainersModule {
             ContainerEngine::Docker,
             &mut items,
             &mut warnings,
-        );
+        )?;
+        ctx.check_cancelled()?;
         let podman_active = Self::scan_engine(
             ctx.runner.as_ref(),
             ContainerEngine::Podman,
             &mut items,
             &mut warnings,
-        );
+        )?;
 
         let available = docker_active || podman_active;
         let unavailable_reason = if available {

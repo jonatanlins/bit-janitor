@@ -1,9 +1,9 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
-    DirInspectOutcome, inspect_user_clean_dir, safe_remove_user_dir_contents,
+    DirInspectOutcome, inspect_user_clean_dir_cancellable, safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
@@ -63,19 +63,20 @@ impl HomebrewModule {
         (count, freed_bytes)
     }
 
-    fn inspect_cache_dir(ctx: &ScanContext, warnings: &mut Vec<String>) -> (bool, u64) {
-        match inspect_user_clean_dir(
+    fn inspect_cache_dir(ctx: &ScanContext, warnings: &mut Vec<String>) -> Result<(bool, u64)> {
+        match inspect_user_clean_dir_cancellable(
             &ctx.paths.homebrew_cache_dir,
             &ctx.paths.home_dir,
             "Homebrew cache",
             |_| false,
-        ) {
-            DirInspectOutcome::Safe(info) => (true, info.bytes),
+            &ctx.cancel,
+        )? {
+            DirInspectOutcome::Safe(info) => Ok((true, info.bytes)),
             DirInspectOutcome::Warning(w) => {
                 warnings.push(w);
-                (false, 0)
+                Ok((false, 0))
             }
-            DirInspectOutcome::Missing => (false, 0),
+            DirInspectOutcome::Missing => Ok((false, 0)),
         }
     }
 }
@@ -124,7 +125,7 @@ impl CleanerModule for HomebrewModule {
 
         let has_brew = ctx.runner.command_exists("brew");
         let mut warnings = Vec::new();
-        let (cache_valid, cache_bytes) = Self::inspect_cache_dir(ctx, &mut warnings);
+        let (cache_valid, cache_bytes) = Self::inspect_cache_dir(ctx, &mut warnings)?;
 
         if !has_brew && !cache_valid && warnings.is_empty() {
             return Ok(ScanReport::unavailable(
@@ -155,6 +156,7 @@ impl CleanerModule for HomebrewModule {
                         ));
                     }
                 }
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => {
                     warnings.push(format!("Failed to inspect Homebrew cleanup state: {err}"));
                 }
@@ -251,7 +253,8 @@ impl CleanerModule for HomebrewModule {
                                 }
                                 let mut check_warnings = Vec::new();
                                 let (_, remaining) =
-                                    Self::inspect_cache_dir(&ctx.scan, &mut check_warnings);
+                                    Self::inspect_cache_dir(&ctx.scan, &mut check_warnings)
+                                        .unwrap_or((false, 0));
                                 let freed = item.size_bytes.saturating_sub(remaining);
                                 let reported = if freed > 0 { freed } else { item.size_bytes };
                                 bytes_reclaimed = bytes_reclaimed.saturating_add(reported);

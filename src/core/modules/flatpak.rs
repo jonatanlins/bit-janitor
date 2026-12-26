@@ -1,5 +1,5 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::platform::HostCapabilities;
 use crate::core::session::{ModuleCleanSession, PendingAction};
@@ -167,18 +167,20 @@ impl FlatpakModule {
         scope: FlatpakScope,
         items: &mut Vec<ScanItem>,
         warnings: &mut Vec<String>,
-    ) {
+    ) -> Result<()> {
+        ctx.check_cancelled()?;
         let out = match ctx
             .runner
             .run_allow_nonzero("flatpak", &["uninstall", scope.flag(), "--unused"])
         {
             Ok(out) => out,
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!(
                     "Failed to inspect unused Flatpak ({}) runtimes: {err}",
                     scope.label()
                 ));
-                return;
+                return Ok(());
             }
         };
 
@@ -200,7 +202,7 @@ impl FlatpakModule {
                     snippet
                 ));
             }
-            return;
+            return Ok(());
         }
 
         let size_map = match ctx.runner.run_allow_nonzero(
@@ -225,6 +227,7 @@ impl FlatpakModule {
                 }
                 HashMap::new()
             }
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!(
                     "Could not estimate Flatpak ({}) runtime sizes: {err}",
@@ -263,6 +266,7 @@ impl FlatpakModule {
             opt_in: None,
             requires_root: scope.requires_root(),
         });
+        Ok(())
     }
 }
 
@@ -317,8 +321,8 @@ impl CleanerModule for FlatpakModule {
 
         let mut items = Vec::new();
         let mut warnings = Vec::new();
-        Self::scan_scope(ctx, FlatpakScope::User, &mut items, &mut warnings);
-        Self::scan_scope(ctx, FlatpakScope::System, &mut items, &mut warnings);
+        Self::scan_scope(ctx, FlatpakScope::User, &mut items, &mut warnings)?;
+        Self::scan_scope(ctx, FlatpakScope::System, &mut items, &mut warnings)?;
 
         Ok(ScanReport::for_module(self, true, None, items, warnings))
     }

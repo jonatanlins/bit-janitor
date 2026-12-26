@@ -1,3 +1,4 @@
+use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
 use std::ffi::OsStr;
 use std::fs;
@@ -343,6 +344,35 @@ pub fn measure_path_bytes(path: &Path) -> u64 {
     }
 }
 
+/// Computes the total byte size of a path without following symlinks, aborting promptly when `cancel` fires.
+pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Result<u64> {
+    cancel.check()?;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(0);
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return Ok(meta.len());
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        for entry_res in walkdir::WalkDir::new(path).follow_links(false) {
+            cancel.check()?;
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Ok(entry_meta) = entry.metadata() else {
+                continue;
+            };
+            if !entry_meta.is_dir() {
+                total = total.saturating_add(entry_meta.len());
+            }
+        }
+        Ok(total)
+    } else {
+        Ok(0)
+    }
+}
+
 /// Summary of a validated user-scoped directory inspection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InspectedDir {
@@ -367,46 +397,62 @@ pub fn inspect_user_clean_dir(
     label: &str,
     skip_name: impl Fn(&OsStr) -> bool,
 ) -> DirInspectOutcome {
+    let dummy_cancel = CancelToken::new();
+    inspect_user_clean_dir_cancellable(dir, home_dir, label, skip_name, &dummy_cancel)
+        .unwrap_or(DirInspectOutcome::Missing)
+}
+
+/// Cancellable variant of [`inspect_user_clean_dir`] that returns `Err(CleanerError::Cancelled)`
+/// if `cancel` is triggered while walking directory entries.
+pub fn inspect_user_clean_dir_cancellable(
+    dir: &Path,
+    home_dir: &Path,
+    label: &str,
+    skip_name: impl Fn(&OsStr) -> bool,
+    cancel: &CancelToken,
+) -> Result<DirInspectOutcome> {
+    cancel.check()?;
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return DirInspectOutcome::Missing,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DirInspectOutcome::Missing),
         Err(err) => {
-            return DirInspectOutcome::Warning(format!(
+            return Ok(DirInspectOutcome::Warning(format!(
                 "Cannot inspect {label} directory {}: {err}",
                 dir.display()
-            ));
+            )));
         }
     };
 
     if meta.file_type().is_symlink() {
-        return DirInspectOutcome::Warning(format!(
+        return Ok(DirInspectOutcome::Warning(format!(
             "Skipping {label} directory {} because it is a symlink",
             dir.display()
-        ));
+        )));
     }
     if !meta.is_dir() {
-        return DirInspectOutcome::Missing;
+        return Ok(DirInspectOutcome::Missing);
     }
     if let Err(err) = assert_safe_user_clean_dir(dir, home_dir) {
-        return DirInspectOutcome::Warning(format!(
+        return Ok(DirInspectOutcome::Warning(format!(
             "Skipped unsafe {label} directory {}: {err}",
             dir.display()
-        ));
+        )));
     }
 
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) => {
-            return DirInspectOutcome::Warning(format!(
+            return Ok(DirInspectOutcome::Warning(format!(
                 "Cannot inspect {label} directory {}: {err}",
                 dir.display()
-            ));
+            )));
         }
     };
 
     let mut bytes = 0u64;
     let mut entry_count = 0usize;
     for entry_res in entries {
+        cancel.check()?;
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -415,14 +461,14 @@ pub fn inspect_user_clean_dir(
             continue;
         }
         entry_count += 1;
-        bytes = bytes.saturating_add(measure_path_bytes(&entry.path()));
+        bytes = bytes.saturating_add(measure_path_bytes_cancellable(&entry.path(), cancel)?);
     }
 
-    DirInspectOutcome::Safe(InspectedDir {
+    Ok(DirInspectOutcome::Safe(InspectedDir {
         path: dir.to_path_buf(),
         bytes,
         entry_count,
-    })
+    }))
 }
 
 /// Validates and canonically deduplicates existing user-cleanable directories without
@@ -489,6 +535,26 @@ pub fn measure_cache_dir(dir: &Path, warnings: &mut Vec<String>) -> u64 {
         }
         Ok(meta) if meta.is_dir() => measure_path_bytes(dir),
         _ => 0,
+    }
+}
+
+/// Cancellable variant of [`measure_cache_dir`].
+pub fn measure_cache_dir_cancellable(
+    dir: &Path,
+    warnings: &mut Vec<String>,
+    cancel: &CancelToken,
+) -> Result<u64> {
+    cancel.check()?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            warnings.push(format!(
+                "Skipping cache directory {} because it is a symlink",
+                dir.display()
+            ));
+            Ok(0)
+        }
+        Ok(meta) if meta.is_dir() => measure_path_bytes_cancellable(dir, cancel),
+        _ => Ok(0),
     }
 }
 
@@ -851,5 +917,33 @@ mod tests {
         assert!(target.join("vcs.json").exists());
         assert!(!target.join("pkg.tar.zst").exists());
         assert!(external.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn measure_path_bytes_cancellable_aborts_when_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("blob.bin");
+        fs::write(&file, vec![0u8; 64]).unwrap();
+
+        let token = CancelToken::new();
+        assert_eq!(
+            measure_path_bytes_cancellable(dir.path(), &token).expect("measure"),
+            64
+        );
+
+        token.cancel();
+        assert!(matches!(
+            measure_path_bytes_cancellable(dir.path(), &token),
+            Err(CleanerError::Cancelled)
+        ));
+        assert!(matches!(
+            inspect_user_clean_dir_cancellable(dir.path(), dir.path(), "test", |_| false, &token),
+            Err(CleanerError::Cancelled)
+        ));
+        let mut warnings = Vec::new();
+        assert!(matches!(
+            measure_cache_dir_cancellable(dir.path(), &mut warnings, &token),
+            Err(CleanerError::Cancelled)
+        ));
     }
 }

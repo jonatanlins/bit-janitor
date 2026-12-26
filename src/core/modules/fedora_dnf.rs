@@ -1,7 +1,7 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
-use crate::core::safety::measure_cache_dir;
+use crate::core::safety::measure_cache_dir_cancellable;
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
@@ -55,7 +55,7 @@ impl FedoraDnfModule {
         Self
     }
 
-    fn detect_dnf_bins(ctx: &ScanContext) -> DnfBins {
+    fn detect_dnf_bins(ctx: &ScanContext) -> Result<DnfBins> {
         let mut bins = DnfBins::default();
 
         if ctx.runner.command_exists("dnf5") {
@@ -66,11 +66,11 @@ impl FedoraDnfModule {
         }
 
         if (bins.dnf5.is_none() || bins.dnf4.is_none()) && ctx.runner.command_exists("dnf") {
-            let is_dnf5 = ctx
-                .runner
-                .run_allow_nonzero("dnf", &["--version"])
-                .map(|out| out.stdout.to_ascii_lowercase().contains("dnf5"))
-                .unwrap_or(false);
+            let is_dnf5 = match ctx.runner.run_allow_nonzero("dnf", &["--version"]) {
+                Ok(out) => out.stdout.to_ascii_lowercase().contains("dnf5"),
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(_) => false,
+            };
             if is_dnf5 {
                 if bins.dnf5.is_none() {
                     bins.dnf5 = Some("dnf".to_string());
@@ -80,7 +80,7 @@ impl FedoraDnfModule {
             }
         }
 
-        bins
+        Ok(bins)
     }
 
     /// Parses `<name>\t<installsize>` (or plain `<name>`) lines from `dnf repoquery --unneeded`.
@@ -179,7 +179,7 @@ impl CleanerModule for FedoraDnfModule {
             ));
         }
 
-        let dnf_bins = Self::detect_dnf_bins(ctx);
+        let dnf_bins = Self::detect_dnf_bins(ctx)?;
         let has_rpm_ostree_bin = ctx.runner.command_exists("rpm-ostree");
 
         let mut warnings = Vec::new();
@@ -207,6 +207,7 @@ impl CleanerModule for FedoraDnfModule {
                         }
                     }
                 }
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => {
                     if ctx.capabilities.is_ostree || ctx.paths.ostree_booted_path.exists() {
                         ostree_active = true;
@@ -233,7 +234,11 @@ impl CleanerModule for FedoraDnfModule {
         let mut items = Vec::new();
 
         if dnf_bins.dnf5.is_some() {
-            let bytes = measure_cache_dir(&ctx.paths.dnf5_cache_dir, &mut warnings);
+            let bytes = measure_cache_dir_cancellable(
+                &ctx.paths.dnf5_cache_dir,
+                &mut warnings,
+                &ctx.cancel,
+            )?;
             if bytes > 0 {
                 items.push(ScanItem {
                     id: "fedora_dnf:cache_dnf5".to_string(),
@@ -253,7 +258,8 @@ impl CleanerModule for FedoraDnfModule {
             }
         }
 
-        let dnf4_bytes = measure_cache_dir(&ctx.paths.dnf4_cache_dir, &mut warnings);
+        let dnf4_bytes =
+            measure_cache_dir_cancellable(&ctx.paths.dnf4_cache_dir, &mut warnings, &ctx.cancel)?;
         if dnf4_bytes > 0 {
             if dnf_bins.dnf4.is_some() {
                 items.push(ScanItem {
@@ -325,6 +331,7 @@ impl CleanerModule for FedoraDnfModule {
                         ));
                     }
                 }
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => {
                     warnings.push(format!("Failed to query unneeded DNF packages: {err}"));
                 }
@@ -332,7 +339,11 @@ impl CleanerModule for FedoraDnfModule {
         }
 
         if ostree_active && has_rpm_ostree_bin {
-            let meta_bytes = measure_cache_dir(&ctx.paths.rpm_ostree_cache_dir, &mut warnings);
+            let meta_bytes = measure_cache_dir_cancellable(
+                &ctx.paths.rpm_ostree_cache_dir,
+                &mut warnings,
+                &ctx.cancel,
+            )?;
             if meta_bytes > 0 {
                 items.push(ScanItem {
                     id: "fedora_dnf:ostree_metadata".to_string(),
@@ -397,7 +408,7 @@ impl CleanerModule for FedoraDnfModule {
             return Ok(session.finish());
         }
 
-        let dnf_bins = Self::detect_dnf_bins(&ctx.scan);
+        let dnf_bins = Self::detect_dnf_bins(&ctx.scan)?;
         let backend = session.privilege_backend();
 
         for item in &scan_report.items {
