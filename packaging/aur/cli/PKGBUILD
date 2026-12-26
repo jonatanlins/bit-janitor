@@ -10,7 +10,7 @@ depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
 optdepends=(
   'sudo: terminal privilege escalation via --elevator sudo/auto'
-  'polkit: Polkit privilege escalation via --elevator pkexec'
+  'polkit: Polkit privilege escalation via --elevator run0 or pkexec'
   'pacman-contrib: safe Pacman cache pruning via paccache (required for arch_pacman cache pruning)'
   'flatpak: unused Flatpak runtime cleanup'
   'docker: Docker image, container, build cache, and volume cleanup'

@@ -25,7 +25,7 @@ depends=(
 )
 makedepends=('cargo' 'pkgconf')
 optdepends=(
-  'polkit: graphical privilege escalation via pkexec'
+  'polkit: graphical privilege escalation via run0 or pkexec'
   'sudo: terminal privilege escalation via --elevator sudo/auto'
   'pacman-contrib: safe Pacman cache pruning via paccache (required for arch_pacman cache pruning)'
   'flatpak: unused Flatpak runtime cleanup'
