@@ -6,8 +6,8 @@ pub use crate::core::privilege::{
 use crate::core::privilege::{
     EscalationEnvironment, build_osascript_resilient_script,
     build_resilient_privileged_batch_script, classify_osascript_failure, classify_pkexec_failure,
-    classify_run0_failure, generate_batch_nonce, parse_resilient_privileged_batch_output,
-    resolve_effective_escalator, shell_quote,
+    classify_run0_failure, classify_sudo_failure, generate_batch_nonce,
+    parse_resilient_privileged_batch_output, resolve_effective_escalator, shell_quote,
 };
 use crate::core::sys::{is_running_as_root, stdin_is_tty};
 use crate::core::types::PrivilegedTask;
@@ -237,9 +237,22 @@ impl SystemCommandRunner {
         resolve_effective_escalator(&env)
     }
 
+    fn can_execute(path: &Path) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated C string and `access(X_OK)` is read-only.
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    }
+
     fn is_executable_file(path: &Path) -> bool {
         fs::metadata(path)
-            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .map(|m| {
+                m.is_file() && (m.permissions().mode() & 0o111 != 0) && Self::can_execute(path)
+            })
             .unwrap_or(false)
     }
 
@@ -250,6 +263,7 @@ impl SystemCommandRunner {
                     && (m.permissions().mode() & 0o111 != 0)
                     && m.uid() == 0
                     && (m.permissions().mode() & 0o4000 != 0)
+                    && Self::can_execute(path)
             })
             .unwrap_or(false)
     }
@@ -291,8 +305,9 @@ impl SystemCommandRunner {
     }
 
     fn run_sudo_batch(&self, script: &str) -> Result<CommandOutput> {
-        let gui_alt = match HostPlatform::current() {
-            HostPlatform::Linux => "`--elevator pkexec` in a desktop session",
+        let platform = HostPlatform::current();
+        let gui_alt = match platform {
+            HostPlatform::Linux => "`--elevator run0` or `--elevator pkexec` in a desktop session",
             HostPlatform::MacOs => "`--elevator osascript` in a desktop session",
         };
 
@@ -323,19 +338,14 @@ impl SystemCommandRunner {
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
             if !output.status.success() {
-                return Err(CleanerError::CommandFailed {
-                    program: "sudo".to_string(),
-                    args: vec![
-                        "--".to_string(),
-                        "sh".to_string(),
-                        "-u".to_string(),
-                        "-c".to_string(),
-                        "<batch>".to_string(),
-                    ],
-                    status: output.status.code(),
-                    stderr:
-                        "sudo authentication cancelled or privileged command failed (see terminal output)"
-                            .to_string(),
+                return Err(CleanerError::PrivilegeEscalationFailed {
+                    backend: "sudo".to_string(),
+                    reason: format!(
+                        "sudo authentication cancelled or failed (exit {status_code}; see terminal output)"
+                    ),
+                    hint: Some(format!(
+                        "Verify your password/sudoers permissions or run with {gui_alt}."
+                    )),
                 });
             }
 
@@ -346,26 +356,13 @@ impl SystemCommandRunner {
             });
         }
 
-        match self.run("sudo", &["-n", "--", "sh", "-u", "-c", script]) {
-            Ok(out) => Ok(out),
-            Err(CleanerError::CommandFailed { ref stderr, .. })
-                if stderr
-                    .to_ascii_lowercase()
-                    .contains("a password is required")
-                    || stderr
-                        .to_ascii_lowercase()
-                        .contains("a terminal is required") =>
-            {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "sudo".to_string(),
-                    reason: stderr.clone(),
-                    hint: Some(format!(
-                        "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use {gui_alt}."
-                    )),
-                })
-            }
-            Err(err) => Err(err),
-        }
+        self.run_capture(
+            "sudo",
+            &["-n", "--", "sh", "-u", "-c", script],
+            false,
+            false,
+        )
+        .map_err(|err| classify_sudo_failure(err, platform))
     }
 
     fn run_capture(
@@ -373,6 +370,7 @@ impl SystemCommandRunner {
         program: &str,
         args: &[&str],
         allow_nonzero: bool,
+        allow_cancel: bool,
     ) -> Result<CommandOutput> {
         let mut cmd = Command::new(program);
         cmd.args(args).env("LC_ALL", "C").stdin(Stdio::null());
@@ -381,7 +379,13 @@ impl SystemCommandRunner {
             cmd.env("PATH", Self::augmented_macos_path());
         }
 
-        let (status_code, status_opt, stdout, stderr) = if let Some(token) = &self.cancel {
+        let cancel_token = if allow_cancel {
+            self.cancel.as_ref()
+        } else {
+            None
+        };
+
+        let (status_code, status_opt, stdout, stderr) = if let Some(token) = cancel_token {
             token.check()?;
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(unix)]
@@ -483,11 +487,11 @@ impl SystemCommandRunner {
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        self.run_capture(program, args, false)
+        self.run_capture(program, args, false, true)
     }
 
     fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        self.run_capture(program, args, true)
+        self.run_capture(program, args, true, true)
     }
 
     fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
@@ -499,11 +503,11 @@ impl CommandRunner for SystemCommandRunner {
         let output = match self.effective_escalator()? {
             EffectiveEscalator::DirectRoot => {
                 let script = build_resilient_privileged_batch_script(tasks, &nonce);
-                self.run("sh", &["-u", "-c", &script])?
+                self.run_capture("sh", &["-u", "-c", &script], false, false)?
             }
             EffectiveEscalator::Run0 => {
                 let script = build_resilient_privileged_batch_script(tasks, &nonce);
-                self.run(
+                self.run_capture(
                     "run0",
                     &[
                         "--background=",
@@ -514,6 +518,8 @@ impl CommandRunner for SystemCommandRunner {
                         "-c",
                         &script,
                     ],
+                    false,
+                    false,
                 )
                 .map_err(classify_run0_failure)?
             }
@@ -523,7 +529,7 @@ impl CommandRunner for SystemCommandRunner {
                     .1
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "pkexec".to_string());
-                self.run(&pkexec_bin, &["sh", "-u", "-c", &script])
+                self.run_capture(&pkexec_bin, &["sh", "-u", "-c", &script], false, false)
                     .map_err(classify_pkexec_failure)?
             }
             EffectiveEscalator::Osascript => {
@@ -533,7 +539,7 @@ impl CommandRunner for SystemCommandRunner {
                 } else {
                     "osascript"
                 };
-                self.run(osascript_bin, &["-e", &applescript])
+                self.run_capture(osascript_bin, &["-e", &applescript], false, false)
                     .map_err(classify_osascript_failure)?
             }
             EffectiveEscalator::Sudo => {

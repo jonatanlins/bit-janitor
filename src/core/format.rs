@@ -21,12 +21,13 @@ pub fn format_bytes(bytes: u64) -> String {
 
 /// Parses human-readable byte sizes such as `"307.6M"`, `"13.92GB (58%)"`, `"8.192kB"`, `"200MiB"`, or `"512 B"`.
 ///
-/// Single-letter suffixes (`K`, `M`, `G`, `T`) and IEC suffixes (`KiB`, `MiB`, `GiB`, `TiB`)
+/// Single-letter suffixes (`K`, `M`, `G`, `T`, `P`) and IEC suffixes (`KiB`, `MiB`, `GiB`, `TiB`, `PiB`)
 /// use binary base-1024 multipliers (matching `journalctl` and `nix` CLI conventions).
-/// SI two-letter suffixes (`kB`/`KB`, `MB`, `GB`, `TB`) use base-1000 multipliers
+/// SI two-letter suffixes (`kB`/`KB`, `MB`, `GB`, `TB`, `PB`) use base-1000 multipliers
 /// (matching `docker system df` output).
 pub fn parse_human_size(input: &str) -> Option<u64> {
-    let without_pct = input.split('(').next()?.trim();
+    let normalized = input.replace(['\u{a0}', '\u{202f}'], " ");
+    let without_pct = normalized.split('(').next()?.trim();
     if without_pct.is_empty() {
         return None;
     }
@@ -43,23 +44,38 @@ pub fn parse_human_size(input: &str) -> Option<u64> {
 
     let unit = unit_raw.trim().to_ascii_lowercase();
     let multiplier: f64 = match unit.as_str() {
-        "" | "b" => 1.0,
+        "" | "b" | "byte" | "bytes" => 1.0,
         "k" | "kib" => 1024.0,
         "m" | "mib" => 1024.0 * 1024.0,
         "g" | "gib" => 1024.0 * 1024.0 * 1024.0,
         "t" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "p" | "pib" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
         "kb" => 1000.0,
         "mb" => 1000.0 * 1000.0,
         "gb" => 1000.0 * 1000.0 * 1000.0,
         "tb" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        "pb" => 1000.0 * 1000.0 * 1000.0 * 1000.0 * 1000.0,
         _ => return None,
     };
 
-    let bytes = num * multiplier;
-    if bytes > u64::MAX as f64 {
+    let bytes = (num * multiplier).round();
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= (u64::MAX as f64) {
         return None;
     }
-    Some(bytes.round() as u64)
+    Some(bytes as u64)
+}
+
+/// Safely computes `now - days` without panicking or wrapping negative on extreme `u64` inputs.
+///
+/// Returns `None` when `days` overflows representable chrono `TimeDelta` or `DateTime<Utc>`,
+/// signaling callers to keep items conservatively rather than treating them as stale.
+pub fn checked_cutoff_days(
+    now: chrono::DateTime<chrono::Utc>,
+    days: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let days_i64 = i64::try_from(days).ok()?;
+    let delta = chrono::TimeDelta::try_days(days_i64)?;
+    now.checked_sub_signed(delta)
 }
 
 #[cfg(test)]
@@ -89,7 +105,22 @@ mod tests {
             Some((307.6_f64 * 1024.0 * 1024.0).round() as u64)
         );
         assert_eq!(parse_human_size("2GiB"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_human_size("512 bytes"), Some(512));
+        assert_eq!(parse_human_size("642.5\u{a0}MB"), Some(642_500_000));
+        assert_eq!(parse_human_size("642.5\u{202f}MB"), Some(642_500_000));
+        assert_eq!(parse_human_size("1PB"), Some(1_000_000_000_000_000));
+        assert_eq!(parse_human_size("99999999999999999999TB"), None);
         assert_eq!(parse_human_size("invalid"), None);
         assert_eq!(parse_human_size("-5M"), None);
+    }
+
+    #[test]
+    fn checked_cutoff_days_handles_extreme_values_without_panic_or_wrap() {
+        let now = chrono::Utc::now();
+        assert!(checked_cutoff_days(now, 0).is_some_and(|dt| dt == now));
+        assert!(checked_cutoff_days(now, 30).is_some_and(|dt| dt < now));
+        assert_eq!(checked_cutoff_days(now, u64::MAX), None);
+        assert_eq!(checked_cutoff_days(now, i64::MAX as u64), None);
+        assert_eq!(checked_cutoff_days(now, 100_000_000_000_000), None);
     }
 }

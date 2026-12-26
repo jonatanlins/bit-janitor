@@ -399,8 +399,10 @@ pub fn classify_run0_failure(err: CleanerError) -> CleanerError {
                 || lower.contains("access denied")
                 || lower.contains("authentication failed")
                 || lower.contains("not authorized")
+                || lower.contains("authorization")
                 || lower.contains("polkit")
                 || lower.contains("no authentication agent")
+                || lower.contains("operation not permitted")
                 || lower.contains("failed to connect to bus")
                 || lower.contains("system has not been booted with systemd")
                 || lower.contains("failed to start transient service unit")
@@ -417,6 +419,67 @@ pub fn classify_run0_failure(err: CleanerError) -> CleanerError {
                         "Ensure Polkit (`security.polkit.enable = true` on NixOS) and a Polkit authentication agent (e.g. polkit-kde-authentication-agent-1, hyprpolkitagent, polkit-gnome) are running, or run from a terminal with `bit-janitor clean --elevator sudo`."
                             .to_string(),
                     ),
+                }
+            } else {
+                err
+            }
+        }
+        other => other,
+    }
+}
+
+/// Converts `sudo` elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
+pub fn classify_sudo_failure(err: CleanerError, platform: HostPlatform) -> CleanerError {
+    let gui_alt = match platform {
+        HostPlatform::Linux => "`--elevator run0` or `--elevator pkexec` in a desktop session",
+        HostPlatform::MacOs => "`--elevator osascript` in a desktop session",
+    };
+
+    match err {
+        CleanerError::CommandNotFound { ref program } if is_program_name(program, "sudo") => {
+            CleanerError::PrivilegeEscalationFailed {
+                backend: "sudo".to_string(),
+                reason: "sudo is not installed".to_string(),
+                hint: Some(format!("Install `sudo` or run with {gui_alt}.")),
+            }
+        }
+        CleanerError::CommandFailed {
+            ref program,
+            ref stderr,
+            ..
+        } if is_program_name(program, "sudo") => {
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("a password is required")
+                || lower.contains("a terminal is required")
+                || lower.contains("no tty present")
+                || lower.contains("askpass")
+            {
+                CleanerError::PrivilegeEscalationFailed {
+                    backend: "sudo".to_string(),
+                    reason: stderr.trim().to_string(),
+                    hint: Some(format!(
+                        "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use {gui_alt}."
+                    )),
+                }
+            } else if lower.contains("not in the sudoers")
+                || lower.contains("not allowed to execute")
+                || lower.contains("not allowed to run")
+            {
+                CleanerError::PrivilegeEscalationFailed {
+                    backend: "sudo".to_string(),
+                    reason: stderr.trim().to_string(),
+                    hint: Some(format!(
+                        "Grant sudo privileges to your user account or run with {gui_alt}."
+                    )),
+                }
+            } else if lower.contains("incorrect password")
+                || lower.contains("authentication failure")
+                || lower.contains("sorry, try again")
+            {
+                CleanerError::PrivilegeEscalationFailed {
+                    backend: "sudo".to_string(),
+                    reason: "sudo authentication failed".to_string(),
+                    hint: Some("Verify your password and try again.".to_string()),
                 }
             } else {
                 err
@@ -525,11 +588,12 @@ pub fn escape_applescript_string(input: &str) -> Result<String> {
 static BATCH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn generate_batch_nonce() -> String {
+    let pid = std::process::id();
     let seq = BATCH_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("{seq}_{nanos}")
+    format!("{pid}_{seq}_{nanos}")
 }
 
 fn validate_batch_nonce(nonce: &str) {
@@ -563,7 +627,7 @@ pub fn build_resilient_privileged_batch_script(tasks: &[PrivilegedTask], nonce: 
         for cmd in &task.commands {
             let quoted_cmd = cmd.display_command();
             lines.push("if [ \"$__bj_rc\" -eq 0 ]; then".to_string());
-            lines.push(format!("  {{ {quoted_cmd}; }} 2>&1 || __bj_rc=$?"));
+            lines.push(format!("  ( {quoted_cmd} ) 2>&1 || __bj_rc=$?"));
             lines.push("fi".to_string());
         }
         lines.push(format!(
@@ -1533,5 +1597,77 @@ mod tests {
         assert_eq!(missing_outcomes[0].exit_code, -1);
         assert!(missing_outcomes[0].output.contains("missing status marker"));
         assert_eq!(missing_outcomes[1].exit_code, -1);
+    }
+
+    #[test]
+    fn subshell_isolation_prevents_shell_builtin_exit_from_aborting_subsequent_tasks() {
+        let tasks = vec![
+            PrivilegedTask {
+                module_id: "mod_a".to_string(),
+                item_id: "a".to_string(),
+                item_ids: vec!["a".to_string()],
+                description: "task calling exit builtin".to_string(),
+                estimated_bytes: 0,
+                commands: vec![CommandSpec::new("exit", ["9"], true)],
+            },
+            PrivilegedTask {
+                module_id: "mod_b".to_string(),
+                item_id: "b".to_string(),
+                item_ids: vec!["b".to_string()],
+                description: "subsequent task".to_string(),
+                estimated_bytes: 0,
+                commands: vec![CommandSpec::new("/bin/sh", ["-c", "echo survived"], true)],
+            },
+        ];
+
+        let nonce = "test_subshell_1";
+        let script = build_resilient_privileged_batch_script(&tasks, nonce);
+        let runner = SystemCommandRunner::new();
+        let out = runner
+            .run("/bin/sh", &["-u", "-c", &script])
+            .expect("batch wrapper should still exit 0");
+        let outcomes = parse_resilient_privileged_batch_output(&out.stdout, tasks.len(), nonce);
+        assert_eq!(outcomes[0].exit_code, 9);
+        assert_eq!(outcomes[1].exit_code, 0);
+        assert_eq!(outcomes[1].output, "survived");
+    }
+
+    #[test]
+    fn classifies_sudo_failures_with_actionable_diagnostics() {
+        let no_tty = classify_sudo_failure(
+            CleanerError::CommandFailed {
+                program: "sudo".to_string(),
+                args: vec![],
+                status: Some(1),
+                stderr: "sudo: a password is required".to_string(),
+            },
+            HostPlatform::Linux,
+        );
+        assert!(matches!(
+            no_tty,
+            CleanerError::PrivilegeEscalationFailed {
+                ref backend,
+                hint: Some(ref h),
+                ..
+            } if backend == "sudo" && h.contains("--elevator run0")
+        ));
+
+        let not_sudoer = classify_sudo_failure(
+            CleanerError::CommandFailed {
+                program: "sudo".to_string(),
+                args: vec![],
+                status: Some(1),
+                stderr: "alice is not in the sudoers file.".to_string(),
+            },
+            HostPlatform::MacOs,
+        );
+        assert!(matches!(
+            not_sudoer,
+            CleanerError::PrivilegeEscalationFailed {
+                ref backend,
+                hint: Some(ref h),
+                ..
+            } if backend == "sudo" && h.contains("--elevator osascript")
+        ));
     }
 }

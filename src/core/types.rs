@@ -151,7 +151,7 @@ pub struct ScanReport {
 
 impl ScanReport {
     /// Constructs a [`ScanReport`] populated with `module`'s metadata, computing `requires_root`
-    /// from any scanned item requiring elevation (or `module.requires_root()` when empty and available).
+    /// from whether any scanned item requires privilege escalation.
     pub fn for_module(
         module: &dyn CleanerModule,
         available: bool,
@@ -186,7 +186,9 @@ impl ScanReport {
 
     /// Sum of reclaimable bytes across all items in this report.
     pub fn total_bytes(&self) -> u64 {
-        self.items.iter().map(|i| i.size_bytes).sum()
+        self.items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
     }
 
     /// Sum of reclaimable bytes for items present in `selected_ids`.
@@ -194,8 +196,7 @@ impl ScanReport {
         self.items
             .iter()
             .filter(|i| selected_ids.contains(&i.id))
-            .map(|i| i.size_bytes)
-            .sum()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
     }
 
     /// Returns `true` if any item in this report has an estimated size.

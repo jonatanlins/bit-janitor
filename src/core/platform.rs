@@ -163,6 +163,7 @@ pub struct HostPaths {
     pub legacy_hm_profiles_dir: Option<PathBuf>,
     pub nix_store_dir: PathBuf,
     pub nix_daemon_socket: PathBuf,
+    pub booted_system_path: PathBuf,
     pub switch_to_configuration_bin: PathBuf,
     pub ostree_booted_path: PathBuf,
     pub dnf4_cache_dir: PathBuf,
@@ -258,14 +259,22 @@ impl HostPaths {
         deduped
     }
 
+    /// Validates a `$USER` environment value as a single safe path component.
+    pub fn resolve_safe_username(raw: Option<&str>) -> Option<String> {
+        raw.map(str::trim)
+            .filter(|u| {
+                !u.is_empty() && !u.contains('/') && !u.contains('\0') && *u != "." && *u != ".."
+            })
+            .map(str::to_string)
+    }
+
     /// Resolves standard host paths from the live environment.
     pub fn from_host(platform: HostPlatform) -> Result<Self> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| {
+        let home =
+            Self::resolve_optional_abs_dir(env::var_os("HOME").as_deref()).ok_or_else(|| {
                 CleanerError::InvalidConfig(
-                    "HOME environment variable is not set or is empty".to_string(),
+                    "HOME environment variable is not set, is relative, or contains `..`"
+                        .to_string(),
                 )
             })?;
 
@@ -281,9 +290,7 @@ impl HostPaths {
             &home,
             ".local/state",
         );
-        let legacy_hm_profiles_dir = env::var("USER")
-            .ok()
-            .filter(|u| !u.is_empty())
+        let legacy_hm_profiles_dir = Self::resolve_safe_username(env::var("USER").ok().as_deref())
             .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
 
         let hm_profiles_dir = xdg_state_home.join("nix/profiles");
@@ -299,14 +306,21 @@ impl HostPaths {
         let npm_cache = Self::resolve_optional_abs_dir(env::var_os("NPM_CONFIG_CACHE").as_deref())
             .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
         let tmp_dirs = Self::resolve_tmp_dirs(platform, env::var_os("TMPDIR").as_deref(), &home);
-        let (switch_to_configuration_bin, ostree_booted_path, coredump_dir) = match platform {
-            HostPlatform::Linux => (
-                PathBuf::from("/run/current-system/bin/switch-to-configuration"),
-                PathBuf::from("/run/ostree-booted"),
-                PathBuf::from("/var/lib/systemd/coredump"),
-            ),
-            HostPlatform::MacOs => (PathBuf::new(), PathBuf::new(), PathBuf::new()),
-        };
+        let (booted_system_path, switch_to_configuration_bin, ostree_booted_path, coredump_dir) =
+            match platform {
+                HostPlatform::Linux => (
+                    PathBuf::from("/run/booted-system"),
+                    PathBuf::from("/run/current-system/bin/switch-to-configuration"),
+                    PathBuf::from("/run/ostree-booted"),
+                    PathBuf::from("/var/lib/systemd/coredump"),
+                ),
+                HostPlatform::MacOs => (
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                ),
+            };
 
         Ok(Self {
             xcode_dir: home.join("Library/Developer/Xcode"),
@@ -320,6 +334,7 @@ impl HostPaths {
             legacy_hm_profiles_dir,
             nix_store_dir: PathBuf::from("/nix/store"),
             nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
+            booted_system_path,
             switch_to_configuration_bin,
             ostree_booted_path,
             dnf4_cache_dir: PathBuf::from("/var/cache/dnf"),
@@ -334,6 +349,55 @@ impl HostPaths {
             npm_cache,
             tmp_dirs,
         })
+    }
+
+    /// Fallback system paths when `$HOME` is unset, preserving real system probe paths
+    /// (`/nix/store`, `/nix/var/nix/profiles`, `/var/lib/systemd/coredump`, `/run/ostree-booted`)
+    /// so host capability detection stays accurate.
+    pub(crate) fn system_defaults(platform: HostPlatform) -> Self {
+        let (booted_system_path, switch_to_configuration_bin, ostree_booted_path, coredump_dir) =
+            match platform {
+                HostPlatform::Linux => (
+                    PathBuf::from("/run/booted-system"),
+                    PathBuf::from("/run/current-system/bin/switch-to-configuration"),
+                    PathBuf::from("/run/ostree-booted"),
+                    PathBuf::from("/var/lib/systemd/coredump"),
+                ),
+                HostPlatform::MacOs => (
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                ),
+            };
+
+        Self {
+            home_dir: PathBuf::new(),
+            xdg_cache_home: PathBuf::new(),
+            xdg_data_home: PathBuf::new(),
+            xdg_state_home: PathBuf::new(),
+            system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
+            hm_profiles_dir: PathBuf::new(),
+            legacy_hm_profiles_dir: None,
+            nix_store_dir: PathBuf::from("/nix/store"),
+            nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
+            booted_system_path,
+            switch_to_configuration_bin,
+            ostree_booted_path,
+            dnf4_cache_dir: PathBuf::from("/var/cache/dnf"),
+            dnf5_cache_dir: PathBuf::from("/var/cache/libdnf5"),
+            rpm_ostree_cache_dir: PathBuf::from("/var/cache/rpm-ostree"),
+            pacman_cache_dir: PathBuf::from("/var/cache/pacman/pkg"),
+            zypper_cache_dir: PathBuf::from("/var/cache/zypp"),
+            coredump_dir,
+            xcode_dir: PathBuf::new(),
+            homebrew_cache_dir: PathBuf::new(),
+            cargo_home: PathBuf::new(),
+            go_path: PathBuf::new(),
+            go_cache: PathBuf::new(),
+            npm_cache: None,
+            tmp_dirs: vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")],
+        }
     }
 
     /// Constructs hermetic test paths rooted under `home_dir`.
@@ -356,6 +420,7 @@ impl HostPaths {
                 HostPlatform::Linux => home_dir.join("var_lib_systemd_coredump"),
                 HostPlatform::MacOs => PathBuf::new(),
             },
+            booted_system_path: PathBuf::new(),
             switch_to_configuration_bin: match platform {
                 HostPlatform::Linux => home_dir.join("switch-to-configuration"),
                 HostPlatform::MacOs => PathBuf::new(),
@@ -552,8 +617,8 @@ impl HostCapabilities {
     /// Probes the live host environment using `$HOME` / `$XDG_STATE_HOME` (never fails if unset).
     pub fn from_host_env(runner: &dyn CommandRunner) -> Self {
         let platform = HostPlatform::current();
-        let paths = HostPaths::from_host(platform)
-            .unwrap_or_else(|_| HostPaths::for_home(platform, PathBuf::from("/")));
+        let paths =
+            HostPaths::from_host(platform).unwrap_or_else(|_| HostPaths::system_defaults(platform));
         Self::from_host(runner, &paths)
     }
 
@@ -958,6 +1023,34 @@ EMPTY=
         assert_eq!(
             linux_dirs,
             vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        );
+    }
+
+    #[test]
+    fn validates_usernames_and_preserves_real_system_paths_in_fallback_defaults() {
+        assert_eq!(
+            HostPaths::resolve_safe_username(Some("alice")),
+            Some("alice".to_string())
+        );
+        assert_eq!(HostPaths::resolve_safe_username(Some("")), None);
+        assert_eq!(HostPaths::resolve_safe_username(Some(".")), None);
+        assert_eq!(HostPaths::resolve_safe_username(Some("..")), None);
+        assert_eq!(HostPaths::resolve_safe_username(Some("../system")), None);
+        assert_eq!(HostPaths::resolve_safe_username(Some("alice/bob")), None);
+
+        let fallback = HostPaths::system_defaults(HostPlatform::Linux);
+        assert_eq!(fallback.nix_store_dir, PathBuf::from("/nix/store"));
+        assert_eq!(
+            fallback.system_profiles_dir,
+            PathBuf::from("/nix/var/nix/profiles")
+        );
+        assert_eq!(
+            fallback.coredump_dir,
+            PathBuf::from("/var/lib/systemd/coredump")
+        );
+        assert_eq!(
+            fallback.ostree_booted_path,
+            PathBuf::from("/run/ostree-booted")
         );
     }
 }

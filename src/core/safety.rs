@@ -1,8 +1,10 @@
 use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
+use crate::core::sys::current_uid;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const FORBIDDEN_EXACT_DIRS: &[&str] = &[
@@ -195,6 +197,44 @@ fn paths_equal(a: &Path, b: &Path, case_insensitive: bool) -> bool {
     }
 }
 
+/// Returns `true` when `candidate` is identical to or an ancestor directory of `target`.
+fn path_is_same_or_ancestor(candidate: &Path, target: &Path, case_insensitive: bool) -> bool {
+    let mut cc = candidate.components();
+    let mut ct = target.components();
+    for c in &mut cc {
+        let Some(t) = ct.next() else {
+            return false;
+        };
+        if !component_eq(&c, &t, case_insensitive) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Canonicalizes the nearest existing ancestor of `normalized` and re-appends the remaining suffix.
+///
+/// Crucially, when `normalized` itself is a symlink, this resolves symlinked *ancestors* without
+/// dereferencing the final symlink component.
+fn resolve_with_canonical_ancestors(normalized: &Path) -> Option<PathBuf> {
+    let mut cur = normalized.parent()?;
+    let mut tail: Vec<std::ffi::OsString> = vec![normalized.file_name()?.to_os_string()];
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let parent = cur.parent()?;
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cur = parent;
+    }
+}
+
 pub(crate) fn check_normalized_forbidden_with_case(
     normalized: &Path,
     original: &Path,
@@ -243,6 +283,10 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
     let normalized = normalize_lexical(path)?;
     check_normalized_forbidden(&normalized, path)?;
 
+    if let Some(resolved_ancestors) = resolve_with_canonical_ancestors(&normalized) {
+        check_normalized_forbidden(&resolved_ancestors, path)?;
+    }
+
     if let Ok(meta) = fs::symlink_metadata(&normalized)
         && !meta.file_type().is_symlink()
         && let Ok(canonical) = fs::canonicalize(&normalized)
@@ -253,8 +297,9 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Validates that `path` is safe for direct user cache cleanup, additionally forbidding `home_dir`
-/// and protected top-level user directories (`~/Library`, `~/Library/Caches`, `~/Documents`, etc.).
+/// Validates that `path` is safe for direct user cache cleanup, additionally forbidding `home_dir`,
+/// any ancestor of `home_dir`, and protected top-level user directories (`~/Library`,
+/// `~/Library/Caches`, `~/Documents`, etc.).
 pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
     assert_safe_direct_delete(path)?;
 
@@ -262,21 +307,27 @@ pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
     let normalized_path = normalize_lexical(path)?;
     let normalized_home = normalize_lexical(home_dir)?;
 
-    if paths_equal(&normalized_path, &normalized_home, case_insensitive) {
+    if path_is_same_or_ancestor(&normalized_path, &normalized_home, case_insensitive) {
         return Err(CleanerError::UnsafePath {
             path: path.to_path_buf(),
-            reason: "direct deletion of the user home directory is forbidden".to_string(),
+            reason: "direct deletion of the user home directory or its ancestor is forbidden"
+                .to_string(),
         });
     }
 
-    let canon_path = fs::canonicalize(&normalized_path).ok();
-    let canon_home = fs::canonicalize(&normalized_home).ok();
+    let canon_path = fs::canonicalize(&normalized_path)
+        .ok()
+        .or_else(|| resolve_with_canonical_ancestors(&normalized_path));
+    let canon_home = fs::canonicalize(&normalized_home)
+        .ok()
+        .or_else(|| resolve_with_canonical_ancestors(&normalized_home));
     if let (Some(cp), Some(ch)) = (&canon_path, &canon_home)
-        && paths_equal(cp, ch, case_insensitive)
+        && path_is_same_or_ancestor(cp, ch, case_insensitive)
     {
         return Err(CleanerError::UnsafePath {
             path: path.to_path_buf(),
-            reason: "direct deletion of the user home directory is forbidden".to_string(),
+            reason: "direct deletion of the user home directory or its ancestor is forbidden"
+                .to_string(),
         });
     }
 
@@ -310,16 +361,47 @@ pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Restores owner `rwx` (`0o700`) on non-symlink directories owned by the current user inside
+/// `root` so `fs::remove_dir_all` can delete read-only trees (such as Go module caches or trashed
+/// `0555` directories) without following symlinks.
+fn make_user_owned_dirs_writable(root: &Path) {
+    let uid = current_uid();
+    for entry_res in walkdir::WalkDir::new(root).follow_links(false) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(entry_path, fs::Permissions::from_mode(mode | 0o700));
+        }
+    }
+}
+
 /// Safely removes a single file or symlink after verifying [`assert_safe_direct_delete`].
 pub fn safe_remove_file(path: &Path) -> Result<()> {
     assert_safe_direct_delete(path)?;
     fs::remove_file(path).map_err(|e| CleanerError::io(path, e))
 }
 
-/// Safely removes a directory tree after verifying [`assert_safe_direct_delete`].
+/// Safely removes a directory tree after verifying [`assert_safe_direct_delete`], handling
+/// read-only user-owned directories (e.g. Go module caches) without following symlinks.
 pub fn safe_remove_dir_all(path: &Path) -> Result<()> {
     assert_safe_direct_delete(path)?;
-    fs::remove_dir_all(path).map_err(|e| CleanerError::io(path, e))
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            make_user_owned_dirs_writable(path);
+            fs::remove_dir_all(path).map_err(|e| CleanerError::io(path, e))
+        }
+        Err(err) => Err(CleanerError::io(path, err)),
+    }
 }
 
 /// Computes the total byte size of a file, symlink, or directory tree without following symlinks.
@@ -337,8 +419,7 @@ pub fn measure_path_bytes(path: &Path) -> u64 {
             .filter_map(|e| e.ok())
             .filter_map(|e| e.metadata().ok())
             .filter(|m| !m.is_dir())
-            .map(|m| m.len())
-            .sum()
+            .fold(0u64, |acc, m| acc.saturating_add(m.len()))
     } else {
         0
     }
@@ -600,14 +681,36 @@ pub fn safe_remove_dir_contents_filtered(
         }
         let child = entry.path();
         assert_safe_direct_delete(&child)?;
+        let child_meta = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(CleanerError::io(&child, err)),
+        };
         let child_bytes = measure_path_bytes(&child);
-        let child_meta = fs::symlink_metadata(&child).map_err(|e| CleanerError::io(&child, e))?;
-        if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
-            fs::remove_dir_all(&child).map_err(|e| CleanerError::io(&child, e))?;
+        let remove_res = if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+            match fs::remove_dir_all(&child) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    make_user_owned_dirs_writable(&child);
+                    match fs::remove_dir_all(&child) {
+                        Ok(()) => Ok(true),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(CleanerError::io(&child, e)),
+                    }
+                }
+                Err(err) => Err(CleanerError::io(&child, err)),
+            }
         } else {
-            fs::remove_file(&child).map_err(|e| CleanerError::io(&child, e))?;
+            match fs::remove_file(&child) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(CleanerError::io(&child, err)),
+            }
+        };
+        if remove_res? {
+            freed = freed.saturating_add(child_bytes);
         }
-        freed = freed.saturating_add(child_bytes);
     }
 
     Ok(freed)
@@ -945,5 +1048,66 @@ mod tests {
             measure_cache_dir_cancellable(dir.path(), &mut warnings, &token),
             Err(CleanerError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn rejects_home_directory_ancestor_such_as_silverblue_var_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let var_home = dir.path().join("var/home");
+        let alice_home = var_home.join("alice");
+        fs::create_dir_all(&alice_home).unwrap();
+
+        assert!(matches!(
+            assert_safe_user_clean_dir(&var_home, &alice_home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            assert_safe_user_clean_dir(dir.path(), &alice_home),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+
+        let safe_cache = alice_home.join(".cache/uv");
+        fs::create_dir_all(&safe_cache).unwrap();
+        assert_safe_user_clean_dir(&safe_cache, &alice_home).expect("nested cache must be allowed");
+    }
+
+    #[test]
+    fn rejects_symlink_inside_symlinked_ancestor_pointing_to_forbidden_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_link = dir.path().join("link-to-store");
+        symlink("/nix/store", &store_link).unwrap();
+
+        let nested_candidate = store_link.join("fake-hash-pkg");
+        assert!(matches!(
+            assert_safe_direct_delete(&nested_candidate),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+    }
+
+    #[test]
+    fn removes_read_only_user_owned_cache_dirs_without_following_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside");
+        let go_mod = home.join("go/pkg/mod/cache/download/example.com/pkg");
+        fs::create_dir_all(&go_mod).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, b"important").unwrap();
+        let ro_file = go_mod.join("v1.0.0.zip");
+        fs::write(&ro_file, vec![0u8; 256]).unwrap();
+        symlink(&outside, go_mod.join("sym-outside")).unwrap();
+
+        // Simulate Go's read-only 0444 file and 0555 directory permissions
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&go_mod, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let cache_root = home.join("go/pkg/mod/cache");
+        let freed = safe_remove_user_dir_contents(&cache_root, &home)
+            .expect("should delete read-only user-owned directories cleanly");
+        assert!(freed >= 256);
+        assert!(!go_mod.exists());
+        assert!(outside_file.exists());
     }
 }
