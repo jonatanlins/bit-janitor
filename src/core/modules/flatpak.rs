@@ -125,7 +125,7 @@ impl FlatpakModule {
                 let joined_size = parts[2..].join(" ");
                 let app = parts[0].to_string();
                 let br = parts[1].to_string();
-                if let Some(bytes) = parse_human_size(&joined_size.replace('\u{a0}', " ")) {
+                if let Some(bytes) = parse_human_size(&joined_size) {
                     sizes.insert((app, br), bytes);
                 }
                 continue;
@@ -135,7 +135,7 @@ impl FlatpakModule {
                 continue;
             }
 
-            if let Some(bytes) = parse_human_size(&size_str.replace('\u{a0}', " ")) {
+            if let Some(bytes) = parse_human_size(size_str) {
                 sizes.insert((app_id.to_string(), branch.to_string()), bytes);
             }
         }
@@ -241,10 +241,10 @@ impl FlatpakModule {
         for (app_id, branch) in &unused_refs {
             if let Some(&b) = size_map.get(&(app_id.clone(), branch.clone())) {
                 total_bytes = total_bytes.saturating_add(b);
-            } else if let Some(&b) = size_map
+            } else if let Some((_, &b)) = size_map
                 .iter()
-                .find(|((id, _), _)| id == app_id)
-                .map(|(_, bytes)| bytes)
+                .filter(|((id, _), _)| id == app_id)
+                .min_by_key(|((_, br), _)| br.as_str())
             {
                 total_bytes = total_bytes.saturating_add(b);
             }
@@ -336,6 +336,7 @@ impl CleanerModule for FlatpakModule {
         }
 
         for item in &scan_report.items {
+            ctx.scan.check_cancelled()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -380,6 +381,7 @@ impl CleanerModule for FlatpakModule {
                                 session.log(out.stdout.trim().to_string());
                             }
                         }
+                        Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                         Err(err) => session.record_failed(
                             item.id.clone(),
                             item.title.clone(),

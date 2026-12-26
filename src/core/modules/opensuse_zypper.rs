@@ -239,8 +239,20 @@ impl CleanerModule for OpenSuseZypperModule {
                                     });
                                 }
                             }
+                            Ok(rpm_out) => {
+                                let err_txt = rpm_out.stderr.trim();
+                                if !err_txt.is_empty() {
+                                    warnings.push(format!(
+                                        "Could not query installed kernels via rpm: {err_txt}"
+                                    ));
+                                }
+                            }
                             Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
-                            _ => {}
+                            Err(err) => {
+                                warnings.push(format!(
+                                    "Failed to query installed kernels via rpm: {err}"
+                                ));
+                            }
                         }
                     } else if !combined.trim().is_empty() {
                         warnings.push(format!(
@@ -277,9 +289,11 @@ impl CleanerModule for OpenSuseZypperModule {
                 "opensuse_zypper:cache" => {
                     CommandSpec::new("zypper", ["--non-interactive", "clean", "--all"], true)
                 }
-                "opensuse_zypper:purge_kernels" => {
-                    CommandSpec::new("zypper", ["--non-interactive", "purge-kernels"], true)
-                }
+                "opensuse_zypper:purge_kernels" => CommandSpec::new(
+                    "zypper",
+                    ["--non-interactive", "--no-refresh", "purge-kernels"],
+                    true,
+                ),
                 _ => continue,
             };
 
@@ -400,11 +414,10 @@ kernel-longterm\t6.6.1-1.1\t90000000
                 .iter()
                 .any(|c| c.program == "zypper" && c.args == ["--non-interactive", "clean", "--all"])
         );
-        assert!(
-            batches[0]
-                .iter()
-                .any(|c| c.program == "zypper" && c.args == ["--non-interactive", "purge-kernels"])
-        );
+        assert!(batches[0].iter().any(|c| {
+            c.program == "zypper"
+                && c.args == ["--non-interactive", "--no-refresh", "purge-kernels"]
+        }));
     }
 
     #[test]

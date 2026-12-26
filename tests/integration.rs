@@ -339,12 +339,23 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     assert!(fresh_tmp.exists());
     assert!(hidden_x11.exists());
 
-    // Verify Docker pruned images/containers/build_cache, NOT volumes
+    // Verify Docker pruned containers/images/build_cache selectively (never `system prune` or volumes)
     let cmds = runner.recorded_commands();
+    let container_prune_idx = cmds
+        .iter()
+        .position(|(p, a)| p == "docker" && a == &["container", "prune", "-f"])
+        .expect("docker container prune -f");
+    let image_prune_idx = cmds
+        .iter()
+        .position(|(p, a)| p == "docker" && a == &["image", "prune", "-af"])
+        .expect("docker image prune -af");
     assert!(
-        cmds.iter()
-            .any(|(p, a)| p == "docker" && a == &["system", "prune", "-af"])
+        container_prune_idx < image_prune_idx,
+        "stopped containers must be pruned before images"
     );
+    assert!(!cmds.iter().any(|(p, a)| p == "docker"
+        && a.first().map(String::as_str) == Some("system")
+        && a.get(1).map(String::as_str) == Some("prune")));
     assert!(
         cmds.iter()
             .any(|(p, a)| p == "docker" && a == &["builder", "prune", "-af"])
@@ -1493,11 +1504,9 @@ After the operation, 250.0 MiB will be freed.
             .iter()
             .any(|c| c.program == "zypper" && c.args == ["--non-interactive", "clean", "--all"])
     );
-    assert!(
-        batches[0]
-            .iter()
-            .any(|c| c.program == "zypper" && c.args == ["--non-interactive", "purge-kernels"])
-    );
+    assert!(batches[0].iter().any(|c| {
+        c.program == "zypper" && c.args == ["--non-interactive", "--no-refresh", "purge-kernels"]
+    }));
     assert!(batches[0].iter().any(
         |c| c.program == "snapper" && c.args == ["-c", "root", "delete", "--sync", "10", "11"]
     ));

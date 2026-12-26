@@ -2,12 +2,13 @@ use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::{
-    measure_path_bytes_cancellable, safe_remove_dir_contents, safe_remove_dir_contents_filtered,
-    safe_remove_file,
+    assert_safe_user_clean_dir, measure_path_bytes_cancellable, safe_remove_dir_contents,
+    safe_remove_dir_contents_filtered, safe_remove_file,
 };
+use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -127,7 +128,8 @@ impl TrashModule {
         }
     }
 
-    fn empty_trash_dir(trash_dir: &Path) -> Result<u64> {
+    fn empty_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> {
+        assert_safe_user_clean_dir(trash_dir, home_dir)?;
         let meta = fs::symlink_metadata(trash_dir).map_err(|e| CleanerError::io(trash_dir, e))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(CleanerError::UnsafePath {
@@ -343,10 +345,7 @@ impl CleanerModule for TrashModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) || item.id != "trash:user" {
@@ -357,61 +356,44 @@ impl CleanerModule for TrashModule {
             let cmd_note = format!("empty Trash at {}", trash_dir.display());
 
             if dry_run {
-                logs.push(format!("[dry-run] Would {cmd_note}"));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: item.size_bytes,
-                    bytes_estimated: false,
-                    command: Some(cmd_note),
-                    status: ActionStatus::DryRun,
-                });
+                session.record_dry_run(
+                    item.id.clone(),
+                    item.title.clone(),
+                    item.size_bytes,
+                    false,
+                    Some(cmd_note.clone()),
+                    format!("[dry-run] Would {cmd_note}"),
+                );
             } else {
                 let empty_res = match ctx.scan.platform {
-                    HostPlatform::Linux => Self::empty_trash_dir(&trash_dir),
+                    HostPlatform::Linux => {
+                        Self::empty_trash_dir(&trash_dir, &ctx.scan.paths.home_dir)
+                    }
                     HostPlatform::MacOs => {
                         Self::empty_macos_trash_dir(&trash_dir, &ctx.scan.paths.home_dir)
                     }
                 };
                 match empty_res {
-                    Ok(freed) => {
-                        logs.push(format!("Emptied Trash: {}", trash_dir.display()));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: freed,
-                            bytes_estimated: false,
-                            command: Some(cmd_note),
-                            status: ActionStatus::Cleaned,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: 0,
-                            bytes_estimated: false,
-                            command: Some(cmd_note),
-                            status: ActionStatus::Failed(msg),
-                        });
-                    }
+                    Ok(freed) => session.record_cleaned(
+                        item.id.clone(),
+                        item.title.clone(),
+                        freed,
+                        false,
+                        Some(cmd_note),
+                        format!("Emptied Trash: {}", trash_dir.display()),
+                    ),
+                    Err(err) => session.record_failed(
+                        item.id.clone(),
+                        item.title.clone(),
+                        false,
+                        Some(cmd_note),
+                        err.to_string(),
+                    ),
                 }
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -419,6 +401,7 @@ impl CleanerModule for TrashModule {
 mod tests {
     use super::*;
     use crate::core::command::MockCommandRunner;
+    use crate::core::types::ActionStatus;
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
 

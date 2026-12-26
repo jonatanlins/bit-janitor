@@ -1,5 +1,6 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
+use crate::core::format::parse_human_size;
 use crate::core::platform::HostCapabilities;
 use crate::core::safety::assert_safe_direct_delete;
 use crate::core::session::{ModuleCleanSession, PendingAction};
@@ -19,17 +20,68 @@ impl CoredumpsModule {
         Self
     }
 
-    /// Counts coredump entries returned by `coredumpctl list --no-pager --no-legend`.
+    /// Parses `coredumpctl list --no-pager --no-legend` output into
+    /// `(on_disk_count, estimated_bytes)`.
+    ///
+    /// Entries whose `COREFILE` column is `missing`, `none`, or `journal` do not correspond
+    /// to removable files in `/var/lib/systemd/coredump` and are excluded.
+    pub fn parse_coredumpctl_list_summary(output: &str) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.eq_ignore_ascii_case("no coredumps found.")
+                || line.starts_with("TIME ")
+            {
+                continue;
+            }
+
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let corefile_token = tokens
+                .iter()
+                .position(|t| t.starts_with("SIG"))
+                .and_then(|sig_idx| tokens.get(sig_idx + 1).copied())
+                .or_else(|| {
+                    if tokens.len() >= 10
+                        && tokens[4..=7]
+                            .iter()
+                            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        tokens.get(8).copied()
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(cf) = corefile_token {
+                let lower = cf.to_ascii_lowercase();
+                if matches!(lower.as_str(), "missing" | "none" | "journal") {
+                    continue;
+                }
+            }
+
+            count += 1;
+
+            if let Some(&last) = tokens.last() {
+                let starts_digit = last.bytes().next().is_some_and(|b| b.is_ascii_digit());
+                let has_alpha = last.bytes().any(|b| b.is_ascii_alphabetic());
+                if starts_digit
+                    && has_alpha
+                    && let Some(bytes) = parse_human_size(last)
+                {
+                    total_bytes = total_bytes.saturating_add(bytes);
+                }
+            }
+        }
+
+        (count, total_bytes)
+    }
+
+    /// Counts on-disk coredump entries returned by `coredumpctl list --no-pager --no-legend`.
     pub fn parse_coredumpctl_list_count(output: &str) -> usize {
-        output
-            .lines()
-            .map(str::trim)
-            .filter(|line| {
-                !line.is_empty()
-                    && !line.eq_ignore_ascii_case("no coredumps found.")
-                    && !line.starts_with("TIME ")
-            })
-            .count()
+        Self::parse_coredumpctl_list_summary(output).0
     }
 }
 
@@ -103,6 +155,7 @@ impl CleanerModule for CoredumpsModule {
             Ok(meta) if meta.is_dir() => match fs::read_dir(&ctx.paths.coredump_dir) {
                 Ok(entries) => {
                     for entry_res in entries {
+                        ctx.check_cancelled()?;
                         let Ok(entry) = entry_res else {
                             continue;
                         };
@@ -128,7 +181,8 @@ impl CleanerModule for CoredumpsModule {
                             &["list", "--no-pager", "--no-legend"],
                         ) {
                             Ok(out) if out.success() => {
-                                count = Self::parse_coredumpctl_list_count(&out.stdout);
+                                (count, total_bytes) =
+                                    Self::parse_coredumpctl_list_summary(&out.stdout);
                             }
                             Ok(out) => {
                                 let combined = format!("{}\n{}", out.stdout, out.stderr);
@@ -170,10 +224,22 @@ impl CleanerModule for CoredumpsModule {
                         .run_allow_nonzero("coredumpctl", &["list", "--no-pager", "--no-legend"])
                     {
                         Ok(out) if out.success() => {
-                            count = Self::parse_coredumpctl_list_count(&out.stdout);
+                            (count, total_bytes) =
+                                Self::parse_coredumpctl_list_summary(&out.stdout);
+                        }
+                        Ok(out) => {
+                            let combined = format!("{}\n{}", out.stdout, out.stderr);
+                            if !combined.to_ascii_lowercase().contains("no coredumps")
+                                && !combined.trim().is_empty()
+                            {
+                                warnings.push(format!(
+                                    "Could not list coredumps via coredumpctl: {}",
+                                    combined.trim()
+                                ));
+                            }
                         }
                         Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
-                        _ => {}
+                        Err(err) => warnings.push(format!("coredumpctl fallback failed: {err}")),
                     }
                 }
             }
@@ -344,8 +410,17 @@ mod tests {
         let list_out = "\
 Mon 2026-12-09 10:00:00 UTC 1234 1000 1000 SIGSEGV present /usr/bin/foo 1.2M
 Mon 2026-12-09 11:00:00 UTC 5678 1000 1000 SIGABRT present /usr/bin/bar 2.3M
+Mon 2026-12-09 12:00:00 UTC 9012 1000 1000 SIGSEGV missing /usr/bin/gone n/a
+Mon 2026-12-09 13:00:00 UTC 9013 1000 1000 SIGSEGV none /usr/bin/none -
+Mon 2026-12-09 14:00:00 UTC 9014 1000 1000 SIGSEGV journal /usr/bin/jrn 512K
 ";
+        let expected_bytes = ((1.2 * 1024.0 * 1024.0_f64).round() as u64)
+            + ((2.3 * 1024.0 * 1024.0_f64).round() as u64);
         assert_eq!(CoredumpsModule::parse_coredumpctl_list_count(list_out), 2);
+        assert_eq!(
+            CoredumpsModule::parse_coredumpctl_list_summary(list_out),
+            (2, expected_bytes)
+        );
 
         use crate::core::sys::is_running_as_root;
         use std::os::unix::fs::PermissionsExt;
@@ -370,6 +445,7 @@ Mon 2026-12-09 11:00:00 UTC 5678 1000 1000 SIGABRT present /usr/bin/bar 2.3M
         assert!(scan.available);
         assert_eq!(scan.items.len(), 1);
         assert!(scan.items[0].title.contains("2 file(s)"));
+        assert_eq!(scan.items[0].size_bytes, expected_bytes);
         assert!(scan.items[0].size_estimated);
     }
 }

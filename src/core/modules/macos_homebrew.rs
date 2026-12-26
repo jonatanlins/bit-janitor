@@ -5,9 +5,10 @@ use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
     DirInspectOutcome, inspect_user_clean_dir_cancellable, safe_remove_user_dir_contents,
 };
+use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 
 /// Cleaner module for macOS Homebrew cache and outdated formulae/casks (`homebrew`).
@@ -178,7 +179,7 @@ impl CleanerModule for HomebrewModule {
                     ),
                     path: cache_valid.then(|| ctx.paths.homebrew_cache_dir.clone()),
                     size_bytes: est_bytes,
-                    size_estimated: dry_bytes > 0 && cache_bytes == 0,
+                    size_estimated: dry_bytes > cache_bytes,
                     risk_level: RiskLevel::Safe,
                     selected_by_default: true,
                     opt_in: None,
@@ -208,24 +209,14 @@ impl CleanerModule for HomebrewModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         for item in &scan_report.items {
+            ctx.scan.check_cancelled()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -234,51 +225,47 @@ impl CleanerModule for HomebrewModule {
                     let spec = CommandSpec::new("brew", ["cleanup", "-s"], false);
                     let cmd_display = spec.display_command();
                     if dry_run {
-                        logs.push(format!("[dry-run] Would execute: {cmd_display}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: item.size_estimated,
-                            command: Some(cmd_display),
-                            status: ActionStatus::DryRun,
-                        });
+                        session.record_dry_run(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            item.size_estimated,
+                            Some(cmd_display.clone()),
+                            format!("[dry-run] Would execute: {cmd_display}"),
+                        );
                     } else {
                         match ctx.scan.runner.run("brew", &["cleanup", "-s"]) {
                             Ok(out) => {
-                                logs.push(format!("Executed: {cmd_display}"));
-                                if !out.stdout.trim().is_empty() {
-                                    logs.push(out.stdout.trim().to_string());
-                                }
                                 let mut check_warnings = Vec::new();
                                 let (_, remaining) =
                                     Self::inspect_cache_dir(&ctx.scan, &mut check_warnings)
                                         .unwrap_or((false, 0));
                                 let freed = item.size_bytes.saturating_sub(remaining);
-                                let reported = if freed > 0 { freed } else { item.size_bytes };
-                                bytes_reclaimed = bytes_reclaimed.saturating_add(reported);
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: reported,
-                                    bytes_estimated: freed == 0,
-                                    command: Some(cmd_display),
-                                    status: ActionStatus::Cleaned,
-                                });
+                                let reported = if item.size_estimated {
+                                    if freed > 0 { freed } else { item.size_bytes }
+                                } else {
+                                    freed
+                                };
+                                session.record_cleaned(
+                                    item.id.clone(),
+                                    item.title.clone(),
+                                    reported,
+                                    item.size_estimated,
+                                    Some(cmd_display.clone()),
+                                    format!("Executed: {cmd_display}"),
+                                );
+                                if !out.stdout.trim().is_empty() {
+                                    session.log(out.stdout.trim().to_string());
+                                }
                             }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                errors.push(msg.clone());
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: 0,
-                                    bytes_estimated: item.size_estimated,
-                                    command: Some(cmd_display),
-                                    status: ActionStatus::Failed(msg),
-                                });
-                            }
+                            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                            Err(err) => session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                item.size_estimated,
+                                Some(cmd_display),
+                                err.to_string(),
+                            ),
                         }
                     }
                 }
@@ -286,42 +273,31 @@ impl CleanerModule for HomebrewModule {
                     let dir = &ctx.scan.paths.homebrew_cache_dir;
                     let note = format!("clear contents of {}", dir.display());
                     if dry_run {
-                        logs.push(format!("[dry-run] Would {note}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: false,
-                            command: Some(note),
-                            status: ActionStatus::DryRun,
-                        });
+                        session.record_dry_run(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            false,
+                            Some(note.clone()),
+                            format!("[dry-run] Would {note}"),
+                        );
                     } else {
                         match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
-                            Ok(freed) => {
-                                logs.push(format!("Cleared: {}", dir.display()));
-                                bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: freed,
-                                    bytes_estimated: false,
-                                    command: Some(note),
-                                    status: ActionStatus::Cleaned,
-                                });
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                errors.push(msg.clone());
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: 0,
-                                    bytes_estimated: false,
-                                    command: Some(note),
-                                    status: ActionStatus::Failed(msg),
-                                });
-                            }
+                            Ok(freed) => session.record_cleaned(
+                                item.id.clone(),
+                                item.title.clone(),
+                                freed,
+                                false,
+                                Some(note),
+                                format!("Cleared: {}", dir.display()),
+                            ),
+                            Err(err) => session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                false,
+                                Some(note),
+                                err.to_string(),
+                            ),
                         }
                     }
                 }
@@ -329,15 +305,7 @@ impl CleanerModule for HomebrewModule {
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -345,6 +313,7 @@ impl CleanerModule for HomebrewModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
+    use crate::core::types::ActionStatus;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
@@ -398,6 +367,7 @@ Would remove: /Users/alice/Library/Caches/Homebrew/Cask/bar.dmg (292.5MB)
         assert_eq!(scan.items.len(), 1);
         assert_eq!(scan.items[0].id, "homebrew:cleanup");
         assert_eq!(scan.items[0].size_bytes, 50_000_000);
+        assert!(scan.items[0].size_estimated);
         assert_eq!(scan.items[0].risk_level, RiskLevel::Safe);
         assert!(!scan.items[0].requires_root);
 

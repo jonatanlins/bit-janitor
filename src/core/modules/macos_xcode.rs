@@ -6,9 +6,10 @@ use crate::core::safety::{
     DirInspectOutcome, canonical_or_normalized, inspect_user_clean_dir_cancellable,
     measure_path_bytes_cancellable, safe_remove_user_dir_contents,
 };
+use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
+    ScanItem, ScanReport,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -119,8 +120,8 @@ impl CleanerModule for XcodeModule {
         }
 
         let mut warnings = Vec::new();
-        let xcode_root = ctx.paths.home_dir.join("Library/Developer/Xcode");
-        let xcode_root_exists = match fs::symlink_metadata(&xcode_root) {
+        let xcode_root = &ctx.paths.xcode_dir;
+        let xcode_root_exists = match fs::symlink_metadata(xcode_root) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 warnings.push(format!(
                     "Skipping {} because it is a symlink",
@@ -273,24 +274,14 @@ impl CleanerModule for XcodeModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         for item in &scan_report.items {
+            ctx.scan.check_cancelled()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -301,42 +292,31 @@ impl CleanerModule for XcodeModule {
                     };
                     let note = format!("clear contents of {}", dir.display());
                     if dry_run {
-                        logs.push(format!("[dry-run] Would {note}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: false,
-                            command: Some(note),
-                            status: ActionStatus::DryRun,
-                        });
+                        session.record_dry_run(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            false,
+                            Some(note.clone()),
+                            format!("[dry-run] Would {note}"),
+                        );
                     } else {
                         match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
-                            Ok(freed) => {
-                                logs.push(format!("Cleared: {}", dir.display()));
-                                bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: freed,
-                                    bytes_estimated: false,
-                                    command: Some(note),
-                                    status: ActionStatus::Cleaned,
-                                });
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                errors.push(msg.clone());
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: 0,
-                                    bytes_estimated: false,
-                                    command: Some(note),
-                                    status: ActionStatus::Failed(msg),
-                                });
-                            }
+                            Ok(freed) => session.record_cleaned(
+                                item.id.clone(),
+                                item.title.clone(),
+                                freed,
+                                false,
+                                Some(note),
+                                format!("Cleared: {}", dir.display()),
+                            ),
+                            Err(err) => session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                false,
+                                Some(note),
+                                err.to_string(),
+                            ),
                         }
                     }
                 }
@@ -345,16 +325,14 @@ impl CleanerModule for XcodeModule {
                         CommandSpec::new("xcrun", ["simctl", "delete", "unavailable"], false);
                     let cmd_display = spec.display_command();
                     if dry_run {
-                        logs.push(format!("[dry-run] Would execute: {cmd_display}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::DryRun,
-                        });
+                        session.record_dry_run(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            true,
+                            Some(cmd_display.clone()),
+                            format!("[dry-run] Would execute: {cmd_display}"),
+                        );
                     } else {
                         match ctx
                             .scan
@@ -362,32 +340,26 @@ impl CleanerModule for XcodeModule {
                             .run("xcrun", &["simctl", "delete", "unavailable"])
                         {
                             Ok(out) => {
-                                logs.push(format!("Executed: {cmd_display}"));
+                                session.record_cleaned(
+                                    item.id.clone(),
+                                    item.title.clone(),
+                                    item.size_bytes,
+                                    true,
+                                    Some(cmd_display.clone()),
+                                    format!("Executed: {cmd_display}"),
+                                );
                                 if !out.stdout.trim().is_empty() {
-                                    logs.push(out.stdout.trim().to_string());
+                                    session.log(out.stdout.trim().to_string());
                                 }
-                                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: item.size_bytes,
-                                    bytes_estimated: true,
-                                    command: Some(cmd_display),
-                                    status: ActionStatus::Cleaned,
-                                });
                             }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                errors.push(msg.clone());
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: 0,
-                                    bytes_estimated: true,
-                                    command: Some(cmd_display),
-                                    status: ActionStatus::Failed(msg),
-                                });
-                            }
+                            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                            Err(err) => session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                true,
+                                Some(cmd_display),
+                                err.to_string(),
+                            ),
                         }
                     }
                 }
@@ -395,15 +367,7 @@ impl CleanerModule for XcodeModule {
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -551,5 +515,30 @@ mod tests {
             PathBuf::from("/tmp"),
         );
         assert!(!module.scan(&linux_ctx).unwrap().available);
+    }
+
+    #[test]
+    fn respects_custom_xcode_dir_from_host_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("Users/alice");
+        let custom_xcode = home.join("CustomDev/Xcode");
+        let derived_file = custom_xcode.join("DerivedData/App/build.o");
+        fs::create_dir_all(derived_file.parent().unwrap()).unwrap();
+        fs::write(&derived_file, vec![0u8; 3072]).unwrap();
+
+        let mut ctx = ScanContext::for_macos_home(Arc::new(MockCommandRunner::new()), home);
+        ctx.paths.xcode_dir = custom_xcode;
+
+        let module = XcodeModule::new();
+        let scan = module.scan(&ctx).expect("scan");
+        assert!(scan.available);
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].id, "xcode:derived_data");
+        assert_eq!(scan.items[0].size_bytes, 3072);
+
+        let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+        assert!(clean.errors.is_empty());
+        assert_eq!(clean.bytes_reclaimed, 3072);
+        assert!(!derived_file.exists());
     }
 }

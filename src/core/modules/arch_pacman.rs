@@ -109,10 +109,18 @@ impl ArchPacmanModule {
         };
 
         // `pacman -Qtdq` exits 1 with empty output when there are zero orphan packages.
-        if !out.success() && out.stdout.trim().is_empty() {
+        // Never parse stdout as package names on any non-zero exit status.
+        if !out.success() {
             let err_msg = out.stderr.trim();
+            let out_msg = out.stdout.trim();
             if !err_msg.is_empty() {
                 warnings.push(format!("Pacman orphan query reported: {err_msg}"));
+            } else if !out_msg.is_empty() {
+                warnings.push(format!(
+                    "Pacman orphan query exited with status {}: {}",
+                    out.status_code,
+                    out_msg.lines().next().unwrap_or(out_msg)
+                ));
             }
             return Ok(Vec::new());
         }
@@ -291,27 +299,36 @@ impl CleanerModule for ArchPacmanModule {
             {
                 Ok(out) => {
                     let combined = format!("{}\n{}", out.stdout, out.stderr);
-                    if let Some((count, bytes)) = Self::parse_paccache_dry_run(&combined)
-                        && count > 0
-                    {
-                        items.push(ScanItem {
-                            id: "arch_pacman:paccache_uninstalled".to_string(),
-                            title: format!("Prune uninstalled Pacman packages ({count} pkg(s))"),
-                            description:
-                                "Runs `paccache -r -u -k 0` for packages no longer installed"
-                                    .to_string(),
-                            path: Some(ctx.paths.pacman_cache_dir.clone()),
-                            size_bytes: bytes,
-                            size_estimated: true,
-                            risk_level: RiskLevel::Safe,
-                            selected_by_default: true,
-                            opt_in: None,
-                            requires_root: true,
-                        });
+                    if let Some((count, bytes)) = Self::parse_paccache_dry_run(&combined) {
+                        if count > 0 {
+                            items.push(ScanItem {
+                                id: "arch_pacman:paccache_uninstalled".to_string(),
+                                title: format!(
+                                    "Prune uninstalled Pacman packages ({count} pkg(s))"
+                                ),
+                                description:
+                                    "Runs `paccache -r -u -k 0` for packages no longer installed"
+                                        .to_string(),
+                                path: Some(ctx.paths.pacman_cache_dir.clone()),
+                                size_bytes: bytes,
+                                size_estimated: true,
+                                risk_level: RiskLevel::Safe,
+                                selected_by_default: true,
+                                opt_in: None,
+                                requires_root: true,
+                            });
+                        }
+                    } else if !out.success() && !combined.trim().is_empty() {
+                        warnings.push(format!(
+                            "paccache uninstalled dry-run failed: {}",
+                            combined.trim()
+                        ));
                     }
                 }
                 Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
-                Err(_) => {}
+                Err(err) => {
+                    warnings.push(format!("Failed to run paccache uninstalled dry-run: {err}"))
+                }
             }
         } else if has_pacman {
             warnings.push(
@@ -406,6 +423,7 @@ impl CleanerModule for ArchPacmanModule {
         let backend = session.privilege_backend();
 
         for item in &scan_report.items {
+            ctx.scan.check_cancelled()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -455,8 +473,11 @@ impl CleanerModule for ArchPacmanModule {
                     } else if item.id == "arch_pacman:paccache_uninstalled" {
                         CommandSpec::new("paccache", ["-r", "-u", "-k", "0"], true)
                     } else {
-                        let mut dummy_warnings = Vec::new();
-                        let orphans = Self::query_orphans(&ctx.scan, &mut dummy_warnings)?;
+                        let mut orphan_warnings = Vec::new();
+                        let orphans = Self::query_orphans(&ctx.scan, &mut orphan_warnings)?;
+                        for w in orphan_warnings {
+                            session.log(w);
+                        }
                         if orphans.is_empty() {
                             continue;
                         }
@@ -465,6 +486,9 @@ impl CleanerModule for ArchPacmanModule {
                             if Self::is_valid_arch_pkg_name(&pkg) {
                                 args.push(pkg);
                             }
+                        }
+                        if args.len() == 2 {
+                            continue;
                         }
                         CommandSpec::new("pacman", args, true)
                     };
@@ -691,5 +715,31 @@ Installed Size  : 512.00 KiB
         assert!(!scan.items.iter().any(|i| i.id == "arch_pacman:aur_yay"));
         assert!(!scan.warnings.is_empty());
         assert!(real.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn ignores_stdout_when_pacman_orphan_query_exits_nonzero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(
+            MockCommandRunner::new()
+                .with_available("pacman")
+                .on_command_status(
+                    "pacman",
+                    &["-Qtdq"],
+                    CommandOutput {
+                        status_code: 2,
+                        stdout: "glibc\nbase\n".to_string(),
+                        stderr: String::new(),
+                    },
+                ),
+        );
+        let ctx = ScanContext::for_home(runner, dir.path().join("home"));
+        let scan = ArchPacmanModule::new().scan(&ctx).expect("scan");
+        assert!(!scan.items.iter().any(|i| i.id == "arch_pacman:orphans"));
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|w| w.contains("exited with status 2"))
+        );
     }
 }
