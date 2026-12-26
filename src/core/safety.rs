@@ -1,6 +1,7 @@
 use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
 use crate::core::sys::current_uid;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -212,27 +213,85 @@ fn path_is_same_or_ancestor(candidate: &Path, target: &Path, case_insensitive: b
     true
 }
 
-/// Canonicalizes the nearest existing ancestor of `normalized` and re-appends the remaining suffix.
-///
-/// Crucially, when `normalized` itself is a symlink, this resolves symlinked *ancestors* without
-/// dereferencing the final symlink component.
-fn resolve_with_canonical_ancestors(normalized: &Path) -> Option<PathBuf> {
-    let mut cur = normalized.parent()?;
-    let mut tail: Vec<std::ffi::OsString> = vec![normalized.file_name()?.to_os_string()];
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for part in tail.into_iter().rev() {
-                out.push(part);
-            }
-            return Some(out);
+/// Resolves all symlinked ancestors of `normalized` (both live and dangling) without
+/// dereferencing the final symlink component itself.
+fn resolve_with_canonical_ancestors(normalized: &Path, original: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    let Some(parent) = normalized.parent() else {
+        return Ok(normalized.to_path_buf());
+    };
+    let Some(file_name) = normalized.file_name() else {
+        return Ok(normalized.to_path_buf());
+    };
+
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir => queue.push_back(PathBuf::from("/")),
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_back(PathBuf::from("..")),
+            Component::Normal(part) => queue.push_back(PathBuf::from(part)),
+            Component::Prefix(_) => {}
         }
-        let parent = cur.parent()?;
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        cur = parent;
     }
+
+    let mut resolved = PathBuf::from("/");
+    let mut hops = 0usize;
+
+    while let Some(part) = queue.pop_front() {
+        if part == Path::new("/") {
+            resolved = PathBuf::from("/");
+            continue;
+        }
+        if part == Path::new(".") {
+            continue;
+        }
+        if part == Path::new("..") {
+            resolved.pop();
+            continue;
+        }
+
+        let next = resolved.join(&part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(CleanerError::UnsafePath {
+                        path: original.to_path_buf(),
+                        reason: "exceeded maximum symlink resolution depth in parent path"
+                            .to_string(),
+                    });
+                }
+                match fs::read_link(&next) {
+                    Ok(target) => {
+                        let target_parts: Vec<PathBuf> = target
+                            .components()
+                            .filter_map(|c| match c {
+                                Component::RootDir => Some(PathBuf::from("/")),
+                                Component::CurDir => None,
+                                Component::ParentDir => Some(PathBuf::from("..")),
+                                Component::Normal(p) => Some(PathBuf::from(p)),
+                                Component::Prefix(_) => None,
+                            })
+                            .collect();
+                        for tp in target_parts.into_iter().rev() {
+                            queue.push_front(tp);
+                        }
+                    }
+                    Err(_) => {
+                        resolved = next;
+                    }
+                }
+            }
+            _ => {
+                resolved = next;
+            }
+        }
+    }
+
+    resolved.push(file_name);
+    Ok(resolved)
 }
 
 pub(crate) fn check_normalized_forbidden_with_case(
@@ -283,9 +342,8 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
     let normalized = normalize_lexical(path)?;
     check_normalized_forbidden(&normalized, path)?;
 
-    if let Some(resolved_ancestors) = resolve_with_canonical_ancestors(&normalized) {
-        check_normalized_forbidden(&resolved_ancestors, path)?;
-    }
+    let resolved_ancestors = resolve_with_canonical_ancestors(&normalized, path)?;
+    check_normalized_forbidden(&resolved_ancestors, path)?;
 
     if let Ok(meta) = fs::symlink_metadata(&normalized)
         && !meta.file_type().is_symlink()
@@ -317,10 +375,10 @@ pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
 
     let canon_path = fs::canonicalize(&normalized_path)
         .ok()
-        .or_else(|| resolve_with_canonical_ancestors(&normalized_path));
+        .or_else(|| resolve_with_canonical_ancestors(&normalized_path, path).ok());
     let canon_home = fs::canonicalize(&normalized_home)
         .ok()
-        .or_else(|| resolve_with_canonical_ancestors(&normalized_home));
+        .or_else(|| resolve_with_canonical_ancestors(&normalized_home, home_dir).ok());
     if let (Some(cp), Some(ch)) = (&canon_path, &canon_home)
         && path_is_same_or_ancestor(cp, ch, case_insensitive)
     {
@@ -1074,12 +1132,36 @@ mod tests {
     #[test]
     fn rejects_symlink_inside_symlinked_ancestor_pointing_to_forbidden_prefix() {
         let dir = tempfile::tempdir().expect("tempdir");
+
+        // Absolute symlink ancestor (works whether `/nix/store` exists on host or is dangling)
         let store_link = dir.path().join("link-to-store");
         symlink("/nix/store", &store_link).unwrap();
-
         let nested_candidate = store_link.join("fake-hash-pkg");
         assert!(matches!(
             assert_safe_direct_delete(&nested_candidate),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+
+        // Relative symlink ancestor traversing up to a forbidden prefix
+        let rel_link = dir.path().join("rel-to-rpm");
+        symlink("../../../../../../../../../../var/lib/rpm", &rel_link).unwrap();
+        assert!(matches!(
+            assert_safe_direct_delete(&rel_link.join("Packages")),
+            Err(CleanerError::UnsafePath { .. })
+        ));
+
+        // Direct GC-root symlink inside a safe directory pointing to /nix/store must still be allowed
+        let gc_root = dir.path().join("result");
+        symlink("/nix/store/fake-hash-pkg", &gc_root).unwrap();
+        assert_safe_direct_delete(&gc_root).expect("safe GC root symlink must remain removable");
+
+        // Symlink loop in ancestor must be rejected loudly
+        let loop_a = dir.path().join("loop-a");
+        let loop_b = dir.path().join("loop-b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(matches!(
+            assert_safe_direct_delete(&loop_a.join("child")),
             Err(CleanerError::UnsafePath { .. })
         ));
     }
