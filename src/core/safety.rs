@@ -1143,10 +1143,15 @@ mod tests {
         ));
 
         // Relative symlink ancestor traversing up to a forbidden prefix
-        let rel_link = dir.path().join("rel-to-rpm");
-        symlink("../../../../../../../../../../var/lib/rpm", &rel_link).unwrap();
+        // (`/System/Library` is non-symlinked and forbidden on both Linux and macOS)
+        let rel_link = dir.path().join("rel-to-sip");
+        symlink(
+            "../../../../../../../../../../../../System/Library",
+            &rel_link,
+        )
+        .unwrap();
         assert!(matches!(
-            assert_safe_direct_delete(&rel_link.join("Packages")),
+            assert_safe_direct_delete(&rel_link.join("CoreServices")),
             Err(CleanerError::UnsafePath { .. })
         ));
 
