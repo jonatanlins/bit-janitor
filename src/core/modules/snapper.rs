@@ -1,13 +1,13 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
-use crate::core::format::{format_bytes, parse_human_size};
+use crate::core::format::{checked_cutoff_days, format_bytes, parse_human_size};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RetentionPolicy,
     RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
 
 /// Snapper snapshot type parsed from `snapper --csvout list`.
@@ -148,7 +148,9 @@ impl SnapperModule {
             .into_iter()
             .map(|h| h.to_ascii_lowercase())
             .collect();
-        let cfg_idx = header.iter().position(|h| h == "config").unwrap_or(0);
+        let Some(cfg_idx) = header.iter().position(|h| h == "config") else {
+            return Vec::new();
+        };
         let sub_idx = header.iter().position(|h| h == "subvolume").unwrap_or(1);
 
         let mut configs = Vec::new();
@@ -165,10 +167,16 @@ impl SnapperModule {
         configs
     }
 
-    /// Extracts snapshot ID from `btrfs subvolume get-default /` output (e.g., `... path @/.snapshots/42/snapshot`).
+    /// Extracts snapshot ID from `btrfs subvolume get-default /` output
+    /// (e.g., `... path @/.snapshots/42/snapshot` or `... path .snapshots/42/snapshot`).
     pub fn parse_btrfs_default_snapshot_id(output: &str) -> Option<u64> {
-        let idx = output.find("/.snapshots/")?;
-        let rest = &output[idx + "/.snapshots/".len()..];
+        let rest = if let Some(idx) = output.find("/.snapshots/") {
+            &output[idx + "/.snapshots/".len()..]
+        } else if let Some(idx) = output.find(" .snapshots/") {
+            &output[idx + " .snapshots/".len()..]
+        } else {
+            output.trim_start().strip_prefix(".snapshots/")?
+        };
         let id_str = rest.split('/').next()?.trim();
         id_str.parse::<u64>().ok()
     }
@@ -358,9 +366,13 @@ impl SnapperModule {
         let raw_keep = policy.keep_generations.unwrap_or(5);
         let clamped_keep_zero = raw_keep == 0;
         let keep = raw_keep.max(1);
-        let cutoff = policy
-            .older_than_days
-            .map(|days| now - Duration::days(days as i64));
+        let cutoff = match policy.older_than_days {
+            Some(days) => match checked_cutoff_days(now, days) {
+                Some(dt) => Some(dt),
+                None => return (Vec::new(), clamped_keep_zero),
+            },
+            None => None,
+        };
 
         let removable = units
             .into_iter()
@@ -654,6 +666,7 @@ impl CleanerModule for SnapperModule {
 
         let mut per_config: BTreeMap<String, (Vec<u64>, Vec<ScanItem>)> = BTreeMap::new();
         for item in &scan_report.items {
+            ctx.scan.check_cancelled()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -751,6 +764,7 @@ impl CleanerModule for SnapperModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
+    use chrono::Duration;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -993,5 +1007,64 @@ root,/,50,yes,yes,single,,2026-12-08 00:00:00,root,4000,number,active,
                 .unwrap()
                 .contains("ALLOW_USERS")
         );
+    }
+
+    #[test]
+    fn hardens_config_csv_btrfs_default_path_and_huge_age_cutoff() {
+        // Non-CSV / missing `config` header must return empty rather than misparsing error text.
+        assert!(
+            SnapperModule::parse_snapper_configs_csv("Warning: something went wrong\nroot,/\n")
+                .is_empty()
+        );
+
+        // Both `@/.snapshots/42/snapshot` and flat `.snapshots/42/snapshot` are detected.
+        assert_eq!(
+            SnapperModule::parse_btrfs_default_snapshot_id(
+                "ID 267 gen 12345 top level 256 path .snapshots/42/snapshot\n"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            SnapperModule::parse_btrfs_default_snapshot_id(".snapshots/7/snapshot"),
+            Some(7)
+        );
+
+        // Extreme `older_than_days` must not panic and must select nothing.
+        let now = DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let snaps = vec![
+            SnapperSnapshot {
+                number: 1,
+                is_default: false,
+                is_active: false,
+                snap_type: SnapshotType::Single,
+                pre_number: None,
+                date: Some(now - Duration::days(30)),
+                used_bytes: 1000,
+                description: "old".into(),
+                is_important: false,
+            },
+            SnapperSnapshot {
+                number: 2,
+                is_default: false,
+                is_active: true,
+                snap_type: SnapshotType::Single,
+                pre_number: None,
+                date: Some(now),
+                used_bytes: 1000,
+                description: "active".into(),
+                is_important: false,
+            },
+        ];
+        let (removable, _) = SnapperModule::select_removable_snapshot_units(
+            &snaps,
+            &RetentionPolicy {
+                keep_generations: Some(1),
+                older_than_days: Some(u64::MAX),
+            },
+            now,
+        );
+        assert!(removable.is_empty());
     }
 }

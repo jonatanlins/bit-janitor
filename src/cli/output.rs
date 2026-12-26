@@ -130,7 +130,9 @@ pub fn render_scan_json(
     disk_usage: Option<DiskUsage>,
     reports: &[ScanReport],
 ) -> serde_json::Result<String> {
-    let total_reclaimable_bytes: u64 = reports.iter().map(ScanReport::total_bytes).sum();
+    let total_reclaimable_bytes: u64 = reports
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.total_bytes()));
     let payload = JsonScanOutput {
         disk_usage,
         total_reclaimable_bytes,
@@ -140,7 +142,9 @@ pub fn render_scan_json(
 }
 
 pub fn render_clean_json(dry_run: bool, reports: &[CleanReport]) -> serde_json::Result<String> {
-    let total_bytes_reclaimed: u64 = reports.iter().map(|r| r.bytes_reclaimed).sum();
+    let total_bytes_reclaimed: u64 = reports
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.bytes_reclaimed));
     let payload = JsonCleanOutput {
         dry_run,
         total_bytes_reclaimed,

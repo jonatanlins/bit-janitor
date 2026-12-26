@@ -138,6 +138,9 @@ impl Engine {
     }
 
     /// Runs `scan` across all (or filtered) modules.
+    ///
+    /// Propagates [`CleanerError::Cancelled`] immediately, while isolating unexpected per-module
+    /// errors into unavailable [`ScanReport`] entries so remaining modules stay usable.
     pub fn scan_all(
         &self,
         ctx: &ScanContext,
@@ -147,7 +150,18 @@ impl Engine {
         let mut reports = Vec::with_capacity(selected.len());
         for module in selected {
             ctx.check_cancelled()?;
-            reports.push(module.scan(ctx)?);
+            match module.scan(ctx) {
+                Ok(report) => reports.push(report),
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(err) => {
+                    let msg = err.to_string();
+                    reports.push(ScanReport::unavailable(
+                        module,
+                        format!("Scan failed: {msg}"),
+                        vec![msg],
+                    ));
+                }
+            }
             ctx.check_cancelled()?;
         }
         Ok(reports)
@@ -155,6 +169,10 @@ impl Engine {
 
     /// Runs `clean` across all (or filtered) modules, batching all privileged commands
     /// into a single [`CommandRunner::run_privileged_tasks`](command::CommandRunner::run_privileged_tasks) call.
+    ///
+    /// Unexpected non-cancellation errors from individual modules are isolated into failed
+    /// [`CleanReport`] entries so already-completed modules and queued privileged tasks still
+    /// execute and report accurately.
     pub fn clean_all(
         &self,
         ctx: &CleanContext,
@@ -167,7 +185,19 @@ impl Engine {
 
         let mut reports = Vec::with_capacity(selected.len());
         for module in selected {
-            reports.push(module.clean(&module_ctx, dry_run)?);
+            match module.clean(&module_ctx, dry_run) {
+                Ok(report) => reports.push(report),
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                Err(err) => reports.push(CleanReport {
+                    module_id: module.id().to_string(),
+                    module_name: module.name().to_string(),
+                    dry_run,
+                    actions: Vec::new(),
+                    bytes_reclaimed: 0,
+                    logs: Vec::new(),
+                    errors: vec![err.to_string()],
+                }),
+            }
         }
 
         if !dry_run {
@@ -446,5 +476,112 @@ mod tests {
         let engine = Engine::for_capabilities(&HostCapabilities::nixos());
         let res = engine.scan_all(&ctx, None);
         assert!(matches!(res, Err(CleanerError::Cancelled)));
+    }
+
+    #[test]
+    fn scan_all_and_clean_all_isolate_single_module_errors_and_preserve_queued_batches() {
+        use crate::core::command::CommandSpec;
+        use crate::core::session::{ModuleCleanSession, PendingAction};
+        use crate::core::types::RiskLevel;
+
+        struct FailingModule;
+        impl CleanerModule for FailingModule {
+            fn id(&self) -> &'static str {
+                "failing"
+            }
+            fn name(&self) -> &'static str {
+                "Failing"
+            }
+            fn description(&self) -> &'static str {
+                "always errors"
+            }
+            fn risk_level(&self) -> RiskLevel {
+                RiskLevel::Safe
+            }
+            fn requires_root(&self) -> bool {
+                false
+            }
+            fn scan(&self, _ctx: &ScanContext) -> Result<ScanReport> {
+                Err(CleanerError::ParseError("corrupt metadata".to_string()))
+            }
+            fn clean(&self, _ctx: &CleanContext, _dry_run: bool) -> Result<CleanReport> {
+                Err(CleanerError::ParseError("clean boom".to_string()))
+            }
+        }
+
+        struct HealthyPrivModule;
+        impl CleanerModule for HealthyPrivModule {
+            fn id(&self) -> &'static str {
+                "healthy_priv"
+            }
+            fn name(&self) -> &'static str {
+                "Healthy Priv"
+            }
+            fn description(&self) -> &'static str {
+                "queues one privileged task"
+            }
+            fn risk_level(&self) -> RiskLevel {
+                RiskLevel::Safe
+            }
+            fn requires_root(&self) -> bool {
+                true
+            }
+            fn scan(&self, _ctx: &ScanContext) -> Result<ScanReport> {
+                Ok(ScanReport::for_module(
+                    self,
+                    true,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            }
+            fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
+                let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+                session.submit_privileged(
+                    "healthy:task",
+                    "healthy task",
+                    vec![CommandSpec::new("echo", ["ok"], true)],
+                    vec![PendingAction {
+                        item_id: "healthy:task".to_string(),
+                        description: "healthy task".to_string(),
+                        bytes_reclaimed: 256,
+                        bytes_estimated: false,
+                    }],
+                    None,
+                );
+                Ok(session.finish())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(MockCommandRunner::new());
+        let scan_ctx = ScanContext::for_home(runner.clone(), dir.path().to_path_buf());
+        let engine =
+            Engine::with_modules(vec![Box::new(HealthyPrivModule), Box::new(FailingModule)]);
+
+        let scans = engine
+            .scan_all(&scan_ctx, None)
+            .expect("scan_all isolates error");
+        assert_eq!(scans.len(), 2);
+        assert!(scans[0].available);
+        assert!(!scans[1].available);
+        assert!(
+            scans[1]
+                .unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("corrupt metadata")
+        );
+
+        let cleans = engine
+            .clean_all(&CleanContext::new(scan_ctx), None, false)
+            .expect("clean_all isolates error");
+        assert_eq!(cleans.len(), 2);
+        assert!(cleans[0].errors.is_empty());
+        assert_eq!(cleans[0].bytes_reclaimed, 256);
+        assert_eq!(cleans[0].actions[0].status, ActionStatus::Cleaned);
+        assert_eq!(cleans[1].errors.len(), 1);
+        assert!(cleans[1].errors[0].contains("clean boom"));
+        assert_eq!(runner.recorded_privileged_batches().len(), 1);
     }
 }

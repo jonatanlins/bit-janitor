@@ -1,9 +1,10 @@
 use crate::core::command::{CommandRunner, CommandSpec};
 use crate::core::error::{CleanerError, Result};
-use crate::core::format::parse_human_size;
+use crate::core::format::{format_bytes, parse_human_size};
+use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
+    ScanItem, ScanReport,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -36,11 +37,37 @@ struct DfRow {
     #[serde(rename = "Type")]
     kind: String,
     #[serde(default)]
-    reclaimable: String,
+    reclaimable: Option<serde_json::Value>,
     #[serde(default)]
-    size: String,
+    size: Option<serde_json::Value>,
     #[serde(default)]
     total_count: Option<serde_json::Value>,
+}
+
+fn parse_df_size_value(val: Option<&serde_json::Value>) -> u64 {
+    match val {
+        Some(serde_json::Value::String(s)) => parse_human_size(s).unwrap_or(0),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f.round() as u64)
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn format_df_size_value(val: Option<&serde_json::Value>) -> String {
+    match val {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(format_bytes)
+            .unwrap_or_else(|| n.to_string()),
+        _ => "0B".to_string(),
+    }
 }
 
 /// Cleaner module for Docker and Podman unused images, containers, build cache, and opt-in volumes (`containers`).
@@ -80,11 +107,12 @@ impl ContainersModule {
 
         let mut out = Vec::new();
         for row in rows {
-            let reclaimable = parse_human_size(&row.reclaimable).unwrap_or(0);
+            let reclaimable = parse_df_size_value(row.reclaimable.as_ref());
+            let size_label = format_df_size_value(row.size.as_ref());
             let count_note = match row.total_count {
-                Some(serde_json::Value::String(s)) => format!("total {s}, size {}", row.size),
-                Some(serde_json::Value::Number(n)) => format!("total {n}, size {}", row.size),
-                _ => format!("size {}", row.size),
+                Some(serde_json::Value::String(s)) => format!("total {s}, size {size_label}"),
+                Some(serde_json::Value::Number(n)) => format!("total {n}, size {size_label}"),
+                _ => format!("size {size_label}"),
             };
             out.push((row.kind, reclaimable, count_note));
         }
@@ -206,24 +234,20 @@ impl ContainersModule {
         let has_build = selected_suffixes.contains("build_cache");
         let has_volumes = selected_suffixes.contains("volumes");
 
-        if has_images && has_containers {
+        // Always prune stopped containers BEFORE unused images so images held only by stopped
+        // containers become reclaimable—and avoid `system prune -af`, which would also silently
+        // wipe unchecked build cache and custom networks.
+        if has_containers {
             cmds.push((
-                vec!["images", "containers"],
-                CommandSpec::new(prog, ["system", "prune", "-af"], false),
+                vec!["containers"],
+                CommandSpec::new(prog, ["container", "prune", "-f"], false),
             ));
-        } else {
-            if has_images {
-                cmds.push((
-                    vec!["images"],
-                    CommandSpec::new(prog, ["image", "prune", "-af"], false),
-                ));
-            }
-            if has_containers {
-                cmds.push((
-                    vec!["containers"],
-                    CommandSpec::new(prog, ["container", "prune", "-f"], false),
-                ));
-            }
+        }
+        if has_images {
+            cmds.push((
+                vec!["images"],
+                CommandSpec::new(prog, ["image", "prune", "-af"], false),
+            ));
         }
 
         if has_build {
@@ -318,10 +342,11 @@ impl CleanerModule for ContainersModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+
+        if !scan_report.available {
+            return Ok(session.finish());
+        }
 
         for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
             let prefix = format!("containers:{}:", engine.program());
@@ -352,53 +377,48 @@ impl CleanerModule for ContainersModule {
                             .is_some_and(|s| covered_suffixes.contains(&s))
                     })
                     .collect();
-                let group_bytes: u64 = covered_items.iter().map(|i| i.size_bytes).sum();
 
                 if dry_run {
-                    logs.push(format!("[dry-run] Would execute: {cmd_display}"));
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(group_bytes);
+                    session.log(format!("[dry-run] Would execute: {cmd_display}"));
                     for item in covered_items {
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: item.size_bytes,
-                            bytes_estimated: true,
-                            command: Some(cmd_display.clone()),
-                            status: ActionStatus::DryRun,
-                        });
+                        session.record_dry_run(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_bytes,
+                            true,
+                            Some(cmd_display.clone()),
+                            format!("[dry-run] Would prune {}", item.title),
+                        );
                     }
                 } else {
                     let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
                     match ctx.scan.runner.run(&spec.program, &arg_refs) {
                         Ok(out) => {
-                            logs.push(format!("Executed: {cmd_display}"));
+                            session.log(format!("Executed: {cmd_display}"));
                             if !out.stdout.trim().is_empty() {
-                                logs.push(out.stdout.trim().to_string());
+                                session.log(out.stdout.trim().to_string());
                             }
-                            bytes_reclaimed = bytes_reclaimed.saturating_add(group_bytes);
                             for item in covered_items {
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: item.size_bytes,
-                                    bytes_estimated: true,
-                                    command: Some(cmd_display.clone()),
-                                    status: ActionStatus::Cleaned,
-                                });
+                                session.record_cleaned(
+                                    item.id.clone(),
+                                    item.title.clone(),
+                                    item.size_bytes,
+                                    true,
+                                    Some(cmd_display.clone()),
+                                    format!("Pruned {}", item.title),
+                                );
                             }
                         }
                         Err(err) => {
                             let msg = err.to_string();
-                            errors.push(msg.clone());
                             for item in covered_items {
-                                actions.push(CleanActionResult {
-                                    item_id: item.id.clone(),
-                                    description: item.title.clone(),
-                                    bytes_reclaimed: 0,
-                                    bytes_estimated: true,
-                                    command: Some(cmd_display.clone()),
-                                    status: ActionStatus::Failed(msg.clone()),
-                                });
+                                session.record_failed(
+                                    item.id.clone(),
+                                    item.title.clone(),
+                                    true,
+                                    Some(cmd_display.clone()),
+                                    msg.clone(),
+                                );
                             }
                         }
                     }
@@ -406,15 +426,7 @@ impl CleanerModule for ContainersModule {
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -471,5 +483,49 @@ mod tests {
         assert_eq!(parsed[0].0, "Images");
         assert_eq!(parsed[0].1, 1_500_000_000);
         assert_eq!(parsed[1].1, 0);
+    }
+
+    #[test]
+    fn handles_null_and_numeric_df_fields_and_does_not_overprune_unchecked_build_cache() {
+        let numeric_or_null = r#"[
+            {"Type":"Images","TotalCount":2,"Size":2048,"Reclaimable":1024},
+            {"Type":"Containers","TotalCount":1,"Size":null,"Reclaimable":512},
+            {"Type":"Build Cache","TotalCount":5,"Size":"500MB","Reclaimable":"500MB"}
+        ]"#;
+        let parsed =
+            ContainersModule::parse_system_df(numeric_or_null).expect("parse numeric/null");
+        assert_eq!(parsed[0].1, 1024);
+        assert_eq!(parsed[1].1, 512);
+
+        let runner = Arc::new(MockCommandRunner::new().on_command(
+            "docker",
+            &["system", "df", "--format", "{{json .}}"],
+            Ok(CommandOutput::ok(numeric_or_null)),
+        ));
+        let scan_ctx = ScanContext::for_home(runner.clone(), PathBuf::from("/tmp"));
+        // Select ONLY containers + images, explicitly leaving out build_cache
+        let clean_ctx = CleanContext::new(scan_ctx).with_explicit_ids(HashSet::from([
+            "containers:docker:containers".to_string(),
+            "containers:docker:images".to_string(),
+        ]));
+        let report = ContainersModule::new()
+            .clean(&clean_ctx, false)
+            .expect("clean");
+        assert!(report.errors.is_empty());
+
+        let prune_cmds: Vec<Vec<String>> = runner
+            .recorded_commands()
+            .into_iter()
+            .filter(|(p, a)| p == "docker" && a.iter().any(|s| s == "prune"))
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(
+            prune_cmds,
+            vec![
+                vec!["container", "prune", "-f"],
+                vec!["image", "prune", "-af"],
+            ],
+            "must prune containers before images without touching unchecked build cache or networks"
+        );
     }
 }

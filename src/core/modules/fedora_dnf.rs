@@ -95,17 +95,27 @@ impl FedoraDnfModule {
             {
                 continue;
             }
-            let mut parts = line.split_whitespace();
-            let Some(name) = parts.next() else {
-                continue;
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let (name, size) = match parts.as_slice() {
+                [name] => (*name, 0u64),
+                [name, raw_size] => {
+                    let Ok(sz) = raw_size.parse::<u64>() else {
+                        continue;
+                    };
+                    (*name, sz)
+                }
+                _ => continue,
             };
-            if name.is_empty() || name.ends_with(':') {
+            if name.is_empty()
+                || name.starts_with('-')
+                || name.ends_with(':')
+                || !name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'+' | b'~' | b'^')
+                })
+            {
                 continue;
             }
-            let size = parts
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
             pkgs.push((name.to_string(), size));
         }
         pkgs
@@ -675,5 +685,28 @@ mod tests {
             PathBuf::from("/tmp"),
         );
         assert!(!FedoraDnfModule::new().scan(&mac_ctx).unwrap().available);
+    }
+
+    #[test]
+    fn parse_dnf_unneeded_ignores_banner_and_status_lines() {
+        let output = "\
+Loaded plugins: builddep, copr, versionlock
+Cache was expired
+Metadata expired
+Complete!
+-not-a-package\t123
+Warning:\t999
+valid-pkg\t4096
+plain-pkg
+libstdc++\t8192
+";
+        assert_eq!(
+            FedoraDnfModule::parse_dnf_unneeded_output(output),
+            vec![
+                ("valid-pkg".to_string(), 4096),
+                ("plain-pkg".to_string(), 0),
+                ("libstdc++".to_string(), 8192),
+            ]
+        );
     }
 }

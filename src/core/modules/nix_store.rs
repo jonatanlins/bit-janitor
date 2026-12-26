@@ -5,10 +5,11 @@ use crate::core::format::parse_human_size;
 use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::safety::safe_remove_file;
+use crate::core::session::ModuleCleanSession;
 use crate::core::sys::current_uid;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
+    ScanItem, ScanReport,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -198,6 +199,19 @@ impl NixStoreModule {
             set.into_iter().cloned().collect()
         };
 
+        let parse_lines = |stdout: &str, out: &mut HashMap<String, u64>| {
+            for line in stdout.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(p) = parts.next() else {
+                    continue;
+                };
+                let Some(sz) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                out.insert(p.to_string(), sz);
+            }
+        };
+
         let mut args = vec![
             "--extra-experimental-features".to_string(),
             "nix-command".to_string(),
@@ -209,21 +223,37 @@ impl NixStoreModule {
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match ctx.runner.run(&nix_bin, &refs) {
-            Ok(out) => {
-                for line in out.stdout.lines() {
-                    let mut parts = line.split_whitespace();
-                    let Some(p) = parts.next() else {
-                        continue;
-                    };
-                    let Some(sz) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-                        continue;
-                    };
-                    sizes.insert(p.to_string(), sz);
-                }
-            }
+            Ok(out) => parse_lines(&out.stdout, &mut sizes),
             Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
-                warnings.push(format!("Could not query GC root closure sizes: {err}"));
+                if unique.len() > 1 {
+                    let mut failed_targets = 0usize;
+                    for target in &unique {
+                        ctx.check_cancelled()?;
+                        let t_str = target.to_string_lossy();
+                        match ctx.runner.run(
+                            &nix_bin,
+                            &[
+                                "--extra-experimental-features",
+                                "nix-command",
+                                "path-info",
+                                "--closure-size",
+                                t_str.as_ref(),
+                            ],
+                        ) {
+                            Ok(out) => parse_lines(&out.stdout, &mut sizes),
+                            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                            Err(_) => failed_targets += 1,
+                        }
+                    }
+                    if failed_targets > 0 {
+                        warnings.push(format!(
+                            "Could not query closure size for {failed_targets} GC root target(s)"
+                        ));
+                    }
+                } else {
+                    warnings.push(format!("Could not query GC root closure sizes: {err}"));
+                }
             }
         }
         Ok(sizes)
@@ -457,178 +487,182 @@ impl CleanerModule for NixStoreModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
-        let mut removed_any_gc_root = false;
         let mut run_gc_item: Option<ScanItem> = None;
         let mut run_optimise_item: Option<ScanItem> = None;
+        let mut gc_root_items: Vec<ScanItem> = Vec::new();
 
         for item in &report.items {
             if !ctx.is_selected(item) {
                 continue;
             }
-
             if item.id == "nix_store:gc" {
                 run_gc_item = Some(item.clone());
-                continue;
-            }
-            if item.id == "nix_store:optimise" {
+            } else if item.id == "nix_store:optimise" {
                 run_optimise_item = Some(item.clone());
-                continue;
+            } else if item.id.starts_with("nix_store:gc_root:") {
+                gc_root_items.push(item.clone());
             }
+        }
 
-            if item.id.starts_with("nix_store:gc_root:")
-                && let Some(link_path) = &item.path
-            {
-                let valid_gc_root = fs::symlink_metadata(link_path)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                    && fs::read_link(link_path)
-                        .map(|t| t.starts_with("/nix/store"))
-                        .unwrap_or(false);
+        // When `nix-collect-garbage` will also run in live mode, avoid double-counting closure
+        // estimates on symlink deletion because `nix-collect-garbage` reports actual freed bytes.
+        let gc_will_run_live = !dry_run && run_gc_item.is_some();
 
-                if !valid_gc_root {
-                    let msg = format!(
-                        "Path is no longer a /nix/store symlink: {}",
-                        link_path.display()
-                    );
-                    errors.push(msg.clone());
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: 0,
-                        bytes_estimated: true,
-                        command: None,
-                        status: ActionStatus::Failed(msg),
-                    });
-                    continue;
-                }
-
-                if dry_run {
-                    logs.push(format!(
-                        "[dry-run] Would remove GC root symlink: {}",
+        for item in &gc_root_items {
+            let Some(link_path) = &item.path else {
+                continue;
+            };
+            let meta = match fs::symlink_metadata(link_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    session.log(format!(
+                        "Skipped GC root symlink (already removed): {}",
                         link_path.display()
                     ));
-                    removed_any_gc_root = true;
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: item.size_estimated,
-                        command: Some(format!("rm {}", link_path.display())),
-                        status: ActionStatus::DryRun,
-                    });
-                } else {
-                    match safe_remove_file(link_path) {
-                        Ok(()) => {
-                            removed_any_gc_root = true;
-                            logs.push(format!(
-                                "Removed orphan GC root symlink: {}",
-                                link_path.display()
-                            ));
-                            bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: item.size_bytes,
-                                bytes_estimated: item.size_estimated,
-                                command: Some(format!("rm {}", link_path.display())),
-                                status: ActionStatus::Cleaned,
-                            });
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            errors.push(msg.clone());
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: 0,
-                                bytes_estimated: true,
-                                command: Some(format!("rm {}", link_path.display())),
-                                status: ActionStatus::Failed(msg),
-                            });
-                        }
+                    session.record_skipped(
+                        item.id.clone(),
+                        item.title.clone(),
+                        item.size_estimated,
+                        None,
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    session.record_failed(
+                        item.id.clone(),
+                        item.title.clone(),
+                        true,
+                        None,
+                        format!("Cannot inspect GC root {}: {err}", link_path.display()),
+                    );
+                    continue;
+                }
+            };
+
+            let valid_gc_root = meta.file_type().is_symlink()
+                && fs::read_link(link_path)
+                    .map(|t| t.starts_with("/nix/store"))
+                    .unwrap_or(false);
+
+            if !valid_gc_root {
+                session.record_failed(
+                    item.id.clone(),
+                    item.title.clone(),
+                    true,
+                    None,
+                    format!(
+                        "Path is no longer a /nix/store symlink: {}",
+                        link_path.display()
+                    ),
+                );
+                continue;
+            }
+
+            let rm_cmd = format!("rm {}", link_path.display());
+            if dry_run {
+                session.record_dry_run(
+                    item.id.clone(),
+                    item.title.clone(),
+                    item.size_bytes,
+                    item.size_estimated,
+                    Some(rm_cmd),
+                    format!(
+                        "[dry-run] Would remove GC root symlink: {}",
+                        link_path.display()
+                    ),
+                );
+            } else {
+                match safe_remove_file(link_path) {
+                    Ok(()) => {
+                        let reported_bytes = if gc_will_run_live { 0 } else { item.size_bytes };
+                        session.record_cleaned(
+                            item.id.clone(),
+                            item.title.clone(),
+                            reported_bytes,
+                            item.size_estimated || gc_will_run_live,
+                            Some(rm_cmd),
+                            format!("Removed orphan GC root symlink: {}", link_path.display()),
+                        );
+                    }
+                    Err(CleanerError::Io { ref source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        session.log(format!(
+                            "Skipped GC root symlink (already removed): {}",
+                            link_path.display()
+                        ));
+                        session.record_skipped(
+                            item.id.clone(),
+                            item.title.clone(),
+                            item.size_estimated,
+                            Some(rm_cmd),
+                        );
+                    }
+                    Err(err) => {
+                        session.record_failed(
+                            item.id.clone(),
+                            item.title.clone(),
+                            true,
+                            Some(rm_cmd),
+                            err.to_string(),
+                        );
                     }
                 }
             }
         }
 
-        let resolved_gc_bin = resolve_nix_bin(
-            ctx.scan.runner.as_ref(),
-            &ctx.scan.paths.home_dir,
-            &ctx.scan.paths.xdg_state_home,
-            "nix-collect-garbage",
-        );
-
-        if run_gc_item.is_some() || (removed_any_gc_root && resolved_gc_bin.is_some()) {
-            let gc_prog = resolved_gc_bin.unwrap_or_else(|| "nix-collect-garbage".to_string());
-            let gc_item_id = run_gc_item
-                .as_ref()
-                .map(|i| i.id.clone())
-                .unwrap_or_else(|| "nix_store:gc".to_string());
-            let gc_desc = run_gc_item
-                .as_ref()
-                .map(|i| i.title.clone())
-                .unwrap_or_else(|| "Run Nix garbage collector (nix-collect-garbage)".to_string());
+        if let Some(gc_item) = run_gc_item {
+            let gc_prog = resolve_nix_bin(
+                ctx.scan.runner.as_ref(),
+                &ctx.scan.paths.home_dir,
+                &ctx.scan.paths.xdg_state_home,
+                "nix-collect-garbage",
+            )
+            .unwrap_or_else(|| "nix-collect-garbage".to_string());
             let cmd_display =
                 CommandSpec::new(gc_prog.clone(), Vec::<String>::new(), false).display_command();
 
             if dry_run {
-                logs.push(format!("[dry-run] Would execute: {cmd_display}"));
-                actions.push(CleanActionResult {
-                    item_id: gc_item_id,
-                    description: gc_desc,
-                    bytes_reclaimed: 0,
-                    bytes_estimated: true,
-                    command: Some(cmd_display),
-                    status: ActionStatus::DryRun,
-                });
+                session.record_dry_run(
+                    gc_item.id,
+                    gc_item.title,
+                    0,
+                    true,
+                    Some(cmd_display.clone()),
+                    format!("[dry-run] Would execute: {cmd_display}"),
+                );
             } else {
                 match ctx.scan.runner.run(&gc_prog, &[]) {
                     Ok(out) => {
                         let combined = format!("{}\n{}", out.stdout, out.stderr);
                         let freed = Self::parse_nix_freed_bytes(&combined);
-                        logs.push(format!("Executed: {cmd_display}"));
+                        session.record_cleaned(
+                            gc_item.id,
+                            gc_item.title,
+                            freed,
+                            freed == 0,
+                            Some(cmd_display.clone()),
+                            format!("Executed: {cmd_display}"),
+                        );
                         if !combined.trim().is_empty() {
-                            logs.push(combined.trim().to_string());
+                            session.log(combined.trim().to_string());
                         }
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                        actions.push(CleanActionResult {
-                            item_id: gc_item_id,
-                            description: gc_desc,
-                            bytes_reclaimed: freed,
-                            bytes_estimated: freed == 0,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Cleaned,
-                        });
                     }
                     Err(err) => {
                         let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: gc_item_id,
-                            description: gc_desc,
-                            bytes_reclaimed: 0,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Failed(msg),
-                        });
+                        session.record_failed(
+                            gc_item.id,
+                            gc_item.title,
+                            true,
+                            Some(cmd_display),
+                            msg,
+                        );
                     }
                 }
             }
@@ -650,59 +684,46 @@ impl CleanerModule for NixStoreModule {
             ];
             let cmd_display = CommandSpec::new(nix_prog.clone(), opt_args, false).display_command();
             if dry_run {
-                logs.push(format!("[dry-run] Would execute: {cmd_display}"));
-                actions.push(CleanActionResult {
-                    item_id: opt_item.id,
-                    description: opt_item.title,
-                    bytes_reclaimed: 0,
-                    bytes_estimated: true,
-                    command: Some(cmd_display),
-                    status: ActionStatus::DryRun,
-                });
+                session.record_dry_run(
+                    opt_item.id,
+                    opt_item.title,
+                    0,
+                    true,
+                    Some(cmd_display.clone()),
+                    format!("[dry-run] Would execute: {cmd_display}"),
+                );
             } else {
                 match ctx.scan.runner.run(&nix_prog, &opt_args) {
                     Ok(out) => {
                         let combined = format!("{}\n{}", out.stdout, out.stderr);
                         let freed = Self::parse_nix_freed_bytes(&combined);
-                        logs.push(format!("Executed: {cmd_display}"));
+                        session.record_cleaned(
+                            opt_item.id,
+                            opt_item.title,
+                            freed,
+                            freed == 0,
+                            Some(cmd_display.clone()),
+                            format!("Executed: {cmd_display}"),
+                        );
                         if !combined.trim().is_empty() {
-                            logs.push(combined.trim().to_string());
+                            session.log(combined.trim().to_string());
                         }
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                        actions.push(CleanActionResult {
-                            item_id: opt_item.id,
-                            description: opt_item.title,
-                            bytes_reclaimed: freed,
-                            bytes_estimated: freed == 0,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Cleaned,
-                        });
                     }
                     Err(err) => {
                         let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: opt_item.id,
-                            description: opt_item.title,
-                            bytes_reclaimed: 0,
-                            bytes_estimated: true,
-                            command: Some(cmd_display),
-                            status: ActionStatus::Failed(msg),
-                        });
+                        session.record_failed(
+                            opt_item.id,
+                            opt_item.title,
+                            true,
+                            Some(cmd_display),
+                            msg,
+                        );
                     }
                 }
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -1062,5 +1083,36 @@ mod tests {
             &token,
         );
         assert!(matches!(res, Err(CleanerError::Cancelled)));
+    }
+
+    #[test]
+    fn explicit_selection_of_gc_root_only_does_not_force_nix_collect_garbage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let link = home.join("result");
+        symlink("/nix/store/1111-app", &link).unwrap();
+
+        let runner = Arc::new(
+            MockCommandRunner::new()
+                .with_available("nix")
+                .with_available("nix-collect-garbage"),
+        );
+        let ctx = ScanContext::for_home(runner.clone(), home);
+        fs::create_dir_all(&ctx.paths.nix_store_dir).unwrap();
+
+        let module = NixStoreModule::new();
+        let explicit_id = format!("nix_store:gc_root:{}", link.display());
+        let clean_ctx = CleanContext::new(ctx).with_explicit_ids(HashSet::from([explicit_id]));
+        let report = module.clean(&clean_ctx, false).expect("clean");
+        assert!(report.errors.is_empty());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(
+            !runner
+                .recorded_commands()
+                .iter()
+                .any(|(prog, _)| prog == "nix-collect-garbage"),
+            "explicitly deselected nix_store:gc must not run"
+        );
     }
 }

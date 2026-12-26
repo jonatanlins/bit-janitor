@@ -4,9 +4,10 @@ use crate::core::safety::{
     measure_path_bytes, measure_path_bytes_cancellable, resolve_safe_user_clean_dirs,
     safe_remove_user_dir_contents,
 };
+use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 use std::path::PathBuf;
 
@@ -117,7 +118,7 @@ const CACHE_TARGETS: &[CacheTarget] = &[
     CacheTarget {
         id_suffix: "pnpm",
         title: "pnpm store cache",
-        description: "Unreferenced pnpm content-addressable store packages",
+        description: "pnpm content-addressable package store (runs `pnpm store prune` when available, otherwise clears store/cache dirs)",
         platform: TargetPlatform::All,
         dirs: &[
             CacheDir::MacOsLibrary("pnpm/store"),
@@ -305,10 +306,7 @@ impl CleanerModule for DevCachesModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {
@@ -333,47 +331,41 @@ impl CleanerModule for DevCachesModule {
                 let cmd_display = spec.display_command();
 
                 if dry_run {
-                    logs.push(format!("[dry-run] Would execute: {cmd_display}"));
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: true,
-                        command: Some(cmd_display),
-                        status: ActionStatus::DryRun,
-                    });
+                    session.record_dry_run(
+                        item.id.clone(),
+                        item.title.clone(),
+                        item.size_bytes,
+                        true,
+                        Some(cmd_display.clone()),
+                        format!("[dry-run] Would execute: {cmd_display}"),
+                    );
                 } else {
                     match ctx.scan.runner.run(prog, args) {
                         Ok(out) => {
-                            logs.push(format!("Executed: {cmd_display}"));
-                            if !out.stdout.trim().is_empty() {
-                                logs.push(out.stdout.trim().to_string());
-                            }
-                            let remaining: u64 = dirs.iter().map(|d| measure_path_bytes(d)).sum();
+                            let remaining: u64 = dirs
+                                .iter()
+                                .fold(0u64, |acc, d| acc.saturating_add(measure_path_bytes(d)));
                             let freed = item.size_bytes.saturating_sub(remaining);
-                            let reported = if freed > 0 { freed } else { item.size_bytes };
-                            bytes_reclaimed = bytes_reclaimed.saturating_add(reported);
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: reported,
-                                bytes_estimated: freed == 0,
-                                command: Some(cmd_display),
-                                status: ActionStatus::Cleaned,
-                            });
+                            session.record_cleaned(
+                                item.id.clone(),
+                                item.title.clone(),
+                                freed,
+                                false,
+                                Some(cmd_display.clone()),
+                                format!("Executed: {cmd_display}"),
+                            );
+                            if !out.stdout.trim().is_empty() {
+                                session.log(out.stdout.trim().to_string());
+                            }
                         }
                         Err(err) => {
-                            let msg = err.to_string();
-                            errors.push(msg.clone());
-                            actions.push(CleanActionResult {
-                                item_id: item.id.clone(),
-                                description: item.title.clone(),
-                                bytes_reclaimed: 0,
-                                bytes_estimated: false,
-                                command: Some(cmd_display),
-                                status: ActionStatus::Failed(msg),
-                            });
+                            session.record_failed(
+                                item.id.clone(),
+                                item.title.clone(),
+                                false,
+                                Some(cmd_display),
+                                err.to_string(),
+                            );
                         }
                     }
                 }
@@ -386,64 +378,48 @@ impl CleanerModule for DevCachesModule {
                 let cmd_note = format!("clear contents of {dir_list}");
 
                 if dry_run {
-                    logs.push(format!("[dry-run] Would {cmd_note}"));
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: item.size_bytes,
-                        bytes_estimated: false,
-                        command: Some(cmd_note),
-                        status: ActionStatus::DryRun,
-                    });
+                    session.record_dry_run(
+                        item.id.clone(),
+                        item.title.clone(),
+                        item.size_bytes,
+                        false,
+                        Some(cmd_note.clone()),
+                        format!("[dry-run] Would {cmd_note}"),
+                    );
                 } else {
                     let mut dir_freed = 0u64;
-                    let mut failed_err: Option<String> = None;
+                    let mut dir_errors = Vec::new();
                     for d in &dirs {
                         match safe_remove_user_dir_contents(d, &ctx.scan.paths.home_dir) {
                             Ok(n) => dir_freed = dir_freed.saturating_add(n),
-                            Err(err) => {
-                                failed_err = Some(err.to_string());
-                                break;
-                            }
+                            Err(err) => dir_errors.push(err.to_string()),
                         }
                     }
 
-                    if let Some(msg) = failed_err {
-                        errors.push(msg.clone());
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: dir_freed,
-                            bytes_estimated: false,
-                            command: Some(cmd_note),
-                            status: ActionStatus::Failed(msg),
-                        });
+                    if !dir_errors.is_empty() {
+                        session.record_failed_with_bytes(
+                            item.id.clone(),
+                            item.title.clone(),
+                            dir_freed,
+                            false,
+                            Some(cmd_note),
+                            dir_errors.join("; "),
+                        );
                     } else {
-                        logs.push(format!("Cleared: {dir_list}"));
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(dir_freed);
-                        actions.push(CleanActionResult {
-                            item_id: item.id.clone(),
-                            description: item.title.clone(),
-                            bytes_reclaimed: dir_freed,
-                            bytes_estimated: false,
-                            command: Some(cmd_note),
-                            status: ActionStatus::Cleaned,
-                        });
+                        session.record_cleaned(
+                            item.id.clone(),
+                            item.title.clone(),
+                            dir_freed,
+                            false,
+                            Some(cmd_note),
+                            format!("Cleared: {dir_list}"),
+                        );
                     }
                 }
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -451,6 +427,7 @@ impl CleanerModule for DevCachesModule {
 mod tests {
     use super::*;
     use crate::core::command::MockCommandRunner;
+    use crate::core::types::ActionStatus;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -826,6 +803,28 @@ mod tests {
             scan.warnings
                 .iter()
                 .any(|w| w.contains("pip") && w.contains("symlink"))
+        );
+    }
+
+    #[test]
+    fn native_command_reports_actual_zero_reclaimed_when_store_did_not_shrink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let pnpm_obj = home.join(".local/share/pnpm/store/v3/files/00/obj");
+        fs::create_dir_all(pnpm_obj.parent().unwrap()).unwrap();
+        fs::write(&pnpm_obj, vec![0u8; 4096]).unwrap();
+
+        let runner = Arc::new(MockCommandRunner::new().with_available("pnpm"));
+        let mut scan_ctx = test_scan_ctx(&home, home.join(".cache"), home.join(".local/share"));
+        scan_ctx.runner = runner;
+
+        let report = DevCachesModule::new()
+            .clean(&CleanContext::new(scan_ctx), false)
+            .expect("clean");
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            report.bytes_reclaimed, 0,
+            "must not over-report reclaimed bytes when native prune left files intact"
         );
     }
 }

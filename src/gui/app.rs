@@ -3,7 +3,7 @@ use crate::core::cancel::CancelToken;
 use crate::core::command::{HostPlatform, SystemCommandRunner};
 use crate::core::error::CleanerError;
 use crate::core::format::format_bytes;
-use crate::core::platform::HostCapabilities;
+use crate::core::platform::{HostCapabilities, HostPaths};
 use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, VolumeInfo, primary_disk_usage, primary_volume_info};
 use crate::core::types::{CleanContext, CleanReport, RetentionPolicy, ScanContext, ScanReport};
@@ -17,6 +17,8 @@ use iced::widget::{container, row, stack};
 use iced::{Element, Fill, Subscription, Task, Theme, window};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const MAX_EXECUTION_LOGS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavPage {
@@ -92,7 +94,7 @@ pub struct CleanSummary {
 pub enum Message {
     Navigate(NavPage),
     StartScan,
-    ScanFinished(ScanTaskResult),
+    ScanFinished(u64, ScanTaskResult),
     ToggleCategory(String, bool),
     ToggleItem {
         module_id: String,
@@ -131,6 +133,7 @@ pub struct App {
     pub show_confirm_modal: bool,
     pub show_close_during_clean_modal: bool,
     pub active_scan_cancel: Option<CancelToken>,
+    pub scan_id: u64,
     pub execution_logs: Vec<LogEntry>,
     pub log_filter: LogFilter,
     pub last_clean_summary: Option<CleanSummary>,
@@ -152,7 +155,9 @@ impl App {
         let runner = SystemCommandRunner::new();
         let capabilities = HostCapabilities::from_host_env(&runner);
         let engine = Arc::new(Engine::for_capabilities(&capabilities));
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = HostPaths::from_host(HostPlatform::current())
+            .ok()
+            .map(|p| p.home_dir);
         let mut state = Self {
             engine,
             capabilities,
@@ -167,6 +172,7 @@ impl App {
             show_confirm_modal: false,
             show_close_during_clean_modal: false,
             active_scan_cancel: None,
+            scan_id: 0,
             execution_logs: Vec::new(),
             log_filter: LogFilter::All,
             last_clean_summary: None,
@@ -205,6 +211,7 @@ impl App {
     pub fn cancel_active_scan(&mut self) {
         if let Some(token) = self.active_scan_cancel.take() {
             token.cancel();
+            self.scan_id = self.scan_id.wrapping_add(1);
         }
     }
 
@@ -227,9 +234,15 @@ impl App {
             is_notice,
             message: message.into(),
         });
+        if self.execution_logs.len() > MAX_EXECUTION_LOGS {
+            let overflow = self.execution_logs.len() - MAX_EXECUTION_LOGS;
+            self.execution_logs.drain(0..overflow);
+        }
     }
 
-    fn spawn_scan_task(&self, cancel: CancelToken) -> Task<Message> {
+    fn spawn_scan_task(&mut self, cancel: CancelToken) -> Task<Message> {
+        self.scan_id = self.scan_id.wrapping_add(1);
+        let scan_id = self.scan_id;
         let engine = Arc::clone(&self.engine);
         let keep = self.keep_generations;
         let older_than_days = self.older_than_days;
@@ -275,9 +288,10 @@ impl App {
             });
 
         if let Err(err) = spawn_res {
-            return Task::done(Message::ScanFinished(ScanTaskResult::Failed(format!(
-                "Failed to spawn scan thread: {err}"
-            ))));
+            return Task::done(Message::ScanFinished(
+                scan_id,
+                ScanTaskResult::Failed(format!("Failed to spawn scan thread: {err}")),
+            ));
         }
 
         Task::perform(
@@ -286,7 +300,7 @@ impl App {
                     ScanTaskResult::Failed("Scan thread exited unexpectedly".to_string())
                 })
             },
-            Message::ScanFinished,
+            move |res| Message::ScanFinished(scan_id, res),
         )
     }
 
@@ -295,6 +309,12 @@ impl App {
         let keep = self.keep_generations;
         let older_than_days = self.older_than_days;
         let selection = self.selection.to_item_selection();
+        let selected_modules: Vec<String> = self
+            .selection
+            .selected_module_summaries()
+            .into_iter()
+            .map(|m| m.module_id)
+            .collect();
 
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         let spawn_res = std::thread::Builder::new()
@@ -308,8 +328,10 @@ impl App {
                         older_than_days,
                     };
                     let clean_ctx = CleanContext::new(scan_ctx).with_selection(selection);
+                    let filter =
+                        (!selected_modules.is_empty()).then_some(selected_modules.as_slice());
                     engine
-                        .clean_all(&clean_ctx, None, false)
+                        .clean_all(&clean_ctx, filter, false)
                         .map_err(|e| e.to_string())
                 }));
                 let outcome = match result {
@@ -370,49 +392,56 @@ impl App {
                 self.active_scan_cancel = Some(cancel.clone());
                 self.spawn_scan_task(cancel)
             }
-            Message::ScanFinished(ScanTaskResult::Completed(outcome)) => {
-                self.phase = AppPhase::Idle;
-                self.active_scan_cancel = None;
-                self.last_frame = None;
-                self.disk_usage = outcome.disk_usage;
-                self.volume_info = outcome.volume_info;
-                self.selection = CleanupSelection::from_reports(outcome.reports);
+            Message::ScanFinished(id, result) => {
+                if id != self.scan_id {
+                    return Task::none();
+                }
+                match result {
+                    ScanTaskResult::Completed(outcome) => {
+                        self.phase = AppPhase::Idle;
+                        self.active_scan_cancel = None;
+                        self.last_frame = None;
+                        self.disk_usage = outcome.disk_usage;
+                        self.volume_info = outcome.volume_info;
+                        self.selection = CleanupSelection::from_reports(outcome.reports);
 
-                let summary = self.selection.summary();
-                self.status_message = format!(
-                    "Scan complete: ~{} detected, ~{} selected across {} item(s).",
-                    format_bytes(summary.total_reclaimable_bytes),
-                    format_bytes(summary.selected_bytes),
-                    summary.selected_item_count
-                );
-                self.push_log(
-                    LogCategory::Scan,
-                    false,
-                    format!("[scan] {}", self.status_message),
-                );
-                Task::none()
-            }
-            Message::ScanFinished(ScanTaskResult::Cancelled) => {
-                self.phase = AppPhase::Idle;
-                self.active_scan_cancel = None;
-                self.last_frame = None;
-                self.status_message = "Scan cancelled.".to_string();
-                self.push_log(LogCategory::Scan, true, "[scan] Scan cancelled.");
-                Task::none()
-            }
-            Message::ScanFinished(ScanTaskResult::Failed(err)) => {
-                self.phase = AppPhase::Idle;
-                self.active_scan_cancel = None;
-                self.last_frame = None;
-                self.banner_dismissed = false;
-                self.last_error = Some(format!("Scan failed: {err}"));
-                self.status_message = format!("Scan failed: {err}");
-                self.push_log(
-                    LogCategory::Error,
-                    false,
-                    format!("[error] Scan failed: {err}"),
-                );
-                Task::none()
+                        let summary = self.selection.summary();
+                        self.status_message = format!(
+                            "Scan complete: ~{} detected, ~{} selected across {} item(s).",
+                            format_bytes(summary.total_reclaimable_bytes),
+                            format_bytes(summary.selected_bytes),
+                            summary.selected_item_count
+                        );
+                        self.push_log(
+                            LogCategory::Scan,
+                            false,
+                            format!("[scan] {}", self.status_message),
+                        );
+                        Task::none()
+                    }
+                    ScanTaskResult::Cancelled => {
+                        self.phase = AppPhase::Idle;
+                        self.active_scan_cancel = None;
+                        self.last_frame = None;
+                        self.status_message = "Scan cancelled.".to_string();
+                        self.push_log(LogCategory::Scan, true, "[scan] Scan cancelled.");
+                        Task::none()
+                    }
+                    ScanTaskResult::Failed(err) => {
+                        self.phase = AppPhase::Idle;
+                        self.active_scan_cancel = None;
+                        self.last_frame = None;
+                        self.banner_dismissed = false;
+                        self.last_error = Some(format!("Scan failed: {err}"));
+                        self.status_message = format!("Scan failed: {err}");
+                        self.push_log(
+                            LogCategory::Error,
+                            false,
+                            format!("[error] Scan failed: {err}"),
+                        );
+                        Task::none()
+                    }
+                }
             }
             Message::ToggleCategory(module_id, checked) => {
                 if self.is_busy() {
@@ -484,6 +513,7 @@ impl App {
                     return Task::none();
                 }
                 self.show_confirm_modal = false;
+                self.scan_id = self.scan_id.wrapping_add(1);
                 self.phase = AppPhase::Cleaning;
                 self.last_frame = None;
                 self.last_error = None;
@@ -768,5 +798,36 @@ mod tests {
         let _ = app.update(Message::ForceClose);
         assert!(!app.show_close_during_clean_modal);
         assert!(force_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn ignores_stale_scan_completions_and_caps_execution_logs() {
+        let (mut app, _initial_task) = App::boot();
+        app.phase = AppPhase::Scanning;
+        app.scan_id = 5;
+
+        // Stale scan result must not clobber phase or last_error
+        let _ = app.update(Message::ScanFinished(
+            4,
+            ScanTaskResult::Failed("stale error".into()),
+        ));
+        assert_eq!(app.phase, AppPhase::Scanning);
+        assert!(app.last_error.is_none());
+
+        // Matching scan_id updates state cleanly
+        let _ = app.update(Message::ScanFinished(5, ScanTaskResult::Cancelled));
+        assert_eq!(app.phase, AppPhase::Idle);
+
+        // Execution log buffer stays bounded at MAX_EXECUTION_LOGS
+        app.execution_logs.clear();
+        for idx in 0..(MAX_EXECUTION_LOGS + 25) {
+            app.push_log(LogCategory::Scan, false, format!("entry-{idx}"));
+        }
+        assert_eq!(app.execution_logs.len(), MAX_EXECUTION_LOGS);
+        assert_eq!(app.execution_logs.first().unwrap().message, "entry-25");
+        assert_eq!(
+            app.execution_logs.last().unwrap().message,
+            format!("entry-{}", MAX_EXECUTION_LOGS + 24)
+        );
     }
 }

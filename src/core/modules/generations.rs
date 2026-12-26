@@ -1,5 +1,6 @@
 use crate::core::command::CommandSpec;
 use crate::core::error::{CleanerError, Result};
+use crate::core::format::checked_cutoff_days;
 use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::session::{ModuleCleanSession, PendingAction};
@@ -7,9 +8,10 @@ use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RetentionPolicy,
     RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Discovered Nix profile generation symlink.
@@ -33,6 +35,16 @@ impl GenerationsModule {
 
     /// Lists `<prefix>-<N>-link` generations in `dir`, marking whichever matches the `<prefix>` active symlink.
     pub fn list_generations(dir: &Path, prefix: &str) -> Result<Vec<Generation>> {
+        Self::list_generations_with_booted(dir, prefix, None)
+    }
+
+    /// Lists `<prefix>-<N>-link` generations in `dir`, marking generations matching either the
+    /// `<prefix>` active symlink or an optional booted system symlink (e.g. `/run/booted-system`).
+    pub fn list_generations_with_booted(
+        dir: &Path,
+        prefix: &str,
+        booted_system: Option<&Path>,
+    ) -> Result<Vec<Generation>> {
         if !dir.exists() {
             return Ok(Vec::new());
         }
@@ -42,12 +54,15 @@ impl GenerationsModule {
             .ok()
             .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()));
         let active_target = fs::canonicalize(&active_link).ok();
+        let booted_target = booted_system
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| fs::canonicalize(p).ok());
 
         let expected_prefix = format!("{prefix}-");
         let entries = match fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(crate::core::error::CleanerError::io(dir, e)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(CleanerError::io(dir, e)),
         };
 
         let mut generations = Vec::new();
@@ -82,17 +97,22 @@ impl GenerationsModule {
                 .unwrap_or_else(|_| Utc::now());
 
             let matches_name = active_name.as_deref() == Some(name.as_ref());
+            let cand_canon = fs::canonicalize(&path).ok();
             let matches_target = active_target
                 .as_ref()
-                .and_then(|active| fs::canonicalize(&path).ok().map(|cand| cand == *active))
-                .unwrap_or(false);
+                .zip(cand_canon.as_ref())
+                .is_some_and(|(active, cand)| cand == active);
+            let matches_booted = booted_target
+                .as_ref()
+                .zip(cand_canon.as_ref())
+                .is_some_and(|(booted, cand)| cand == booted);
 
             generations.push(Generation {
                 number,
                 path,
                 target,
                 created_at,
-                is_current: matches_name || matches_target,
+                is_current: matches_name || matches_target || matches_booted,
             });
         }
 
@@ -102,7 +122,9 @@ impl GenerationsModule {
 
     /// Returns the subset of `gens` eligible for deletion under `policy`.
     ///
-    /// The active generation (`gen.is_current`) is ALWAYS preserved.
+    /// The active/booted generation (`gen.is_current`) is ALWAYS preserved.
+    /// If no generation is marked active (e.g. broken profile symlink), at least the newest
+    /// generation is preserved even when `keep_generations` is `Some(0)`.
     /// When both `keep_generations` and `older_than_days` are set, a generation is deleted
     /// only if it satisfies neither protection (conservative intersection).
     pub fn select_removable_generations(
@@ -113,9 +135,19 @@ impl GenerationsModule {
         let mut sorted = gens.to_vec();
         sorted.sort_by_key(|g| std::cmp::Reverse(g.number));
 
-        let cutoff = policy
-            .older_than_days
-            .map(|days| now - Duration::days(days as i64));
+        let cutoff = match policy.older_than_days {
+            Some(days) => match checked_cutoff_days(now, days) {
+                Some(dt) => Some(dt),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+
+        let has_current = sorted.iter().any(|g| g.is_current);
+        let effective_keep = match policy.keep_generations {
+            Some(0) if !has_current => Some(1),
+            other => other,
+        };
 
         sorted
             .into_iter()
@@ -124,7 +156,7 @@ impl GenerationsModule {
                 if g.is_current {
                     return false;
                 }
-                if let Some(keep) = policy.keep_generations
+                if let Some(keep) = effective_keep
                     && *idx < keep
                 {
                     return false;
@@ -243,14 +275,18 @@ impl GenerationsModule {
         let kept_map = if kept_paths.is_empty() {
             HashMap::new()
         } else {
-            Self::query_closure_nar_sizes(ctx, &kept_paths, warnings)?.unwrap_or_default()
+            let Some(map) = Self::query_closure_nar_sizes(ctx, &kept_paths, warnings)? else {
+                // Do not treat a failed kept-closure query as empty; doing so would count shared
+                // system packages as exclusively reclaimable.
+                return Ok(result);
+            };
+            map
         };
 
         let exclusive_total: u64 = removable_map
             .iter()
             .filter(|(store_path, _)| !kept_map.contains_key(*store_path))
-            .map(|(_, bytes)| *bytes)
-            .sum();
+            .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
 
         let count = removable.len() as u64;
         let base = exclusive_total / count;
@@ -351,12 +387,30 @@ impl CleanerModule for GenerationsModule {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
 
-        // System generations
-        let sys_gens = Self::list_generations(&ctx.paths.system_profiles_dir, "system")?;
+        // System generations (protecting both active profile and currently booted NixOS system)
+        let booted_path = (!ctx.paths.booted_system_path.as_os_str().is_empty())
+            .then_some(ctx.paths.booted_system_path.as_path());
+        let sys_gens = match Self::list_generations_with_booted(
+            &ctx.paths.system_profiles_dir,
+            "system",
+            booted_path,
+        ) {
+            Ok(gens) => gens,
+            Err(err) => {
+                warnings.push(format!("Could not read system profiles: {err}"));
+                Vec::new()
+            }
+        };
         // Home Manager generations
         let hm_dir = Self::resolve_hm_dir(ctx);
         let hm_gens = if let Some(ref dir) = hm_dir {
-            Self::list_generations(dir, "home-manager")?
+            match Self::list_generations(dir, "home-manager") {
+                Ok(gens) => gens,
+                Err(err) => {
+                    warnings.push(format!("Could not read Home Manager profiles: {err}"));
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
@@ -420,7 +474,6 @@ impl CleanerModule for GenerationsModule {
             );
         }
 
-        let has_sys_profiles = !sys_gens.is_empty();
         let sys_removable =
             Self::select_removable_generations(&sys_gens, &ctx.policy.retention, ctx.now);
         let sys_sizes =
@@ -467,19 +520,7 @@ impl CleanerModule for GenerationsModule {
             }
         }
 
-        Ok(ScanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            module_description: self.description().to_string(),
-            category: self.category(),
-            retention_mode: self.retention_mode(),
-            risk_level: self.risk_level(),
-            requires_root: has_sys_profiles,
-            available: true,
-            unavailable_reason: None,
-            items,
-            warnings,
-        })
+        Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
@@ -582,7 +623,10 @@ impl CleanerModule for GenerationsModule {
                                 }
                             }
                             Err(err) => {
-                                let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
+                                let detail = append_daemon_hint_if_needed(&err, ctx.scan.platform);
+                                let msg = format!(
+                                    "Home Manager generations were deleted, but nix-collect-garbage failed: {detail}"
+                                );
                                 for (_, item) in &selected_hm {
                                     session.record_failed(
                                         item.id.clone(),
@@ -663,6 +707,7 @@ impl CleanerModule for GenerationsModule {
 mod tests {
     use super::*;
     use crate::core::command::{CommandOutput, MockCommandRunner};
+    use chrono::Duration;
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
 
@@ -994,5 +1039,132 @@ mod tests {
                 .iter()
                 .any(|c| c.program.contains("switch-to-configuration"))
         );
+    }
+
+    #[test]
+    fn protects_booted_system_and_handles_extreme_days_and_failed_kept_closure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_dir = dir.path().join("profiles");
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&sys_dir).unwrap();
+        let booted_store = store_dir.join("aaaa-sys1");
+        let next_store = store_dir.join("bbbb-sys2");
+        fs::create_dir_all(&booted_store).unwrap();
+        fs::create_dir_all(&next_store).unwrap();
+
+        let s1 = sys_dir.join("system-1-link");
+        let s2 = sys_dir.join("system-2-link");
+        symlink(&booted_store, &s1).unwrap();
+        symlink(&next_store, &s2).unwrap();
+        // `nixos-rebuild boot` updated `system` to #2, while host is still booted in #1
+        symlink("system-2-link", sys_dir.join("system")).unwrap();
+        let booted_link = dir.path().join("booted-system");
+        symlink(&booted_store, &booted_link).unwrap();
+
+        let runner = Arc::new(
+            MockCommandRunner::new()
+                .with_available("nix")
+                .with_available("nix-env"),
+        );
+        let mut ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+        ctx.paths.system_profiles_dir = sys_dir;
+        ctx.paths.booted_system_path = booted_link;
+        ctx.policy.retention = RetentionPolicy {
+            keep_generations: Some(1),
+            older_than_days: None,
+        };
+
+        let scan = GenerationsModule::new().scan(&ctx).expect("scan");
+        assert!(scan.available);
+        assert!(
+            scan.items.is_empty(),
+            "booted generation #1 must be protected"
+        );
+        assert!(
+            !scan.requires_root,
+            "zero removable system items must not require root"
+        );
+
+        // Extreme older_than_days must never panic or wrap negative into deleting everything
+        let now = Utc::now();
+        let gens = vec![make_gen(2, 1, true, now), make_gen(1, 2, false, now)];
+        assert!(
+            GenerationsModule::select_removable_generations(
+                &gens,
+                &RetentionPolicy {
+                    keep_generations: Some(1),
+                    older_than_days: Some(u64::MAX),
+                },
+                now,
+            )
+            .is_empty()
+        );
+
+        // If active symlink is missing (no is_current), keep=0 still preserves newest generation
+        let no_active = vec![make_gen(2, 10, false, now), make_gen(1, 20, false, now)];
+        let removable = GenerationsModule::select_removable_generations(
+            &no_active,
+            &RetentionPolicy {
+                keep_generations: Some(0),
+                older_than_days: None,
+            },
+            now,
+        );
+        assert_eq!(
+            removable.iter().map(|g| g.number).collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn failed_kept_closure_query_does_not_overestimate_exclusive_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sys_dir = dir.path().join("profiles");
+        fs::create_dir_all(&sys_dir).unwrap();
+        let s1 = sys_dir.join("system-1-link");
+        let s2 = sys_dir.join("system-2-link");
+        symlink("/nix/store/aaaa-sys1", &s1).unwrap();
+        symlink("/nix/store/bbbb-sys2", &s2).unwrap();
+        symlink("system-2-link", sys_dir.join("system")).unwrap();
+
+        let runner = Arc::new(
+            MockCommandRunner::new()
+                .with_available("nix")
+                .on_command(
+                    "nix",
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &s1.to_string_lossy(),
+                    ],
+                    Ok(CommandOutput::ok("/nix/store/shared\t999999\n")),
+                )
+                .on_command(
+                    "nix",
+                    &[
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "-r",
+                        "-s",
+                        &s2.to_string_lossy(),
+                    ],
+                    Err("nix daemon error".to_string()),
+                ),
+        );
+        let mut ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+        ctx.paths.system_profiles_dir = sys_dir;
+        ctx.policy.retention = RetentionPolicy {
+            keep_generations: Some(1),
+            older_than_days: None,
+        };
+
+        let scan = GenerationsModule::new().scan(&ctx).expect("scan");
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].size_bytes, 0);
+        assert!(!scan.warnings.is_empty());
     }
 }

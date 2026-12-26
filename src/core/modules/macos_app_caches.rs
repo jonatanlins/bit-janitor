@@ -4,9 +4,10 @@ use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
     measure_path_bytes_cancellable, resolve_safe_user_clean_dirs, safe_remove_user_dir_contents,
 };
+use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
-    ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
-    RiskLevel, ScanContext, ScanItem, ScanReport,
+    CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
+    ScanReport,
 };
 use std::path::PathBuf;
 
@@ -237,24 +238,14 @@ impl CleanerModule for MacOsAppCachesModule {
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
         let scan_report = self.scan(&ctx.scan)?;
-        let mut actions = Vec::new();
-        let mut logs = Vec::new();
-        let mut errors = Vec::new();
-        let mut bytes_reclaimed = 0u64;
+        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
-            return Ok(CleanReport {
-                module_id: self.id().to_string(),
-                module_name: self.name().to_string(),
-                dry_run,
-                actions,
-                bytes_reclaimed,
-                logs,
-                errors,
-            });
+            return Ok(session.finish());
         }
 
         for item in &scan_report.items {
+            ctx.scan.check_cancelled()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -279,62 +270,47 @@ impl CleanerModule for MacOsAppCachesModule {
             let note = format!("clear allowlisted cache contents of {dir_list}");
 
             if dry_run {
-                logs.push(format!("[dry-run] Would {note}"));
-                bytes_reclaimed = bytes_reclaimed.saturating_add(item.size_bytes);
-                actions.push(CleanActionResult {
-                    item_id: item.id.clone(),
-                    description: item.title.clone(),
-                    bytes_reclaimed: item.size_bytes,
-                    bytes_estimated: false,
-                    command: Some(note),
-                    status: ActionStatus::DryRun,
-                });
+                session.record_dry_run(
+                    item.id.clone(),
+                    item.title.clone(),
+                    item.size_bytes,
+                    false,
+                    Some(note.clone()),
+                    format!("[dry-run] Would {note}"),
+                );
             } else {
                 let mut freed = 0u64;
-                let mut failed_err: Option<String> = None;
+                let mut failed_msgs = Vec::new();
                 for dir in &dirs {
+                    ctx.scan.check_cancelled()?;
                     match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
                         Ok(n) => freed = freed.saturating_add(n),
-                        Err(err) => {
-                            failed_err = Some(err.to_string());
-                            break;
-                        }
+                        Err(err) => failed_msgs.push(format!("{}: {err}", dir.display())),
                     }
                 }
-                if let Some(msg) = failed_err {
-                    errors.push(msg.clone());
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: freed,
-                        bytes_estimated: false,
-                        command: Some(note),
-                        status: ActionStatus::Failed(msg),
-                    });
+                if !failed_msgs.is_empty() {
+                    session.record_failed_with_bytes(
+                        item.id.clone(),
+                        item.title.clone(),
+                        freed,
+                        false,
+                        Some(note),
+                        failed_msgs.join("; "),
+                    );
                 } else {
-                    logs.push(format!("Cleared: {dir_list}"));
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(freed);
-                    actions.push(CleanActionResult {
-                        item_id: item.id.clone(),
-                        description: item.title.clone(),
-                        bytes_reclaimed: freed,
-                        bytes_estimated: false,
-                        command: Some(note),
-                        status: ActionStatus::Cleaned,
-                    });
+                    session.record_cleaned(
+                        item.id.clone(),
+                        item.title.clone(),
+                        freed,
+                        false,
+                        Some(note),
+                        format!("Cleared: {dir_list}"),
+                    );
                 }
             }
         }
 
-        Ok(CleanReport {
-            module_id: self.id().to_string(),
-            module_name: self.name().to_string(),
-            dry_run,
-            actions,
-            bytes_reclaimed,
-            logs,
-            errors,
-        })
+        Ok(session.finish())
     }
 }
 
@@ -452,5 +428,44 @@ mod tests {
                 .unwrap()
                 .available
         );
+    }
+
+    #[test]
+    fn cleans_remaining_dirs_and_credits_bytes_when_first_dir_fails() {
+        use crate::core::sys::is_running_as_root;
+        use std::os::unix::fs::PermissionsExt;
+        if is_running_as_root() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("Users/alice");
+        let first_dir = home.join("Library/Caches/JetBrains");
+        let second_dir = home.join("Library/Logs/JetBrains");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        let locked_file = first_dir.join("locked.bin");
+        fs::write(&locked_file, vec![0u8; 1024]).unwrap();
+        let second_file = second_dir.join("idea.log");
+        fs::write(&second_file, vec![0u8; 2048]).unwrap();
+
+        // Lock the first directory so removing its entries fails with PermissionDenied,
+        // while the second directory remains writable and must still be cleaned and credited.
+        fs::set_permissions(&first_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let ctx = ScanContext::for_macos_home(Arc::new(MockCommandRunner::new()), home);
+        let module = MacOsAppCachesModule::new();
+        let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+        let _ = fs::set_permissions(&first_dir, fs::Permissions::from_mode(0o755));
+
+        assert_eq!(clean.errors.len(), 1);
+        assert_eq!(clean.bytes_reclaimed, 2048);
+        assert!(locked_file.exists());
+        assert!(!second_file.exists());
+        assert_eq!(clean.actions.len(), 1);
+        assert_eq!(clean.actions[0].bytes_reclaimed, 2048);
+        assert!(matches!(
+            clean.actions[0].status,
+            crate::core::types::ActionStatus::Failed(_)
+        ));
     }
 }
