@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/jonatanlins/bit-janitor/compare/v0.3.0...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* **core:** support systemd run0 and validate setuid pkexec ([#8](https://github.com/jonatanlins/bit-janitor/issues/8)) ([ca8d49c](https://github.com/jonatanlins/bit-janitor/commit/ca8d49cf33822a60bc886ada0b75a7d948011595))
+
+
+### Bug Fixes
+
+* **gui:** cancel active scans and avoid tokio shutdown freeze on close ([#7](https://github.com/jonatanlins/bit-janitor/issues/7)) ([861bf4c](https://github.com/jonatanlins/bit-janitor/commit/861bf4c46148bc361b0113289d806686bad648ab))
+* harden safety guards, error isolation, and module reliability ([#9](https://github.com/jonatanlins/bit-janitor/issues/9)) ([fc062ce](https://github.com/jonatanlins/bit-janitor/commit/fc062ce8e45414970c8d4720e6510f977cf17494))
+* **release:** fix desktop entry validation and release tag format ([#4](https://github.com/jonatanlins/bit-janitor/issues/4)) ([71b989d](https://github.com/jonatanlins/bit-janitor/commit/71b989d2a831ffdcd0a4c494c08c3475fa3d6891))
+
 ## [0.3.0](https://github.com/jonatanlins/bit-janitor/compare/bit-janitor-v0.2.0...bit-janitor-v0.3.0) (2026-12-18)
 
 
