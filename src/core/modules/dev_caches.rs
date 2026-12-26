@@ -1,7 +1,8 @@
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::safety::{
-    measure_path_bytes, resolve_safe_user_clean_dirs, safe_remove_user_dir_contents,
+    measure_path_bytes, measure_path_bytes_cancellable, resolve_safe_user_clean_dirs,
+    safe_remove_user_dir_contents,
 };
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, ModuleCategory,
@@ -258,11 +259,16 @@ impl CleanerModule for DevCachesModule {
         let mut warnings = Vec::new();
 
         for target in CACHE_TARGETS {
+            ctx.check_cancelled()?;
             let dirs = Self::resolve_dirs(ctx, target, &mut warnings);
             if dirs.is_empty() {
                 continue;
             }
-            let total_size: u64 = dirs.iter().map(|d| measure_path_bytes(d)).sum();
+            let mut total_size = 0u64;
+            for d in &dirs {
+                total_size =
+                    total_size.saturating_add(measure_path_bytes_cancellable(d, &ctx.cancel)?);
+            }
             if total_size == 0 {
                 continue;
             }

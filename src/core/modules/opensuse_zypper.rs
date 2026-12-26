@@ -1,8 +1,8 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::platform::{HostCapabilities, LinuxDistro};
-use crate::core::safety::measure_cache_dir;
+use crate::core::safety::measure_cache_dir_cancellable;
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -149,7 +149,8 @@ impl CleanerModule for OpenSuseZypperModule {
         let mut items = Vec::new();
         let mut warnings = Vec::new();
 
-        let cache_bytes = measure_cache_dir(&ctx.paths.zypper_cache_dir, &mut warnings);
+        let cache_bytes =
+            measure_cache_dir_cancellable(&ctx.paths.zypper_cache_dir, &mut warnings, &ctx.cancel)?;
         if cache_bytes > 0 {
             items.push(ScanItem {
                 id: "opensuse_zypper:cache".to_string(),
@@ -204,7 +205,7 @@ impl CleanerModule for OpenSuseZypperModule {
                         || lower.contains("must be root")
                         || lower.contains("system management is locked");
                     if needs_fallback && ctx.runner.command_exists("rpm") {
-                        if let Ok(rpm_out) = ctx.runner.run_allow_nonzero(
+                        match ctx.runner.run_allow_nonzero(
                             "rpm",
                             &[
                                 "-qa",
@@ -215,28 +216,31 @@ impl CleanerModule for OpenSuseZypperModule {
                                 "kernel-vanilla",
                                 "kernel-rt",
                             ],
-                        ) && rpm_out.success()
-                        {
-                            let (count, est_bytes) =
-                                Self::parse_rpm_kernel_surplus(&rpm_out.stdout);
-                            if count > 0 {
-                                items.push(ScanItem {
-                                    id: "opensuse_zypper:purge_kernels".to_string(),
-                                    title: format!(
-                                        "Old kernel packages (estimated {count} surplus pkg(s))"
-                                    ),
-                                    description:
-                                        "Prunes superseded multiversion kernels via `zypper purge-kernels`"
-                                            .to_string(),
-                                    path: None,
-                                    size_bytes: est_bytes,
-                                    size_estimated: true,
-                                    risk_level: RiskLevel::Moderate,
-                                    selected_by_default: true,
-                                    opt_in: None,
-                                    requires_root: true,
-                                });
+                        ) {
+                            Ok(rpm_out) if rpm_out.success() => {
+                                let (count, est_bytes) =
+                                    Self::parse_rpm_kernel_surplus(&rpm_out.stdout);
+                                if count > 0 {
+                                    items.push(ScanItem {
+                                        id: "opensuse_zypper:purge_kernels".to_string(),
+                                        title: format!(
+                                            "Old kernel packages (estimated {count} surplus pkg(s))"
+                                        ),
+                                        description:
+                                            "Prunes superseded multiversion kernels via `zypper purge-kernels`"
+                                                .to_string(),
+                                        path: None,
+                                        size_bytes: est_bytes,
+                                        size_estimated: true,
+                                        risk_level: RiskLevel::Moderate,
+                                        selected_by_default: true,
+                                        opt_in: None,
+                                        requires_root: true,
+                                    });
+                                }
                             }
+                            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                            _ => {}
                         }
                     } else if !combined.trim().is_empty() {
                         warnings.push(format!(
@@ -246,6 +250,7 @@ impl CleanerModule for OpenSuseZypperModule {
                     }
                 }
             }
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!("Failed to inspect `zypper purge-kernels`: {err}"));
             }

@@ -14,6 +14,7 @@ pub fn run() -> iced::Result {
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
+        .exit_on_close_request(false)
         .window(window::Settings {
             size: Size::new(1240.0, 840.0),
             min_size: Some(Size::new(900.0, 620.0)),

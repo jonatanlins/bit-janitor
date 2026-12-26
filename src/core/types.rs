@@ -1,3 +1,4 @@
+use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandRunner, CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::platform::{HostCapabilities, HostPaths};
@@ -293,6 +294,7 @@ pub struct ScanContext {
     pub paths: HostPaths,
     pub policy: ScanPolicy,
     pub now: DateTime<Utc>,
+    pub cancel: CancelToken,
 }
 
 impl ScanContext {
@@ -312,6 +314,7 @@ impl ScanContext {
             paths,
             policy: ScanPolicy::default(),
             now: Utc::now(),
+            cancel: CancelToken::new(),
         }
     }
 
@@ -350,7 +353,24 @@ impl ScanContext {
             paths,
             policy: ScanPolicy::default(),
             now: Utc::now(),
+            cancel: CancelToken::new(),
         })
+    }
+
+    /// Attaches a cooperative [`CancelToken`] to this scan context.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Returns `true` if cancellation has been requested for this scan.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Returns `Err(CleanerError::Cancelled)` if cancellation has been requested.
+    pub fn check_cancelled(&self) -> Result<()> {
+        self.cancel.check()
     }
 }
 

@@ -1,8 +1,8 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::format::{format_bytes, parse_human_size};
 use crate::core::safety::{
-    canonical_or_normalized, measure_path_bytes, safe_remove_dir_all, safe_remove_file,
+    canonical_or_normalized, measure_path_bytes_cancellable, safe_remove_dir_all, safe_remove_file,
 };
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::sys::current_uid;
@@ -84,21 +84,24 @@ impl SystemTempModule {
         uid: u32,
         now: DateTime<Utc>,
         cutoff: DateTime<Utc>,
+        cancel: &crate::core::cancel::CancelToken,
         items: &mut Vec<ScanItem>,
         warnings: &mut Vec<String>,
-    ) {
+    ) -> Result<()> {
+        cancel.check()?;
         if !dir.exists() {
-            return;
+            return Ok(());
         }
         let entries = match fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(err) => {
                 warnings.push(format!("Cannot read {}: {err}", dir.display()));
-                return;
+                return Ok(());
             }
         };
 
         for entry_res in entries {
+            cancel.check()?;
             let Ok(entry) = entry_res else {
                 continue;
             };
@@ -128,7 +131,7 @@ impl SystemTempModule {
                 continue;
             }
 
-            let size = measure_path_bytes(&path);
+            let size = measure_path_bytes_cancellable(&path, cancel)?;
             let age_days = (now - mtime).num_days().max(0);
             items.push(ScanItem {
                 id: format!("system_temp:tmp:{}", path.display()),
@@ -147,6 +150,7 @@ impl SystemTempModule {
                 requires_root: false,
             });
         }
+        Ok(())
     }
 }
 
@@ -216,6 +220,7 @@ impl CleanerModule for SystemTempModule {
                         }
                     }
                 }
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => {
                     warnings.push(format!("Could not query journalctl disk usage: {err}"));
                 }
@@ -225,7 +230,15 @@ impl CleanerModule for SystemTempModule {
         let uid = current_uid();
         let cutoff = ctx.now - Duration::days(ctx.policy.tmp_min_age_days as i64);
         for tmp_dir in &ctx.paths.tmp_dirs {
-            Self::scan_tmp_dir(tmp_dir, uid, ctx.now, cutoff, &mut items, &mut warnings);
+            Self::scan_tmp_dir(
+                tmp_dir,
+                uid,
+                ctx.now,
+                cutoff,
+                &ctx.cancel,
+                &mut items,
+                &mut warnings,
+            )?;
         }
 
         Ok(ScanReport {

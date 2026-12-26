@@ -455,6 +455,7 @@ impl CleanerModule for SnapperModule {
             .run_allow_nonzero("snapper", &["--csvout", "list-configs"])
         {
             Ok(out) => out,
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 return Ok(ScanReport::unavailable(
                     self,
@@ -492,11 +493,14 @@ impl CleanerModule for SnapperModule {
         }
 
         let btrfs_default_root_id = if ctx.runner.command_exists("btrfs") {
-            ctx.runner
+            match ctx
+                .runner
                 .run_allow_nonzero("btrfs", &["subvolume", "get-default", "/"])
-                .ok()
-                .filter(|o| o.success())
-                .and_then(|o| Self::parse_btrfs_default_snapshot_id(&o.stdout))
+            {
+                Ok(o) if o.success() => Self::parse_btrfs_default_snapshot_id(&o.stdout),
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                _ => None,
+            }
         } else {
             None
         };
@@ -507,11 +511,13 @@ impl CleanerModule for SnapperModule {
         let mut permission_blocked_configs = 0usize;
 
         for (config, subvolume) in &configs {
+            ctx.check_cancelled()?;
             let list_out = match ctx
                 .runner
                 .run_allow_nonzero("snapper", &["--utc", "--csvout", "-c", config, "list"])
             {
                 Ok(out) => out,
+                Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => {
                     warnings.push(format!("Failed to list Snapper config `{config}`: {err}"));
                     continue;

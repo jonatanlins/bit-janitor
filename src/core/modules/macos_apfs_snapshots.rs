@@ -1,5 +1,5 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostCapabilities;
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{
@@ -141,6 +141,7 @@ impl CleanerModule for ApfsSnapshotsModule {
                     ));
                 }
             }
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!(
                     "Failed to invoke `tmutil listlocalsnapshots /`: {err}"

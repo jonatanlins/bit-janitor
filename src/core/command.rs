@@ -1,3 +1,4 @@
+use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
 pub use crate::core::privilege::{EffectiveEscalator, PrivilegeEscalator, PrivilegedTaskOutcome};
 use crate::core::privilege::{
@@ -12,12 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Specification of an external command invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +154,7 @@ const MACOS_UNPRIVILEGED_FALLBACK_PATHS: &[&str] = &[
 pub struct SystemCommandRunner {
     escalator: PrivilegeEscalator,
     non_interactive: bool,
+    cancel: Option<CancelToken>,
 }
 
 impl Default for SystemCommandRunner {
@@ -163,6 +169,7 @@ impl SystemCommandRunner {
         Self {
             escalator: PrivilegeEscalator::platform_gui(),
             non_interactive: false,
+            cancel: None,
         }
     }
 
@@ -171,7 +178,16 @@ impl SystemCommandRunner {
         Self {
             escalator,
             non_interactive,
+            cancel: None,
         }
+    }
+
+    /// Attaches a [`CancelToken`] so read-only scan subprocesses can be terminated immediately.
+    ///
+    /// Never attach a cancel token to runners used for mutating or privileged cleanup operations.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     fn has_graphical_display() -> bool {
@@ -316,25 +332,91 @@ impl SystemCommandRunner {
         {
             cmd.env("PATH", Self::augmented_macos_path());
         }
-        let output = cmd.output().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CleanerError::CommandNotFound {
-                    program: program.to_string(),
+
+        let (status_code, status_opt, stdout, stderr) = if let Some(token) = &self.cancel {
+            token.check()?;
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            #[cfg(unix)]
+            cmd.process_group(0);
+
+            let mut child = cmd.spawn().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CleanerError::CommandNotFound {
+                        program: program.to_string(),
+                    }
+                } else {
+                    CleanerError::io(program, e)
                 }
-            } else {
-                CleanerError::io(program, e)
+            })?;
+
+            let pid = child.id();
+            if !token.register_pgid(pid) {
+                CancelToken::kill_process_group(pid);
+                let _ = child.wait();
+                return Err(CleanerError::Cancelled);
             }
-        })?;
 
-        let status_code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let (stdout_buf, stderr_buf) = std::thread::scope(|scope| {
+                let out_handle = scope.spawn(|| {
+                    let mut buf = Vec::new();
+                    if let Some(mut pipe) = stdout_pipe {
+                        let _ = pipe.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let err_handle = scope.spawn(|| {
+                    let mut buf = Vec::new();
+                    if let Some(mut pipe) = stderr_pipe {
+                        let _ = pipe.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                (
+                    out_handle.join().unwrap_or_default(),
+                    err_handle.join().unwrap_or_default(),
+                )
+            });
 
-        if !allow_nonzero && !output.status.success() {
+            let status = loop {
+                if let Some(status) = token.try_wait_and_unregister(&mut child, program)? {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+
+            token.check()?;
+
+            (
+                status.code().unwrap_or(-1),
+                status.code(),
+                String::from_utf8_lossy(&stdout_buf).into_owned(),
+                String::from_utf8_lossy(&stderr_buf).into_owned(),
+            )
+        } else {
+            let output = cmd.output().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CleanerError::CommandNotFound {
+                        program: program.to_string(),
+                    }
+                } else {
+                    CleanerError::io(program, e)
+                }
+            })?;
+            (
+                output.status.code().unwrap_or(-1),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+
+        if !allow_nonzero && status_code != 0 {
             return Err(CleanerError::CommandFailed {
                 program: program.to_string(),
                 args: args.iter().map(|s| (*s).to_string()).collect(),
-                status: output.status.code(),
+                status: status_opt,
                 stderr: if stderr.trim().is_empty() {
                     stdout.trim().to_string()
                 } else {
@@ -705,5 +787,44 @@ mod tests {
         assert_eq!(out.status_code, 7);
         assert_eq!(out.stdout.trim(), "hello");
         assert_eq!(out.stderr.trim(), "err");
+    }
+
+    #[test]
+    fn system_runner_with_cancel_terminates_running_process_promptly() {
+        let token = CancelToken::new();
+        let runner = SystemCommandRunner::new().with_cancel(token.clone());
+
+        let cancel_handle = token.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_handle.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let res = runner.run("/bin/sh", &["-c", "sleep 30"]);
+        let elapsed = start.elapsed();
+        canceller.join().expect("canceller thread");
+
+        assert!(
+            matches!(res, Err(CleanerError::Cancelled)),
+            "expected Cancelled error, got: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt termination, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn system_runner_with_precancelled_token_skips_spawning() {
+        let token = CancelToken::new();
+        token.cancel();
+        let runner = SystemCommandRunner::new().with_cancel(token);
+
+        let res = runner.run("/nonexistent-binary-should-not-spawn", &[]);
+        assert!(
+            matches!(res, Err(CleanerError::Cancelled)),
+            "expected Cancelled before spawn, got: {res:?}"
+        );
     }
 }

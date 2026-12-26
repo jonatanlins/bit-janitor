@@ -1,3 +1,4 @@
+pub mod cancel;
 pub mod command;
 pub mod error;
 pub mod format;
@@ -145,7 +146,9 @@ impl Engine {
         let selected = self.select_modules(filter_modules)?;
         let mut reports = Vec::with_capacity(selected.len());
         for module in selected {
+            ctx.check_cancelled()?;
             reports.push(module.scan(ctx)?);
+            ctx.check_cancelled()?;
         }
         Ok(reports)
     }
@@ -429,5 +432,19 @@ mod tests {
         assert!(sys_rep.errors[0].contains("journalctl failed"));
         assert_eq!(sys_rep.bytes_reclaimed, 0);
         assert!(matches!(sys_rep.actions[0].status, ActionStatus::Failed(_)));
+    }
+
+    #[test]
+    fn scan_all_aborts_immediately_when_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = crate::core::cancel::CancelToken::new();
+        token.cancel();
+
+        let ctx =
+            ScanContext::for_home(Arc::new(MockCommandRunner::new()), dir.path().to_path_buf())
+                .with_cancel(token);
+        let engine = Engine::for_capabilities(&HostCapabilities::nixos());
+        let res = engine.scan_all(&ctx, None);
+        assert!(matches!(res, Err(CleanerError::Cancelled)));
     }
 }

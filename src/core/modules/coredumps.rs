@@ -1,5 +1,5 @@
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostCapabilities;
 use crate::core::safety::assert_safe_direct_delete;
 use crate::core::session::{ModuleCleanSession, PendingAction};
@@ -139,6 +139,7 @@ impl CleanerModule for CoredumpsModule {
                                     ));
                                 }
                             }
+                            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                             Err(e) => warnings.push(format!("coredumpctl fallback failed: {e}")),
                         }
                     } else {
@@ -164,12 +165,15 @@ impl CleanerModule for CoredumpsModule {
             Err(_) => {
                 if has_coredumpctl {
                     size_estimated = true;
-                    if let Ok(out) = ctx
+                    match ctx
                         .runner
                         .run_allow_nonzero("coredumpctl", &["list", "--no-pager", "--no-legend"])
-                        && out.success()
                     {
-                        count = Self::parse_coredumpctl_list_count(&out.stdout);
+                        Ok(out) if out.success() => {
+                            count = Self::parse_coredumpctl_list_count(&out.stdout);
+                        }
+                        Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
+                        _ => {}
                     }
                 }
             }

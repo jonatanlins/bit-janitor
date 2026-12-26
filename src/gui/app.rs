@@ -1,5 +1,7 @@
 use crate::core::Engine;
+use crate::core::cancel::CancelToken;
 use crate::core::command::{HostPlatform, SystemCommandRunner};
+use crate::core::error::CleanerError;
 use crate::core::format::format_bytes;
 use crate::core::platform::HostCapabilities;
 use crate::core::selection::CleanupSelection;
@@ -74,6 +76,13 @@ pub struct ScanOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub enum ScanTaskResult {
+    Completed(ScanOutcome),
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
 pub struct CleanSummary {
     pub bytes_reclaimed: u64,
     pub errors: usize,
@@ -83,7 +92,7 @@ pub struct CleanSummary {
 pub enum Message {
     Navigate(NavPage),
     StartScan,
-    ScanFinished(Result<ScanOutcome, String>),
+    ScanFinished(ScanTaskResult),
     ToggleCategory(String, bool),
     ToggleItem {
         module_id: String,
@@ -101,6 +110,9 @@ pub enum Message {
     SetLogFilter(LogFilter),
     ClearLogs,
     DismissBanner,
+    CloseRequested(window::Id),
+    DismissCloseModal,
+    ForceClose,
     AnimationTick(Instant),
     Event(Event),
 }
@@ -117,6 +129,8 @@ pub struct App {
     pub keep_generations: usize,
     pub older_than_days: Option<u64>,
     pub show_confirm_modal: bool,
+    pub show_close_during_clean_modal: bool,
+    pub active_scan_cancel: Option<CancelToken>,
     pub execution_logs: Vec<LogEntry>,
     pub log_filter: LogFilter,
     pub last_clean_summary: Option<CleanSummary>,
@@ -125,6 +139,12 @@ pub struct App {
     pub status_message: String,
     pub anim_phase: f32,
     pub last_frame: Option<Instant>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel_active_scan();
+    }
 }
 
 impl App {
@@ -145,6 +165,8 @@ impl App {
             keep_generations: 5,
             older_than_days: None,
             show_confirm_modal: false,
+            show_close_during_clean_modal: false,
+            active_scan_cancel: None,
             execution_logs: Vec::new(),
             log_filter: LogFilter::All,
             last_clean_summary: None,
@@ -172,10 +194,17 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let events = event::listen().map(Message::Event);
+        let close = window::close_requests().map(Message::CloseRequested);
         if self.is_busy() {
-            Subscription::batch([events, window::frames().map(Message::AnimationTick)])
+            Subscription::batch([events, close, window::frames().map(Message::AnimationTick)])
         } else {
-            events
+            Subscription::batch([events, close])
+        }
+    }
+
+    pub fn cancel_active_scan(&mut self) {
+        if let Some(token) = self.active_scan_cancel.take() {
+            token.cancel();
         }
     }
 
@@ -200,31 +229,62 @@ impl App {
         });
     }
 
-    fn spawn_scan_task(&self) -> Task<Message> {
+    fn spawn_scan_task(&self, cancel: CancelToken) -> Task<Message> {
         let engine = Arc::clone(&self.engine);
         let keep = self.keep_generations;
         let older_than_days = self.older_than_days;
 
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let runner = Arc::new(SystemCommandRunner::new());
-                    let mut ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("bit-janitor-scan".to_string())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let runner = Arc::new(SystemCommandRunner::new().with_cancel(cancel.clone()));
+                    let mut ctx = match ScanContext::from_host(runner) {
+                        Ok(ctx) => ctx.with_cancel(cancel.clone()),
+                        Err(CleanerError::Cancelled) => return ScanTaskResult::Cancelled,
+                        Err(e) => return ScanTaskResult::Failed(e.to_string()),
+                    };
                     ctx.policy.retention = RetentionPolicy {
                         keep_generations: Some(keep),
                         older_than_days,
                     };
                     let du = primary_disk_usage().ok();
                     let vol = primary_volume_info();
-                    let reports = engine.scan_all(&ctx, None).map_err(|e| e.to_string())?;
-                    Ok(ScanOutcome {
-                        disk_usage: du,
-                        volume_info: vol,
-                        reports,
-                    })
+                    match engine.scan_all(&ctx, None) {
+                        Ok(reports) => {
+                            if cancel.is_cancelled() {
+                                ScanTaskResult::Cancelled
+                            } else {
+                                ScanTaskResult::Completed(ScanOutcome {
+                                    disk_usage: du,
+                                    volume_info: vol,
+                                    reports,
+                                })
+                            }
+                        }
+                        Err(CleanerError::Cancelled) => ScanTaskResult::Cancelled,
+                        Err(e) => ScanTaskResult::Failed(e.to_string()),
+                    }
+                }));
+                let outcome = match result {
+                    Ok(res) => res,
+                    Err(_) => ScanTaskResult::Failed("Scan task panicked".to_string()),
+                };
+                let _ = tx.send(outcome);
+            });
+
+        if let Err(err) = spawn_res {
+            return Task::done(Message::ScanFinished(ScanTaskResult::Failed(format!(
+                "Failed to spawn scan thread: {err}"
+            ))));
+        }
+
+        Task::perform(
+            async move {
+                rx.await.unwrap_or_else(|_| {
+                    ScanTaskResult::Failed("Scan thread exited unexpectedly".to_string())
                 })
-                .await
-                .map_err(|e| format!("Scan task panicked: {e}"))?
             },
             Message::ScanFinished,
         )
@@ -236,9 +296,11 @@ impl App {
         let older_than_days = self.older_than_days;
         let selection = self.selection.to_item_selection();
 
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("bit-janitor-clean".to_string())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let runner = Arc::new(SystemCommandRunner::new());
                     let mut scan_ctx = ScanContext::from_host(runner).map_err(|e| e.to_string())?;
                     scan_ctx.policy.retention = RetentionPolicy {
@@ -249,9 +311,24 @@ impl App {
                     engine
                         .clean_all(&clean_ctx, None, false)
                         .map_err(|e| e.to_string())
-                })
-                .await
-                .map_err(|e| format!("Clean task panicked: {e}"))?
+                }));
+                let outcome = match result {
+                    Ok(res) => res,
+                    Err(_) => Err("Clean task panicked".to_string()),
+                };
+                let _ = tx.send(outcome);
+            });
+
+        if let Err(err) = spawn_res {
+            return Task::done(Message::CleanFinished(Err(format!(
+                "Failed to spawn clean thread: {err}"
+            ))));
+        }
+
+        Task::perform(
+            async move {
+                rx.await
+                    .unwrap_or_else(|_| Err("Clean thread exited unexpectedly".to_string()))
             },
             Message::CleanFinished,
         )
@@ -289,10 +366,13 @@ impl App {
                         self.keep_generations
                     ),
                 );
-                self.spawn_scan_task()
+                let cancel = CancelToken::new();
+                self.active_scan_cancel = Some(cancel.clone());
+                self.spawn_scan_task(cancel)
             }
-            Message::ScanFinished(Ok(outcome)) => {
+            Message::ScanFinished(ScanTaskResult::Completed(outcome)) => {
                 self.phase = AppPhase::Idle;
+                self.active_scan_cancel = None;
                 self.last_frame = None;
                 self.disk_usage = outcome.disk_usage;
                 self.volume_info = outcome.volume_info;
@@ -312,8 +392,17 @@ impl App {
                 );
                 Task::none()
             }
-            Message::ScanFinished(Err(err)) => {
+            Message::ScanFinished(ScanTaskResult::Cancelled) => {
                 self.phase = AppPhase::Idle;
+                self.active_scan_cancel = None;
+                self.last_frame = None;
+                self.status_message = "Scan cancelled.".to_string();
+                self.push_log(LogCategory::Scan, true, "[scan] Scan cancelled.");
+                Task::none()
+            }
+            Message::ScanFinished(ScanTaskResult::Failed(err)) => {
+                self.phase = AppPhase::Idle;
+                self.active_scan_cancel = None;
                 self.last_frame = None;
                 self.banner_dismissed = false;
                 self.last_error = Some(format!("Scan failed: {err}"));
@@ -413,6 +502,7 @@ impl App {
             }
             Message::CleanFinished(Ok(clean_reports)) => {
                 self.phase = AppPhase::Idle;
+                self.show_close_during_clean_modal = false;
                 self.last_frame = None;
                 self.banner_dismissed = false;
                 let mut total_freed = 0u64;
@@ -459,10 +549,13 @@ impl App {
 
                 // Refresh scan results and disk usage after clean
                 self.phase = AppPhase::Scanning;
-                self.spawn_scan_task()
+                let cancel = CancelToken::new();
+                self.active_scan_cancel = Some(cancel.clone());
+                self.spawn_scan_task(cancel)
             }
             Message::CleanFinished(Err(err)) => {
                 self.phase = AppPhase::Idle;
+                self.show_close_during_clean_modal = false;
                 self.last_frame = None;
                 self.banner_dismissed = false;
                 self.last_error = Some(format!("Clean failed: {err}"));
@@ -486,6 +579,26 @@ impl App {
                 self.banner_dismissed = true;
                 Task::none()
             }
+            Message::CloseRequested(_id) => match self.phase {
+                AppPhase::Idle => iced::exit(),
+                AppPhase::Scanning => {
+                    self.cancel_active_scan();
+                    iced::exit()
+                }
+                AppPhase::Cleaning => {
+                    self.show_close_during_clean_modal = true;
+                    Task::none()
+                }
+            },
+            Message::DismissCloseModal => {
+                self.show_close_during_clean_modal = false;
+                Task::none()
+            }
+            Message::ForceClose => {
+                self.show_close_during_clean_modal = false;
+                self.cancel_active_scan();
+                iced::exit()
+            }
             Message::AnimationTick(now) => {
                 if self.is_busy() {
                     if let Some(prev) = self.last_frame {
@@ -500,7 +613,9 @@ impl App {
                 key: keyboard::Key::Named(key::Named::Escape),
                 ..
             })) => {
-                if self.show_confirm_modal {
+                if self.show_close_during_clean_modal {
+                    self.show_close_during_clean_modal = false;
+                } else if self.show_confirm_modal {
                     self.show_confirm_modal = false;
                 }
                 Task::none()
@@ -534,7 +649,30 @@ impl App {
         .height(Fill)
         .style(theme::canvas_style);
 
-        if self.show_confirm_modal {
+        if self.show_close_during_clean_modal {
+            let dialog = views::modal::close_during_clean_view(self);
+            stack![
+                base,
+                iced::widget::opaque(
+                    iced::widget::mouse_area(
+                        iced::widget::center(iced::widget::opaque(dialog)).style(|_| {
+                            container::Style {
+                                background: Some(
+                                    iced::Color {
+                                        a: 0.72,
+                                        ..iced::Color::BLACK
+                                    }
+                                    .into(),
+                                ),
+                                ..container::Style::default()
+                            }
+                        })
+                    )
+                    .on_press(Message::DismissCloseModal)
+                )
+            ]
+            .into()
+        } else if self.show_confirm_modal {
             let dialog = views::modal::view(self);
             stack![
                 base,
@@ -600,5 +738,35 @@ mod tests {
         assert!(err.matches(LogFilter::All));
         assert!(err.matches(LogFilter::Errors));
         assert!(!err.matches(LogFilter::Clean));
+    }
+
+    #[test]
+    fn close_requested_cancels_active_scan_and_confirms_during_clean() {
+        let (mut app, _initial_task) = App::boot();
+
+        // Simulate active scan
+        let scan_cancel = CancelToken::new();
+        app.phase = AppPhase::Scanning;
+        app.active_scan_cancel = Some(scan_cancel.clone());
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        assert!(scan_cancel.is_cancelled());
+        assert!(app.active_scan_cancel.is_none());
+        assert!(!app.show_close_during_clean_modal);
+
+        // Simulate active clean -> shows confirmation modal instead of closing immediately
+        app.phase = AppPhase::Cleaning;
+        let _ = app.update(Message::CloseRequested(window::Id::unique()));
+        assert!(app.show_close_during_clean_modal);
+
+        let _ = app.update(Message::DismissCloseModal);
+        assert!(!app.show_close_during_clean_modal);
+
+        // ForceClose clears modal and cancels any scan token
+        let force_cancel = CancelToken::new();
+        app.show_close_during_clean_modal = true;
+        app.active_scan_cancel = Some(force_cancel.clone());
+        let _ = app.update(Message::ForceClose);
+        assert!(!app.show_close_during_clean_modal);
+        assert!(force_cancel.is_cancelled());
     }
 }

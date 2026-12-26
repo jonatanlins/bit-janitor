@@ -1,5 +1,6 @@
+use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandSpec, HostPlatform};
-use crate::core::error::Result;
+use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
 use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
@@ -57,6 +58,9 @@ const MACOS_PRUNED_BUNDLE_SUFFIXES: &[&str] = &[
     ".vmwarevm",
 ];
 
+/// `(symlink_path, target_path, target_exists)` tuple discovered during GC-root traversal.
+pub type ResultSymlinkEntry = (PathBuf, PathBuf, bool);
+
 /// Cleaner module for orphan `result*` Nix GC root symlinks, `nix-collect-garbage`, and `nix store optimise`.
 #[derive(Debug, Default)]
 pub struct NixStoreModule;
@@ -97,16 +101,16 @@ impl NixStoreModule {
     }
 
     /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`
-    /// using platform-aware directory pruning (e.g., avoiding macOS TCC prompts under `$HOME`).
-    ///
-    /// Returns `(discovered_symlinks, permission_denied_count)`.
-    pub fn find_result_symlinks_for_platform(
+    /// using platform-aware directory pruning, aborting promptly when `cancel` is triggered.
+    pub fn find_result_symlinks_cancellable(
         root: &Path,
         max_depth: usize,
         platform: HostPlatform,
-    ) -> (Vec<(PathBuf, PathBuf, bool)>, usize) {
+        cancel: &CancelToken,
+    ) -> Result<(Vec<ResultSymlinkEntry>, usize)> {
+        cancel.check()?;
         if !root.exists() {
-            return (Vec::new(), 0);
+            return Ok((Vec::new(), 0));
         }
 
         let mut found = Vec::new();
@@ -118,6 +122,7 @@ impl NixStoreModule {
             .filter_entry(|e| Self::should_descend(e, root, platform));
 
         for entry_res in walker {
+            cancel.check()?;
             let entry = match entry_res {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -148,7 +153,21 @@ impl NixStoreModule {
         }
 
         found.sort_by(|a, b| a.0.cmp(&b.0));
-        (found, permission_denied_count)
+        Ok((found, permission_denied_count))
+    }
+
+    /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`
+    /// using platform-aware directory pruning (e.g., avoiding macOS TCC prompts under `$HOME`).
+    ///
+    /// Returns `(discovered_symlinks, permission_denied_count)`.
+    pub fn find_result_symlinks_for_platform(
+        root: &Path,
+        max_depth: usize,
+        platform: HostPlatform,
+    ) -> (Vec<ResultSymlinkEntry>, usize) {
+        let cancel = CancelToken::new();
+        Self::find_result_symlinks_cancellable(root, max_depth, platform, &cancel)
+            .unwrap_or_default()
     }
 
     /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`.
@@ -160,10 +179,10 @@ impl NixStoreModule {
         ctx: &ScanContext,
         targets: &[PathBuf],
         warnings: &mut Vec<String>,
-    ) -> HashMap<String, u64> {
+    ) -> Result<HashMap<String, u64>> {
         let mut sizes = HashMap::new();
         if targets.is_empty() {
-            return sizes;
+            return Ok(sizes);
         }
         let Some(nix_bin) = resolve_nix_bin(
             ctx.runner.as_ref(),
@@ -171,7 +190,7 @@ impl NixStoreModule {
             &ctx.paths.xdg_state_home,
             "nix",
         ) else {
-            return sizes;
+            return Ok(sizes);
         };
 
         let unique: Vec<PathBuf> = {
@@ -202,11 +221,12 @@ impl NixStoreModule {
                     sizes.insert(p.to_string(), sz);
                 }
             }
+            Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
             Err(err) => {
                 warnings.push(format!("Could not query GC root closure sizes: {err}"));
             }
         }
-        sizes
+        Ok(sizes)
     }
 
     fn is_multi_user_daemon_missing(ctx: &ScanContext) -> bool {
@@ -343,11 +363,12 @@ impl CleanerModule for NixStoreModule {
             ));
         }
 
-        let (symlinks, permission_denied_count) = Self::find_result_symlinks_for_platform(
+        let (symlinks, permission_denied_count) = Self::find_result_symlinks_cancellable(
             &ctx.paths.home_dir,
             ctx.policy.gc_root_max_depth,
             ctx.platform,
-        );
+            &ctx.cancel,
+        )?;
         if permission_denied_count > 0 {
             warnings.push(format!(
                 "Skipped {permission_denied_count} unreadable directory(ies) while scanning for GC roots (permission denied)"
@@ -358,7 +379,7 @@ impl CleanerModule for NixStoreModule {
             .filter(|(_, _, exists)| *exists)
             .map(|(_, target, _)| target.clone())
             .collect();
-        let closure_sizes = Self::query_closure_sizes(ctx, &live_targets, &mut warnings);
+        let closure_sizes = Self::query_closure_sizes(ctx, &live_targets, &mut warnings)?;
 
         for (path, target, exists) in symlinks {
             let key = target.to_string_lossy().into_owned();
@@ -1026,5 +1047,20 @@ mod tests {
         let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
         assert_eq!(clean.errors.len(), 1);
         assert!(clean.errors[0].contains("launchctl print system/org.nixos.nix-daemon"));
+    }
+
+    #[test]
+    fn find_result_symlinks_cancellable_returns_cancelled_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = CancelToken::new();
+        token.cancel();
+
+        let res = NixStoreModule::find_result_symlinks_cancellable(
+            dir.path(),
+            4,
+            HostPlatform::Linux,
+            &token,
+        );
+        assert!(matches!(res, Err(CleanerError::Cancelled)));
     }
 }
