@@ -28,7 +28,7 @@ pub enum CleanerError {
     #[error("command not found: {program}")]
     CommandNotFound { program: String },
 
-    /// Privileged batch execution failed (missing `pkexec`/`osascript`/`sudo`, no auth agent, or dismissed).
+    /// Privileged batch execution failed (missing `run0`/`pkexec`/`osascript`/`sudo`, non-setuid `pkexec`, no auth agent, or dismissed).
     #[error(
         "privilege escalation via `{backend}` failed: {reason}{}",
         hint.as_deref().map(|h| format!(" Hint: {h}")).unwrap_or_default()

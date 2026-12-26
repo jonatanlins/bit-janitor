@@ -29,9 +29,11 @@ pub struct Cli {
 /// Supported privilege escalation backends for `bit-janitor clean`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ElevatorArg {
-    /// Automatically pick `root`, `pkexec` (Linux desktop), or `sudo` (macOS / headless / missing `pkexec`).
+    /// Automatically pick `root`, `run0`/setuid `pkexec` (Linux desktop), or `sudo` (macOS / headless / fallback).
     #[default]
     Auto,
+    /// Require systemd Polkit elevation (`run0`, Linux only).
+    Run0,
     /// Require Polkit (`pkexec`, Linux only).
     Pkexec,
     /// Require macOS administrator authentication (`osascript`, macOS only).
@@ -44,6 +46,7 @@ impl From<ElevatorArg> for PrivilegeEscalator {
     fn from(value: ElevatorArg) -> Self {
         match value {
             ElevatorArg::Auto => Self::Auto,
+            ElevatorArg::Run0 => Self::Run0,
             ElevatorArg::Pkexec => Self::Pkexec,
             ElevatorArg::Osascript => Self::Osascript,
             ElevatorArg::Sudo => Self::Sudo,
@@ -516,6 +519,7 @@ mod tests {
 
         for (flag, expected) in [
             ("auto", ElevatorArg::Auto),
+            ("run0", ElevatorArg::Run0),
             ("pkexec", ElevatorArg::Pkexec),
             ("osascript", ElevatorArg::Osascript),
             ("sudo", ElevatorArg::Sudo),
