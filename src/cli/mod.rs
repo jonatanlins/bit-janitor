@@ -3,7 +3,7 @@ pub mod output;
 use crate::core::Engine;
 use crate::core::command::{PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::{CleanerError, Result};
-use crate::core::format::format_bytes;
+use crate::core::format::{format_bytes, parse_human_size};
 use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, primary_disk_usage};
 use crate::core::types::{
@@ -226,16 +226,26 @@ fn build_scan_policy(
     depth: usize,
     journal_size: String,
     tmp_days: u64,
-) -> ScanPolicy {
-    ScanPolicy {
+) -> Result<ScanPolicy> {
+    let trimmed = journal_size.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+        || parse_human_size(trimmed).is_none_or(|bytes| bytes == 0)
+    {
+        return Err(CleanerError::InvalidConfig(format!(
+            "invalid --journal-size `{journal_size}` (expected a positive size like 200M, 512K, or 1G)"
+        )));
+    }
+    Ok(ScanPolicy {
         retention: RetentionPolicy {
             keep_generations: Some(keep),
             older_than_days: days,
         },
         gc_root_max_depth: depth,
-        journal_vacuum_size: journal_size,
+        journal_vacuum_size: trimmed.to_string(),
         tmp_min_age_days: tmp_days,
-    }
+    })
 }
 
 fn confirm_prompt<R: BufRead, W: Write>(
@@ -328,7 +338,7 @@ where
                 args.depth,
                 args.journal_size,
                 args.tmp_days,
-            );
+            )?;
             let runtime = build_runtime(ElevatorArg::Auto, args.json, policy)?;
             let ctx = runtime.scan_ctx;
             let engine = if args.all_modules {
@@ -360,7 +370,7 @@ where
                 args.depth,
                 args.journal_size,
                 args.tmp_days,
-            );
+            )?;
             let runtime = build_runtime(args.elevator, args.json, policy)?;
             let scan_ctx = runtime.scan_ctx;
             let engine = Engine::for_capabilities(&scan_ctx.capabilities);
@@ -374,6 +384,11 @@ where
                 let preview = engine.scan_all(&scan_ctx, filter)?;
                 let summary =
                     CleanupSelection::from_reports_with_selection(preview, &selection).summary();
+                if summary.selected_item_count == 0 {
+                    writeln!(stdout, "Nothing to clean.")
+                        .map_err(|e| CleanerError::io("stdout", e))?;
+                    return Ok(());
+                }
                 let privilege_backend = summary
                     .requires_root
                     .then(|| scan_ctx.runner.privilege_backend_label());
@@ -775,5 +790,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rejects_invalid_journal_size_and_skips_prompt_when_nothing_to_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(crate::core::command::MockCommandRunner::new());
+        let caps = crate::core::platform::HostCapabilities::linux(
+            crate::core::platform::LinuxDistro::Other,
+        );
+
+        let bad_cmd = Cli::try_parse_from([
+            "bit-janitor",
+            "scan",
+            "--journal-size",
+            "not-a-size",
+            "-m",
+            "dev_caches",
+        ])
+        .expect("parse")
+        .command
+        .unwrap();
+        let mut out = Vec::new();
+        let err = run_with(
+            bad_cmd,
+            |_, _, policy| {
+                Ok(test_runtime(
+                    runner.clone(),
+                    dir.path().to_path_buf(),
+                    caps.clone(),
+                    policy,
+                ))
+            },
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CleanerError::InvalidConfig(_)));
+
+        // Interactive clean on an empty home should print "Nothing to clean." and skip prompt.
+        let clean_cmd = Cli::try_parse_from(["bit-janitor", "clean", "-m", "dev_caches"])
+            .expect("parse clean")
+            .command
+            .unwrap();
+        let mut clean_out = Vec::new();
+        run_with(
+            clean_cmd,
+            |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
+            &mut io::Cursor::new(Vec::<u8>::new()),
+            &mut clean_out,
+        )
+        .expect("empty interactive clean");
+        let text = String::from_utf8(clean_out).expect("utf8");
+        assert!(text.contains("Nothing to clean."));
+        assert!(!text.contains("Proceed?"));
     }
 }

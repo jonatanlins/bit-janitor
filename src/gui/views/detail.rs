@@ -131,8 +131,10 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
                     .height(26)
                     .padding(0)
                     .style(theme::secondary_button);
-                if !busy {
+                if !busy && app.keep_generations > 1 {
                     minus_btn = minus_btn.on_press(Message::AdjustKeepGenerations(-1));
+                }
+                if !busy && app.keep_generations < 50 {
                     plus_btn = plus_btn.on_press(Message::AdjustKeepGenerations(1));
                 }
 
@@ -232,8 +234,10 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
                     .height(26)
                     .padding(0)
                     .style(theme::secondary_button);
-                if !busy {
+                if !busy && app.keep_generations > 1 {
                     minus_btn = minus_btn.on_press(Message::AdjustKeepGenerations(-1));
+                }
+                if !busy && app.keep_generations < 50 {
                     plus_btn = plus_btn.on_press(Message::AdjustKeepGenerations(1));
                 }
 

@@ -77,6 +77,11 @@ fn module_card<'a>(
     let mod_id_for_inspect = report.module_id.clone();
 
     let check_disabled = busy || !report.available || total_in_mod == 0;
+    let non_caution_count = report
+        .items
+        .iter()
+        .filter(|i| i.risk_level != RiskLevel::Caution)
+        .count();
     let check_icon: Element<'a, Message> = if category_checked {
         icons::icon(icons::CHECK, 12.0, theme::ON_PRIMARY)
     } else {
@@ -97,10 +102,15 @@ fn module_card<'a>(
         check_disabled,
     ));
     if !check_disabled {
-        toggle_btn = toggle_btn.on_press(Message::ToggleCategory(
-            mod_id_for_toggle,
-            !category_checked,
-        ));
+        if !category_checked && non_caution_count == 0 {
+            toggle_btn =
+                toggle_btn.on_press(Message::Navigate(NavPage::ModuleDetail(mod_id_for_toggle)));
+        } else {
+            toggle_btn = toggle_btn.on_press(Message::ToggleCategory(
+                mod_id_for_toggle,
+                !category_checked,
+            ));
+        }
     }
 
     let mut badges = row![risk_badge(report.risk_level)].spacing(6);
@@ -112,24 +122,26 @@ fn module_card<'a>(
         .align_y(Alignment::Center)
         .width(Fill);
 
-    let display_bytes = if selected_mod_bytes > 0 {
+    let display_bytes = if selected_in_mod > 0 {
         selected_mod_bytes
     } else {
         total_mod_bytes
     };
 
-    let gauge_ratio = if !report.available || total_mod_bytes == 0 || max_module_bytes == 0 {
+    let gauge_ratio = if !report.available || total_in_mod == 0 {
         0.0
+    } else if total_mod_bytes == 0 || max_module_bytes == 0 {
+        if mod_has_estimated { 0.12 } else { 0.0 }
     } else {
         (total_mod_bytes as f32 / max_module_bytes as f32).clamp(0.12, 1.0)
     };
 
-    let accent = if !report.available || total_mod_bytes == 0 {
+    let accent = if !report.available || total_in_mod == 0 {
         theme::ON_SURFACE_VARIANT
     } else {
         theme::risk_accent_color(report.risk_level)
     };
-    let track_color = if !report.available || total_mod_bytes == 0 {
+    let track_color = if !report.available || total_in_mod == 0 {
         theme::OUTLINE
     } else {
         theme::OUTLINE_VARIANT
@@ -150,6 +162,8 @@ fn module_card<'a>(
 
     let size_text = if !report.available {
         "N/A".to_string()
+    } else if display_bytes == 0 && mod_has_estimated && total_in_mod > 0 {
+        "Auto".to_string()
     } else if mod_has_estimated && display_bytes > 0 {
         format!("~{}", format_bytes(display_bytes))
     } else {
@@ -345,7 +359,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let hero_subtitle = if busy {
         app.status_message.clone()
     } else if app.selection.is_empty() {
-        "Inspecting active cleaner modules...".to_string()
+        "No scan results loaded. Click Smart Scan or Rescan to inspect.".to_string()
     } else {
         format!(
             "Selected: {selected_count} item(s){}",
@@ -423,48 +437,63 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     icons::WARNING,
                 )
             };
-            hero_section = hero_section.push(
-                container(
-                    row![
-                        icons::icon(svg_bytes, 16.0, fg),
-                        text(format!(
-                            "Last Clean: ~{} reclaimed ({} error(s))",
-                            format_bytes(clean_sum.bytes_reclaimed),
-                            clean_sum.errors
-                        ))
-                        .size(13)
+            let mut banner_row = row![
+                icons::icon(svg_bytes, 16.0, fg),
+                text(format!(
+                    "Last Clean: ~{} reclaimed ({} error(s))",
+                    format_bytes(clean_sum.bytes_reclaimed),
+                    clean_sum.errors
+                ))
+                .size(13)
+                .color(fg),
+                space::horizontal(),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if clean_sum.errors > 0 {
+                banner_row = banner_row.push(
+                    button(
+                        text("View Logs")
+                            .size(12)
+                            .font(theme::FONT_SANS_SEMIBOLD)
+                            .color(fg),
+                    )
+                    .padding([2, 6])
+                    .style(theme::link_text_button)
+                    .on_press(Message::Navigate(NavPage::ExecutionLogs)),
+                );
+            }
+            banner_row = banner_row.push(
+                button(
+                    text("Dismiss")
+                        .size(12)
+                        .font(theme::FONT_SANS_SEMIBOLD)
                         .color(fg),
-                        space::horizontal(),
-                        button(
-                            text("Dismiss")
-                                .size(12)
-                                .font(theme::FONT_SANS_SEMIBOLD)
-                                .color(fg)
-                        )
-                        .padding([2, 6])
-                        .style(theme::link_text_button)
-                        .on_press(Message::DismissBanner),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
                 )
-                .padding([8, 14])
-                .style(move |_| theme::banner_style(fg, bg, border)),
+                .padding([2, 6])
+                .style(theme::link_text_button)
+                .on_press(Message::DismissBanner),
+            );
+            hero_section = hero_section.push(
+                container(banner_row)
+                    .padding([8, 14])
+                    .style(move |_| theme::banner_style(fg, bg, border)),
             );
         }
     }
 
     let grid_section: Element<'_, Message> = if app.selection.is_empty() {
-        container(
-            text("Running smart scan to inspect system storage...")
-                .size(14)
-                .color(theme::ON_SURFACE_VARIANT),
-        )
-        .padding(24)
-        .width(Fill)
-        .align_x(Alignment::Center)
-        .style(theme::card_style)
-        .into()
+        let empty_msg = if app.phase == AppPhase::Scanning {
+            "Running smart scan to inspect system storage..."
+        } else {
+            "No scan results loaded. Click Rescan to inspect active cleaner modules."
+        };
+        container(text(empty_msg).size(14).color(theme::ON_SURFACE_VARIANT))
+            .padding(24)
+            .width(Fill)
+            .align_x(Alignment::Center)
+            .style(theme::card_style)
+            .into()
     } else {
         let max_module_bytes = app
             .selection
