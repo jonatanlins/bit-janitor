@@ -320,4 +320,4 @@ All changes must be made on a dedicated [Conventional Branch](https://convention
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) — GUI builds also bundle static IBM Plex Sans and IBM Plex Mono fonts under the [SIL Open Font License 1.1](./assets/fonts/OFL-IBM-Plex.txt).

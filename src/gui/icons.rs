@@ -85,3 +85,49 @@ pub fn icon<'a, Message: 'a>(
         .style(move |_theme, _status| svg::Style { color: Some(color) })
         .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Engine;
+
+    #[test]
+    fn all_ui_and_module_icons_are_valid_svg_documents() {
+        let ui_icons: &[(&str, &[u8])] = &[
+            ("BRAND_CLEAN", BRAND_CLEAN),
+            ("RADAR", RADAR),
+            ("TERMINAL", TERMINAL),
+            ("DONUT_LARGE", DONUT_LARGE),
+            ("SCHEDULE", SCHEDULE),
+            ("CHEVRON_RIGHT", CHEVRON_RIGHT),
+            ("ARROW_LEFT", ARROW_LEFT),
+            ("CHECK", CHECK),
+            ("VERIFIED_USER", VERIFIED_USER),
+            ("WARNING", WARNING),
+            ("ADMIN_SHIELD", ADMIN_SHIELD),
+            ("CHECK_CIRCLE", CHECK_CIRCLE),
+            ("EVENT_REPEAT", EVENT_REPEAT),
+            ("NOTIFICATIONS", NOTIFICATIONS),
+        ];
+
+        for (name, bytes) in ui_icons {
+            let text = std::str::from_utf8(bytes)
+                .unwrap_or_else(|e| panic!("UI icon {name} is not valid UTF-8: {e}"));
+            assert!(
+                text.starts_with("<svg ") && text.ends_with("</svg>"),
+                "UI icon {name} is not a well-formed SVG element"
+            );
+        }
+
+        for module in Engine::all_modules().modules() {
+            let bytes = module_icon(module.id());
+            let text = std::str::from_utf8(bytes)
+                .unwrap_or_else(|e| panic!("module icon {} is not valid UTF-8: {e}", module.id()));
+            assert!(
+                text.starts_with("<svg ") && text.ends_with("</svg>"),
+                "module icon {} is not a well-formed SVG element",
+                module.id()
+            );
+        }
+    }
+}

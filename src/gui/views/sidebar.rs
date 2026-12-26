@@ -18,14 +18,16 @@ fn nav_item<'a>(
         theme::ON_SURFACE_VARIANT
     };
 
-    let mut content = row![
+    let leading = row![
         icons::icon(svg_bytes, 18.0, icon_color),
         text(label).size(13).font(theme::FONT_SANS_SEMIBOLD),
-        space::horizontal(),
     ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .width(Fill);
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut content = row![leading, space::horizontal()]
+        .align_y(Alignment::Center)
+        .width(Fill);
 
     if let Some((badge_text, highlight)) = badge {
         let fg = if highlight {
@@ -34,7 +36,7 @@ fn nav_item<'a>(
             theme::ON_SURFACE_VARIANT
         };
         let pill = container(text(badge_text).size(11).font(theme::FONT_MONO).color(fg))
-            .padding([2, 7])
+            .padding([2, 6])
             .style(move |_| {
                 theme::pill_badge_style(fg, theme::SURFACE_CONTAINER, theme::OUTLINE_VARIANT)
             });
@@ -43,7 +45,7 @@ fn nav_item<'a>(
 
     button(content)
         .width(Fill)
-        .padding([9, 12])
+        .padding([9, 10])
         .style(theme::nav_button(active))
         .on_press(Message::Navigate(target))
         .into()
@@ -184,7 +186,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     container(content)
         .width(224)
         .height(Fill)
-        .padding(16)
+        .padding([16, 12])
         .style(theme::sidebar_style)
         .into()
 }

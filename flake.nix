@@ -121,7 +121,7 @@
             meta = with lib; {
               description = "Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS";
               homepage = "https://github.com/jonatanlins/bit-janitor";
-              license = licenses.mit;
+              license = [ licenses.mit licenses.ofl ];
               mainProgram = "bit-janitor";
               platforms = platforms.linux ++ platforms.darwin;
             };
