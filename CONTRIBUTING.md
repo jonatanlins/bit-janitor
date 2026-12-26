@@ -13,7 +13,7 @@ nix develop
 ## Project Structure & Guidelines
 
 - **Core Decoupling:** Keep `src/core/` free of `clap`, `iced`, and `tokio`. All external command execution must go through the `CommandRunner` trait (`src/core/command.rs`) so modules stay 100% unit- and integration-testable with `MockCommandRunner`.
-- **Safety First:** Never add direct filesystem deletion targeting `/nix/store`, `/nix/var/nix/profiles`, or `$HOME`. All GUI entrypoints must refuse to run as `root` and use native privilege escalation (Polkit `pkexec` on Linux, SecurityAgent `osascript` on macOS), and privileged operations must queue into `Engine::clean_all`'s single elevated batch (see ADR-0001 through ADR-0004).
+- **Safety First:** Never add direct filesystem deletion targeting `/nix/store`, `/nix/var/nix/profiles`, or `$HOME`. All GUI entrypoints must refuse to run as `root` and use native privilege escalation (Polkit `run0`/`pkexec` on Linux, SecurityAgent `osascript` on macOS), and privileged operations must queue into `Engine::clean_all`'s single elevated batch (see ADR-0001 through ADR-0005).
 - **English Only:** All code, comments, UI copy, CLI output, and documentation must be written in English.
 
 ## Verification Checklist

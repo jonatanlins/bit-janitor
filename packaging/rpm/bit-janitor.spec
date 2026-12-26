@@ -16,7 +16,11 @@ Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, openSUSE, and Linux
 
+%if %{with gui}
+License:        MIT AND OFL-1.1
+%else
 License:        MIT
+%endif
 URL:            https://github.com/jonatanlins/bit-janitor
 Source0:        %{url}/archive/refs/tags/v%{version}/bit-janitor-%{version}.tar.gz
 %if %{with vendor}
@@ -122,6 +126,9 @@ install -Dm644 assets/bit-janitor.svg %{buildroot}%{_datadir}/icons/hicolor/scal
 
 %files
 %license LICENSE
+%if %{with gui}
+%license assets/fonts/OFL-IBM-Plex.txt
+%endif
 %doc README.md
 %{_bindir}/bit-janitor
 %if %{with gui}
