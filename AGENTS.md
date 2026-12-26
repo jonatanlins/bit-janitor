@@ -4,9 +4,9 @@
 
 **BitJanitor (`bit-janitor`)** is an open-source (MIT) Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
 
-- **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md); cross-distro extensions in [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md); macOS support in [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md); capability-aware multi-OS registry and resilient batching in [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md)) with strict internal module boundaries:
+- **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md); cross-distro extensions in [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md); macOS support in [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md); capability-aware multi-OS registry and resilient batching in [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md); systemd `run0` and setuid `pkexec` validation in [ADR-0005](./docs/adr/0005-systemd-run0-privilege-escalation.md)) with strict internal module boundaries:
   - `src/core/` — Core cleaning engine (`HostCapabilities`, `CleanerModule`, `CommandRunner`, safety guards, 16 cleaner modules), decoupled from UI and CLI.
-  - `src/cli/` — `clap` CLI frontend (`modules`, `scan`, `clean`, `--elevator auto|pkexec|osascript|sudo`, `--include-*` opt-in flags) and JSON/human output formatters.
+  - `src/cli/` — `clap` CLI frontend (`modules`, `scan`, `clean`, `--elevator auto|run0|pkexec|osascript|sudo`, `--include-*` opt-in flags) and JSON/human output formatters.
   - `src/gui/` — Iced 0.14 GUI frontend gated behind the `gui` Cargo feature (`default = ["gui"]`).
   - `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
   - `tests/` — End-to-end integration tests using `tempfile` and `MockCommandRunner`.

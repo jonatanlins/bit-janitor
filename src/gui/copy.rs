@@ -5,7 +5,7 @@ use std::path::Path;
 /// Short GUI badge label for items requiring root privilege escalation.
 pub const fn privilege_badge(platform: HostPlatform) -> &'static str {
     match platform {
-        HostPlatform::Linux => "pkexec",
+        HostPlatform::Linux => "Polkit",
         HostPlatform::MacOs => "Admin",
     }
 }
@@ -13,7 +13,7 @@ pub const fn privilege_badge(platform: HostPlatform) -> &'static str {
 /// Overview summary suffix shown when selected items require elevation.
 pub const fn privilege_required_suffix(platform: HostPlatform) -> &'static str {
     match platform {
-        HostPlatform::Linux => " · pkexec required",
+        HostPlatform::Linux => " · Polkit auth required",
         HostPlatform::MacOs => " · admin authentication required",
     }
 }
@@ -22,7 +22,7 @@ pub const fn privilege_required_suffix(platform: HostPlatform) -> &'static str {
 pub const fn privilege_modal_notice(platform: HostPlatform) -> &'static str {
     match platform {
         HostPlatform::Linux => {
-            "Privilege Escalation: Root authentication via Polkit (pkexec) will be requested once for root-required actions."
+            "Privilege Escalation: Root authentication via Polkit will be requested once for root-required actions."
         }
         HostPlatform::MacOs => {
             "Privilege Escalation: macOS administrator authentication will be requested once for root-required actions."
@@ -33,7 +33,9 @@ pub const fn privilege_modal_notice(platform: HostPlatform) -> &'static str {
 /// Status banner shown while running a privileged clean from the GUI.
 pub const fn cleaning_prompt_status(platform: HostPlatform) -> &'static str {
     match platform {
-        HostPlatform::Linux => "Cleaning selected items (Polkit pkexec prompt may appear)...",
+        HostPlatform::Linux => {
+            "Cleaning selected items (Polkit authentication prompt may appear)..."
+        }
         HostPlatform::MacOs => "Cleaning selected items (macOS administrator prompt may appear)...",
     }
 }
@@ -42,7 +44,7 @@ pub const fn cleaning_prompt_status(platform: HostPlatform) -> &'static str {
 pub const fn root_gui_refusal_message(platform: HostPlatform) -> &'static str {
     match platform {
         HostPlatform::Linux => {
-            "Error: Refusing to launch the BitJanitor GUI as root. Run as your regular user; privileged actions use Polkit (pkexec) on demand."
+            "Error: Refusing to launch the BitJanitor GUI as root. Run as your regular user; privileged actions use Polkit on demand."
         }
         HostPlatform::MacOs => {
             "Error: Refusing to launch the BitJanitor GUI as root. Run as your regular user; privileged actions request macOS administrator authorization on demand."

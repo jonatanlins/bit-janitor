@@ -1,11 +1,13 @@
 use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
-pub use crate::core::privilege::{EffectiveEscalator, PrivilegeEscalator, PrivilegedTaskOutcome};
+pub use crate::core::privilege::{
+    EffectiveEscalator, PkexecStatus, PrivilegeEscalator, PrivilegedTaskOutcome,
+};
 use crate::core::privilege::{
     EscalationEnvironment, build_osascript_resilient_script,
     build_resilient_privileged_batch_script, classify_osascript_failure, classify_pkexec_failure,
-    generate_batch_nonce, parse_resilient_privileged_batch_output, resolve_effective_escalator,
-    shell_quote,
+    classify_run0_failure, generate_batch_nonce, parse_resilient_privileged_batch_output,
+    resolve_effective_escalator, shell_quote,
 };
 use crate::core::sys::{is_running_as_root, stdin_is_tty};
 use crate::core::types::PrivilegedTask;
@@ -14,12 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -164,7 +164,7 @@ impl Default for SystemCommandRunner {
 }
 
 impl SystemCommandRunner {
-    /// Creates a [`SystemCommandRunner`] configured for GUI privilege escalation (`pkexec` on Linux, `osascript` on macOS).
+    /// Creates a [`SystemCommandRunner`] configured for GUI privilege escalation (Polkit `run0`/`pkexec` on Linux, `osascript` on macOS).
     pub fn new() -> Self {
         Self {
             escalator: PrivilegeEscalator::platform_gui(),
@@ -229,7 +229,8 @@ impl SystemCommandRunner {
             policy: self.escalator,
             is_root: is_running_as_root(),
             has_graphical_session: Self::has_graphical_display(),
-            has_pkexec: self.command_exists("pkexec"),
+            has_run0: self.has_usable_run0(),
+            pkexec_status: Self::resolve_pkexec_binary().0,
             has_osascript: self.has_osascript(),
             has_sudo: self.command_exists("sudo"),
         };
@@ -240,6 +241,53 @@ impl SystemCommandRunner {
         fs::metadata(path)
             .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
             .unwrap_or(false)
+    }
+
+    fn is_setuid_root_executable(path: &Path) -> bool {
+        fs::metadata(path)
+            .map(|m| {
+                m.is_file()
+                    && (m.permissions().mode() & 0o111 != 0)
+                    && m.uid() == 0
+                    && (m.permissions().mode() & 0o4000 != 0)
+            })
+            .unwrap_or(false)
+    }
+
+    fn resolve_pkexec_in_dirs<I: IntoIterator<Item = PathBuf>>(
+        dirs: I,
+        is_root: bool,
+    ) -> (PkexecStatus, Option<PathBuf>) {
+        let mut first_exec: Option<PathBuf> = None;
+        for dir in dirs {
+            let candidate = dir.join("pkexec");
+            if Self::is_setuid_root_executable(&candidate) {
+                return (PkexecStatus::Usable, Some(candidate));
+            }
+            if first_exec.is_none() && Self::is_executable_file(&candidate) {
+                first_exec = Some(candidate);
+            }
+        }
+        if first_exec.is_some() {
+            if is_root {
+                (PkexecStatus::Usable, first_exec)
+            } else {
+                (PkexecStatus::NotSetuidRoot, None)
+            }
+        } else {
+            (PkexecStatus::Missing, None)
+        }
+    }
+
+    fn resolve_pkexec_binary() -> (PkexecStatus, Option<PathBuf>) {
+        let dirs: Vec<PathBuf> = env::var_os("PATH")
+            .map(|p| env::split_paths(&p).collect())
+            .unwrap_or_default();
+        Self::resolve_pkexec_in_dirs(dirs, is_running_as_root())
+    }
+
+    fn has_usable_run0(&self) -> bool {
+        self.command_exists("run0") && Path::new("/run/systemd/system").is_dir()
     }
 
     fn run_sudo_batch(&self, script: &str) -> Result<CommandOutput> {
@@ -453,9 +501,29 @@ impl CommandRunner for SystemCommandRunner {
                 let script = build_resilient_privileged_batch_script(tasks, &nonce);
                 self.run("sh", &["-u", "-c", &script])?
             }
+            EffectiveEscalator::Run0 => {
+                let script = build_resilient_privileged_batch_script(tasks, &nonce);
+                self.run(
+                    "run0",
+                    &[
+                        "--background=",
+                        "--description=BitJanitor cleanup",
+                        "--",
+                        "sh",
+                        "-u",
+                        "-c",
+                        &script,
+                    ],
+                )
+                .map_err(classify_run0_failure)?
+            }
             EffectiveEscalator::Pkexec => {
                 let script = build_resilient_privileged_batch_script(tasks, &nonce);
-                self.run("pkexec", &["sh", "-u", "-c", &script])
+                let pkexec_bin = Self::resolve_pkexec_binary()
+                    .1
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "pkexec".to_string());
+                self.run(&pkexec_bin, &["sh", "-u", "-c", &script])
                     .map_err(classify_pkexec_failure)?
             }
             EffectiveEscalator::Osascript => {
@@ -508,15 +576,18 @@ impl CommandRunner for SystemCommandRunner {
     fn privilege_backend_label(&self) -> &'static str {
         match self.effective_escalator() {
             Ok(EffectiveEscalator::DirectRoot) => "root",
+            Ok(EffectiveEscalator::Run0) => "run0",
             Ok(EffectiveEscalator::Pkexec) => "pkexec",
             Ok(EffectiveEscalator::Osascript) => "osascript",
             Ok(EffectiveEscalator::Sudo) => "sudo",
             Err(_) => match self.escalator {
+                PrivilegeEscalator::Polkit => "Polkit",
+                PrivilegeEscalator::Run0 => "run0",
                 PrivilegeEscalator::Pkexec => "pkexec",
                 PrivilegeEscalator::Osascript => "osascript",
                 PrivilegeEscalator::Sudo => "sudo",
                 PrivilegeEscalator::Auto => match HostPlatform::current() {
-                    HostPlatform::Linux => "pkexec/sudo",
+                    HostPlatform::Linux => "run0/pkexec/sudo",
                     HostPlatform::MacOs => "sudo/osascript",
                 },
             },
@@ -825,6 +896,31 @@ mod tests {
         assert!(
             matches!(res, Err(CleanerError::Cancelled)),
             "expected Cancelled before spawn, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_pkexec_in_dirs_distinguishes_missing_and_non_setuid_binaries() {
+        let empty = tempfile::tempdir().expect("empty tempdir");
+        assert_eq!(
+            SystemCommandRunner::resolve_pkexec_in_dirs([empty.path().to_path_buf()], false),
+            (PkexecStatus::Missing, None)
+        );
+
+        let bin_dir = tempfile::tempdir().expect("bin tempdir");
+        let fake_pkexec = bin_dir.path().join("pkexec");
+        fs::write(&fake_pkexec, "#!/bin/sh\n").expect("write fake pkexec");
+        let mut perms = fs::metadata(&fake_pkexec).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_pkexec, perms).expect("chmod 0755");
+
+        assert_eq!(
+            SystemCommandRunner::resolve_pkexec_in_dirs([bin_dir.path().to_path_buf()], false),
+            (PkexecStatus::NotSetuidRoot, None)
+        );
+        assert_eq!(
+            SystemCommandRunner::resolve_pkexec_in_dirs([bin_dir.path().to_path_buf()], true),
+            (PkexecStatus::Usable, Some(fake_pkexec))
         );
     }
 }

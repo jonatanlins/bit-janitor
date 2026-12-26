@@ -36,10 +36,10 @@
 
 - **Never runs the GUI as `root`:** `bit-janitor` explicitly refuses to start the Iced interface under UID `0`.
 - **Hard Path Guards:** Refuses direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, package/system databases (`/var/lib/rpm`, `/var/lib/dnf`, `/var/lib/pacman`, `/var/cache/pacman/pkg`, `/var/lib/flatpak`), SIP-protected `/System/Library` and `/System/Applications`, system roots (`/`, `/root`, `/etc`, `/var/cache`, `/var/cache/dnf`, `/var/cache/libdnf5`, `/var/cache/zypp`, `/var/lib/systemd`, `/tmp`, `/System`, `/Library`, `/Applications`, `/Users`, `/Volumes`, `/private/*`, ...), `$HOME` itself, and protected user folders (`~/Library`, `~/Library/Caches`, `~/Library/Logs`, `~/Library/Developer`, `~/Library/Developer/Xcode`, `~/Documents`, `~/Desktop`, `~/Downloads`, etc.) with case-insensitive checks on macOS APFS. Store/DB/snapshot reclamation always delegates to official platform tools.
-- **Single-Prompt, Task-Resilient Privilege Escalation:** Root-required actions across all selected modules execute inside at most **one** elevated invocation per clean run (`pkexec` / `osascript` / `sudo` / direct `sh`). Independent privileged tasks are nonce-delimited so a failure in one package manager never aborts unrelated tasks or masks already-cleaned modules.
-  - **Linux GUI:** Uses Polkit (`pkexec`) and provides actionable diagnostics if `pkexec` or a Polkit authentication agent is missing.
+- **Single-Prompt, Task-Resilient Privilege Escalation:** Root-required actions across all selected modules execute inside at most **one** elevated invocation per clean run (`run0` / `pkexec` / `osascript` / `sudo` / direct `sh`). Independent privileged tasks are nonce-delimited so a failure in one package manager never aborts unrelated tasks or masks already-cleaned modules.
+  - **Linux GUI:** Uses Polkit (preferring SUID-free systemd `run0` when systemd is running, otherwise setuid-root `pkexec`) and provides actionable diagnostics if `run0`/setuid `pkexec` or a Polkit authentication agent is missing.
   - **macOS GUI:** Uses a single native macOS SecurityAgent prompt (`osascript ... with administrator privileges`, supporting Touch ID and password) with strict POSIX + AppleScript quoting and root-owned Nix `PATH` hygiene.
-  - **CLI:** Supports `--elevator <auto|pkexec|osascript|sudo>` (default `auto`: runs directly when already `root`; uses `pkexec` in graphical Linux sessions when available, or `sudo` on macOS, headless/SSH sessions, and when `pkexec` is absent).
+  - **CLI:** Supports `--elevator <auto|run0|pkexec|osascript|sudo>` (default `auto`: runs directly when already `root`; in graphical Linux sessions prefers `run0`, then setuid-root `pkexec`, then `sudo`; on headless Linux sessions prefers `sudo`, then `run0`, then setuid-root `pkexec`; on macOS prefers `sudo`, falling back to `osascript`).
 - **Dry-Run Support:** The CLI (`bit-janitor clean --dry-run`) inspects and reports planned actions without mutating disk state or escalating privileges.
 - **APFS Disk Reporting Note (macOS):** Disk usage queries `/System/Volumes/Data` via 64-bit `statfs(2)` and reports conservative non-purgeable free space (matching `df`), rather than counting volatile purgeable Time Machine snapshots/caches as available free space.
 
@@ -86,7 +86,7 @@ nix run github:jonatanlins/bit-janitor#cli -- scan
 }
 ```
 
-For GUI installs (`headless = false`), the module also sets `security.polkit.enable = lib.mkDefault true;` so `pkexec` elevation works out of the box.
+For GUI installs (`headless = false`), the module also sets `security.polkit.enable = lib.mkDefault true;` so SUID-free systemd `run0` Polkit elevation works out of the box (without requiring `security.polkit.enablePkexecWrapper = true`).
 
 #### Option 2: `nix-darwin` Module (macOS Apple Silicon & Intel)
 
@@ -263,7 +263,7 @@ install -Dm644 assets/bit-janitor.svg ~/.local/share/icons/hicolor/scalable/apps
 cargo build --release --locked --no-default-features
 ```
 
-> **Tiling WMs (Hyprland, Sway, i3):** Graphical `pkexec` prompts require a running Polkit authentication agent (e.g., `hyprpolkitagent`, `polkit-gnome`, `lxpolkit`). If no agent is running, use the CLI with `bit-janitor clean --elevator sudo`.
+> **Tiling WMs (Hyprland, Sway, i3):** Graphical Polkit prompts (`run0` / `pkexec`) require a running Polkit authentication agent (e.g., `polkit-kde-authentication-agent-1`, `hyprpolkitagent`, `polkit-gnome`, `lxpolkit`). If no agent is running, use the CLI with `bit-janitor clean --elevator sudo`.
 
 ## CLI Usage
 
@@ -284,7 +284,8 @@ bit-janitor clean -m dev_caches -m trash --yes
 
 # Choose privilege escalation backend explicitly (default: auto)
 bit-janitor clean --elevator sudo
-bit-janitor clean --elevator pkexec      # Linux desktop
+bit-janitor clean --elevator run0        # Linux systemd + Polkit (SUID-free)
+bit-janitor clean --elevator pkexec      # Linux desktop (requires setuid pkexec)
 bit-janitor clean --elevator osascript   # macOS SecurityAgent prompt
 
 # Explicit opt-in flags for higher-impact cleanup targets
@@ -296,7 +297,7 @@ bit-janitor clean --include-xcode-archives --include-apfs-snapshots  # macOS
 
 ## Architecture
 
-See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-initial-architecture.md), [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md), and [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md):
+See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-initial-architecture.md), [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md), [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md), and [ADR-0005](./docs/adr/0005-systemd-run0-privilege-escalation.md):
 
 - `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform.rs`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
 - `src/cli/` (`bit_janitor::cli`) — `clap` CLI (`modules`, `scan`, `clean`) and human/JSON formatters.
