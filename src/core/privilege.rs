@@ -90,213 +90,208 @@ pub struct EscalationEnvironment {
     pub has_sudo: bool,
 }
 
+fn escalation_error(backend: &str, reason: impl Into<String>, hint: Option<&str>) -> CleanerError {
+    CleanerError::PrivilegeEscalationFailed {
+        backend: backend.to_string(),
+        reason: reason.into(),
+        hint: hint.map(str::to_string),
+    }
+}
+
+const MACOS_ELEVATOR_HINT: &str = "Use `--elevator sudo` in a terminal or `--elevator osascript` for a graphical macOS administrator prompt.";
+
+fn resolve_polkit(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    if env.platform == HostPlatform::MacOs {
+        return Err(escalation_error(
+            "polkit",
+            "Polkit (run0/pkexec) is only available on Linux",
+            Some(MACOS_ELEVATOR_HINT),
+        ));
+    }
+    if env.has_run0 {
+        return Ok(EffectiveEscalator::Run0);
+    }
+    match env.pkexec_status {
+        PkexecStatus::Usable => Ok(EffectiveEscalator::Pkexec),
+        PkexecStatus::NotSetuidRoot => Err(escalation_error(
+            "polkit",
+            "`run0` is unavailable and `pkexec` is not setuid root (`pkexec must be setuid root`)",
+            Some(
+                "On NixOS, use systemd `run0` (enabled with `security.polkit.enable = true`) or set `security.polkit.enablePkexecWrapper = true`. On other distros, install systemd >= 256 (`run0`) or setuid `polkit`, or run from a terminal with `bit-janitor clean --elevator sudo`.",
+            ),
+        )),
+        PkexecStatus::Missing => Err(escalation_error(
+            "polkit",
+            "neither `run0` (systemd) nor setuid `pkexec` (Polkit) is available",
+            Some(
+                "Install systemd >= 256 (`run0`) or `polkit` (`pkexec`), or run from a terminal with `bit-janitor clean --elevator sudo`.",
+            ),
+        )),
+    }
+}
+
+fn resolve_run0(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    if env.platform == HostPlatform::MacOs {
+        return Err(escalation_error(
+            "run0",
+            "run0 (systemd/Polkit) is only available on Linux",
+            Some(MACOS_ELEVATOR_HINT),
+        ));
+    }
+    if env.has_run0 {
+        return Ok(EffectiveEscalator::Run0);
+    }
+    Err(escalation_error(
+        "run0",
+        "`run0` is not available or systemd is not running as PID 1",
+        Some(
+            "Ensure systemd >= 256 is running with `run0`, or run with `--elevator pkexec` or `--elevator sudo`.",
+        ),
+    ))
+}
+
+fn resolve_pkexec(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    if env.platform == HostPlatform::MacOs {
+        return Err(escalation_error(
+            "pkexec",
+            "pkexec (Polkit) is only available on Linux",
+            Some(MACOS_ELEVATOR_HINT),
+        ));
+    }
+    match env.pkexec_status {
+        PkexecStatus::Usable => Ok(EffectiveEscalator::Pkexec),
+        PkexecStatus::NotSetuidRoot => Err(escalation_error(
+            "pkexec",
+            "pkexec is installed without the setuid root bit (`pkexec must be setuid root`)",
+            Some(
+                "On NixOS, set `security.polkit.enablePkexecWrapper = true`, or use `--elevator run0` / `bit-janitor clean --elevator sudo`.",
+            ),
+        )),
+        PkexecStatus::Missing => Err(escalation_error(
+            "pkexec",
+            "pkexec is not installed",
+            Some(
+                "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), use `--elevator run0`, or run from a terminal with `bit-janitor clean --elevator sudo`.",
+            ),
+        )),
+    }
+}
+
+fn resolve_osascript(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    if env.platform != HostPlatform::MacOs {
+        return Err(escalation_error(
+            "osascript",
+            "osascript administrator prompts are only available on macOS",
+            Some(
+                "Use `--elevator run0` or `--elevator pkexec` in a Linux desktop session, or `--elevator sudo` in a terminal.",
+            ),
+        ));
+    }
+    if env.has_osascript {
+        return Ok(EffectiveEscalator::Osascript);
+    }
+    Err(escalation_error(
+        "osascript",
+        "osascript is not available",
+        Some("Run from a terminal with `bit-janitor clean --elevator sudo`."),
+    ))
+}
+
+fn resolve_sudo(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    if env.is_root {
+        return Ok(EffectiveEscalator::DirectRoot);
+    }
+    if env.has_sudo {
+        return Ok(EffectiveEscalator::Sudo);
+    }
+    let hint = match env.platform {
+        HostPlatform::Linux => {
+            "Install `sudo` or run with `--elevator run0` / `--elevator pkexec` in a desktop session with Polkit."
+        }
+        HostPlatform::MacOs => {
+            "Ensure `sudo` is installed or run with `--elevator osascript` for a graphical administrator prompt."
+        }
+    };
+    Err(escalation_error(
+        "sudo",
+        "sudo is not installed",
+        Some(hint),
+    ))
+}
+
+fn resolve_auto_linux(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    let candidates = if env.has_graphical_session {
+        [
+            (env.has_run0, EffectiveEscalator::Run0),
+            (
+                env.pkexec_status == PkexecStatus::Usable,
+                EffectiveEscalator::Pkexec,
+            ),
+            (env.has_sudo, EffectiveEscalator::Sudo),
+        ]
+    } else {
+        [
+            (env.has_sudo, EffectiveEscalator::Sudo),
+            (env.has_run0, EffectiveEscalator::Run0),
+            (
+                env.pkexec_status == PkexecStatus::Usable,
+                EffectiveEscalator::Pkexec,
+            ),
+        ]
+    };
+
+    if let Some((_, chosen)) = candidates.into_iter().find(|(available, _)| *available) {
+        return Ok(chosen);
+    }
+
+    if env.pkexec_status == PkexecStatus::NotSetuidRoot {
+        return Err(escalation_error(
+            "auto",
+            "`run0` and `sudo` are unavailable, and `pkexec` is not setuid root (`pkexec must be setuid root`)",
+            Some(
+                "On NixOS, enable systemd `run0` (`security.polkit.enable = true`) or set `security.polkit.enablePkexecWrapper = true`, or install `sudo`.",
+            ),
+        ));
+    }
+
+    Err(escalation_error(
+        "auto",
+        "neither `run0`, `pkexec`, nor `sudo` is installed",
+        Some(
+            "Install systemd >= 256 (`run0`), `polkit` (`pkexec`), or `sudo`, or run the CLI as root for privileged system actions.",
+        ),
+    ))
+}
+
+fn resolve_auto_macos(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    if env.has_sudo {
+        return Ok(EffectiveEscalator::Sudo);
+    }
+    if env.has_osascript {
+        return Ok(EffectiveEscalator::Osascript);
+    }
+    Err(escalation_error(
+        "auto",
+        "neither `sudo` nor `osascript` is available",
+        Some("Run the CLI via `sudo` or as root for privileged system actions."),
+    ))
+}
+
 /// Determines which privilege escalation backend should execute a privileged batch.
 pub fn resolve_effective_escalator(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
     match env.policy {
-        PrivilegeEscalator::Polkit => {
-            if env.platform == HostPlatform::MacOs {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "polkit".to_string(),
-                    reason: "Polkit (run0/pkexec) is only available on Linux".to_string(),
-                    hint: Some(
-                        "Use `--elevator sudo` in a terminal or `--elevator osascript` for a graphical macOS administrator prompt."
-                            .to_string(),
-                    ),
-                })
-            } else if env.has_run0 {
-                Ok(EffectiveEscalator::Run0)
-            } else if env.pkexec_status == PkexecStatus::Usable {
-                Ok(EffectiveEscalator::Pkexec)
-            } else if env.pkexec_status == PkexecStatus::NotSetuidRoot {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "polkit".to_string(),
-                    reason: "`run0` is unavailable and `pkexec` is not setuid root (`pkexec must be setuid root`)"
-                        .to_string(),
-                    hint: Some(
-                        "On NixOS, use systemd `run0` (enabled with `security.polkit.enable = true`) or set `security.polkit.enablePkexecWrapper = true`. On other distros, install systemd >= 256 (`run0`) or setuid `polkit`, or run from a terminal with `bit-janitor clean --elevator sudo`."
-                            .to_string(),
-                    ),
-                })
-            } else {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "polkit".to_string(),
-                    reason: "neither `run0` (systemd) nor setuid `pkexec` (Polkit) is available"
-                        .to_string(),
-                    hint: Some(
-                        "Install systemd >= 256 (`run0`) or `polkit` (`pkexec`), or run from a terminal with `bit-janitor clean --elevator sudo`."
-                            .to_string(),
-                    ),
-                })
-            }
-        }
-        PrivilegeEscalator::Run0 => {
-            if env.platform == HostPlatform::MacOs {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "run0".to_string(),
-                    reason: "run0 (systemd/Polkit) is only available on Linux".to_string(),
-                    hint: Some(
-                        "Use `--elevator sudo` in a terminal or `--elevator osascript` for a graphical macOS administrator prompt."
-                            .to_string(),
-                    ),
-                })
-            } else if env.has_run0 {
-                Ok(EffectiveEscalator::Run0)
-            } else {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "run0".to_string(),
-                    reason: "`run0` is not available or systemd is not running as PID 1"
-                        .to_string(),
-                    hint: Some(
-                        "Ensure systemd >= 256 is running with `run0`, or run with `--elevator pkexec` or `--elevator sudo`."
-                            .to_string(),
-                    ),
-                })
-            }
-        }
-        PrivilegeEscalator::Pkexec => {
-            if env.platform == HostPlatform::MacOs {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "pkexec".to_string(),
-                    reason: "pkexec (Polkit) is only available on Linux".to_string(),
-                    hint: Some(
-                        "Use `--elevator sudo` in a terminal or `--elevator osascript` for a graphical macOS administrator prompt."
-                            .to_string(),
-                    ),
-                })
-            } else {
-                match env.pkexec_status {
-                    PkexecStatus::Usable => Ok(EffectiveEscalator::Pkexec),
-                    PkexecStatus::NotSetuidRoot => Err(CleanerError::PrivilegeEscalationFailed {
-                        backend: "pkexec".to_string(),
-                        reason:
-                            "pkexec is installed without the setuid root bit (`pkexec must be setuid root`)"
-                                .to_string(),
-                        hint: Some(
-                            "On NixOS, set `security.polkit.enablePkexecWrapper = true`, or use `--elevator run0` / `bit-janitor clean --elevator sudo`."
-                                .to_string(),
-                        ),
-                    }),
-                    PkexecStatus::Missing => Err(CleanerError::PrivilegeEscalationFailed {
-                        backend: "pkexec".to_string(),
-                        reason: "pkexec is not installed".to_string(),
-                        hint: Some(
-                            "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), use `--elevator run0`, or run from a terminal with `bit-janitor clean --elevator sudo`."
-                                .to_string(),
-                        ),
-                    }),
-                }
-            }
-        }
-        PrivilegeEscalator::Osascript => {
-            if env.platform != HostPlatform::MacOs {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "osascript".to_string(),
-                    reason: "osascript administrator prompts are only available on macOS"
-                        .to_string(),
-                    hint: Some(
-                        "Use `--elevator run0` or `--elevator pkexec` in a Linux desktop session, or `--elevator sudo` in a terminal."
-                            .to_string(),
-                    ),
-                })
-            } else if env.has_osascript {
-                Ok(EffectiveEscalator::Osascript)
-            } else {
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "osascript".to_string(),
-                    reason: "osascript is not available".to_string(),
-                    hint: Some(
-                        "Run from a terminal with `bit-janitor clean --elevator sudo`.".to_string(),
-                    ),
-                })
-            }
-        }
-        PrivilegeEscalator::Sudo => {
-            if env.is_root {
-                Ok(EffectiveEscalator::DirectRoot)
-            } else if env.has_sudo {
-                Ok(EffectiveEscalator::Sudo)
-            } else {
-                let hint = match env.platform {
-                    HostPlatform::Linux => {
-                        "Install `sudo` or run with `--elevator run0` / `--elevator pkexec` in a desktop session with Polkit."
-                    }
-                    HostPlatform::MacOs => {
-                        "Ensure `sudo` is installed or run with `--elevator osascript` for a graphical administrator prompt."
-                    }
-                };
-                Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "sudo".to_string(),
-                    reason: "sudo is not installed".to_string(),
-                    hint: Some(hint.to_string()),
-                })
-            }
-        }
+        PrivilegeEscalator::Polkit => resolve_polkit(env),
+        PrivilegeEscalator::Run0 => resolve_run0(env),
+        PrivilegeEscalator::Pkexec => resolve_pkexec(env),
+        PrivilegeEscalator::Osascript => resolve_osascript(env),
+        PrivilegeEscalator::Sudo => resolve_sudo(env),
         PrivilegeEscalator::Auto => {
             if env.is_root {
                 return Ok(EffectiveEscalator::DirectRoot);
             }
             match env.platform {
-                HostPlatform::Linux => {
-                    if env.has_graphical_session {
-                        if env.has_run0 {
-                            return Ok(EffectiveEscalator::Run0);
-                        }
-                        if env.pkexec_status == PkexecStatus::Usable {
-                            return Ok(EffectiveEscalator::Pkexec);
-                        }
-                        if env.has_sudo {
-                            return Ok(EffectiveEscalator::Sudo);
-                        }
-                    } else {
-                        if env.has_sudo {
-                            return Ok(EffectiveEscalator::Sudo);
-                        }
-                        if env.has_run0 {
-                            return Ok(EffectiveEscalator::Run0);
-                        }
-                        if env.pkexec_status == PkexecStatus::Usable {
-                            return Ok(EffectiveEscalator::Pkexec);
-                        }
-                    }
-
-                    if env.pkexec_status == PkexecStatus::NotSetuidRoot {
-                        Err(CleanerError::PrivilegeEscalationFailed {
-                            backend: "auto".to_string(),
-                            reason:
-                                "`run0` and `sudo` are unavailable, and `pkexec` is not setuid root (`pkexec must be setuid root`)"
-                                    .to_string(),
-                            hint: Some(
-                                "On NixOS, enable systemd `run0` (`security.polkit.enable = true`) or set `security.polkit.enablePkexecWrapper = true`, or install `sudo`."
-                                    .to_string(),
-                            ),
-                        })
-                    } else {
-                        Err(CleanerError::PrivilegeEscalationFailed {
-                            backend: "auto".to_string(),
-                            reason: "neither `run0`, `pkexec`, nor `sudo` is installed".to_string(),
-                            hint: Some(
-                                "Install systemd >= 256 (`run0`), `polkit` (`pkexec`), or `sudo`, or run the CLI as root for privileged system actions."
-                                    .to_string(),
-                            ),
-                        })
-                    }
-                }
-                HostPlatform::MacOs => {
-                    if env.has_sudo {
-                        Ok(EffectiveEscalator::Sudo)
-                    } else if env.has_osascript {
-                        Ok(EffectiveEscalator::Osascript)
-                    } else {
-                        Err(CleanerError::PrivilegeEscalationFailed {
-                            backend: "auto".to_string(),
-                            reason: "neither `sudo` nor `osascript` is available".to_string(),
-                            hint: Some(
-                                "Run the CLI via `sudo` or as root for privileged system actions."
-                                    .to_string(),
-                            ),
-                        })
-                    }
-                }
+                HostPlatform::Linux => resolve_auto_linux(env),
+                HostPlatform::MacOs => resolve_auto_macos(env),
             }
         }
     }
@@ -306,126 +301,182 @@ fn is_program_name(program: &str, expected: &str) -> bool {
     program == expected || Path::new(program).file_name().and_then(|s| s.to_str()) == Some(expected)
 }
 
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn classify_pkexec_failed(err: CleanerError, status: Option<i32>, stderr: &str) -> CleanerError {
+    let lower = stderr.to_ascii_lowercase();
+    if contains_any(&lower, &["setuid root", "must be setuid"]) {
+        return escalation_error(
+            "pkexec",
+            "pkexec must be setuid root",
+            Some(
+                "On NixOS, set `security.polkit.enablePkexecWrapper = true`, or use `--elevator run0` / `bit-janitor clean --elevator sudo`.",
+            ),
+        );
+    }
+    if status == Some(126) || lower.contains("dismissed") {
+        return escalation_error("pkexec", "authentication was cancelled by the user", None);
+    }
+    let polkit_agent_err = status == Some(127)
+        || contains_any(
+            &lower,
+            &[
+                "no authentication agent",
+                "not authorized",
+                "error executing command as another user",
+                "polkit",
+            ],
+        );
+    if polkit_agent_err {
+        return escalation_error(
+            "pkexec",
+            "Polkit authentication failed or no Polkit authentication agent is running",
+            Some(
+                "On tiling WMs (Hyprland, Sway, i3), start a Polkit agent (e.g. hyprpolkitagent, polkit-gnome, lxpolkit), or run from a terminal with `bit-janitor clean --elevator sudo`.",
+            ),
+        );
+    }
+    err
+}
+
 /// Converts Polkit / `pkexec` elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
 pub fn classify_pkexec_failure(err: CleanerError) -> CleanerError {
-    match err {
-        CleanerError::CommandNotFound { ref program } if is_program_name(program, "pkexec") => {
-            CleanerError::PrivilegeEscalationFailed {
-                backend: "pkexec".to_string(),
-                reason: "pkexec is not installed".to_string(),
-                hint: Some(
-                    "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), use `--elevator run0`, or run from a terminal with `bit-janitor clean --elevator sudo`."
-                        .to_string(),
+    match &err {
+        CleanerError::CommandNotFound { program } if is_program_name(program, "pkexec") => {
+            escalation_error(
+                "pkexec",
+                "pkexec is not installed",
+                Some(
+                    "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), use `--elevator run0`, or run from a terminal with `bit-janitor clean --elevator sudo`.",
                 ),
-            }
+            )
         }
         CleanerError::CommandFailed {
-            ref program,
+            program,
             status,
-            ref stderr,
+            stderr,
             ..
         } if is_program_name(program, "pkexec") => {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("setuid root") || lower.contains("must be setuid") {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "pkexec".to_string(),
-                    reason: "pkexec must be setuid root".to_string(),
-                    hint: Some(
-                        "On NixOS, set `security.polkit.enablePkexecWrapper = true`, or use `--elevator run0` / `bit-janitor clean --elevator sudo`."
-                            .to_string(),
-                    ),
-                }
-            } else if status == Some(126) || lower.contains("dismissed") {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "pkexec".to_string(),
-                    reason: "authentication was cancelled by the user".to_string(),
-                    hint: None,
-                }
-            } else if status == Some(127)
-                || lower.contains("no authentication agent")
-                || lower.contains("not authorized")
-                || lower.contains("error executing command as another user")
-                || lower.contains("polkit")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "pkexec".to_string(),
-                    reason:
-                        "Polkit authentication failed or no Polkit authentication agent is running"
-                            .to_string(),
-                    hint: Some(
-                        "On tiling WMs (Hyprland, Sway, i3), start a Polkit agent (e.g. hyprpolkitagent, polkit-gnome, lxpolkit), or run from a terminal with `bit-janitor clean --elevator sudo`."
-                            .to_string(),
-                    ),
-                }
-            } else {
-                err
-            }
+            let status = *status;
+            let stderr = stderr.clone();
+            classify_pkexec_failed(err, status, &stderr)
         }
-        other => other,
+        _ => err,
     }
+}
+
+fn classify_run0_failed(err: CleanerError, stderr: &str) -> CleanerError {
+    let lower = stderr.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "dismissed",
+            "authentication cancelled",
+            "authentication canceled",
+            "cancelled by user",
+            "canceled by user",
+        ],
+    ) {
+        return escalation_error("run0", "authentication was cancelled by the user", None);
+    }
+    if contains_any(
+        &lower,
+        &[
+            "interactive authentication",
+            "access denied",
+            "authentication failed",
+            "not authorized",
+            "authorization",
+            "polkit",
+            "no authentication agent",
+            "operation not permitted",
+            "failed to connect to bus",
+            "system has not been booted with systemd",
+            "failed to start transient service unit",
+        ],
+    ) {
+        let reason = if stderr.trim().is_empty() {
+            "Polkit authentication failed or systemd session bus is unavailable".to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return escalation_error(
+            "run0",
+            reason,
+            Some(
+                "Ensure Polkit (`security.polkit.enable = true` on NixOS) and a Polkit authentication agent (e.g. polkit-kde-authentication-agent-1, hyprpolkitagent, polkit-gnome) are running, or run from a terminal with `bit-janitor clean --elevator sudo`.",
+            ),
+        );
+    }
+    err
 }
 
 /// Converts systemd `run0` (Polkit) elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
 pub fn classify_run0_failure(err: CleanerError) -> CleanerError {
-    match err {
-        CleanerError::CommandNotFound { ref program } if is_program_name(program, "run0") => {
-            CleanerError::PrivilegeEscalationFailed {
-                backend: "run0".to_string(),
-                reason: "run0 is not installed".to_string(),
-                hint: Some(
-                    "Install systemd >= 256 (`run0`), or run with `--elevator pkexec` or `--elevator sudo`."
-                        .to_string(),
+    match &err {
+        CleanerError::CommandNotFound { program } if is_program_name(program, "run0") => {
+            escalation_error(
+                "run0",
+                "run0 is not installed",
+                Some(
+                    "Install systemd >= 256 (`run0`), or run with `--elevator pkexec` or `--elevator sudo`.",
                 ),
-            }
+            )
         }
         CleanerError::CommandFailed {
-            ref program,
-            ref stderr,
-            ..
+            program, stderr, ..
         } if is_program_name(program, "run0") => {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("dismissed")
-                || lower.contains("authentication cancelled")
-                || lower.contains("authentication canceled")
-                || lower.contains("cancelled by user")
-                || lower.contains("canceled by user")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "run0".to_string(),
-                    reason: "authentication was cancelled by the user".to_string(),
-                    hint: None,
-                }
-            } else if lower.contains("interactive authentication")
-                || lower.contains("access denied")
-                || lower.contains("authentication failed")
-                || lower.contains("not authorized")
-                || lower.contains("authorization")
-                || lower.contains("polkit")
-                || lower.contains("no authentication agent")
-                || lower.contains("operation not permitted")
-                || lower.contains("failed to connect to bus")
-                || lower.contains("system has not been booted with systemd")
-                || lower.contains("failed to start transient service unit")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "run0".to_string(),
-                    reason: if stderr.trim().is_empty() {
-                        "Polkit authentication failed or systemd session bus is unavailable"
-                            .to_string()
-                    } else {
-                        stderr.trim().to_string()
-                    },
-                    hint: Some(
-                        "Ensure Polkit (`security.polkit.enable = true` on NixOS) and a Polkit authentication agent (e.g. polkit-kde-authentication-agent-1, hyprpolkitagent, polkit-gnome) are running, or run from a terminal with `bit-janitor clean --elevator sudo`."
-                            .to_string(),
-                    ),
-                }
-            } else {
-                err
-            }
+            let stderr = stderr.clone();
+            classify_run0_failed(err, &stderr)
         }
-        other => other,
+        _ => err,
     }
+}
+
+fn classify_sudo_failed(err: CleanerError, stderr: &str, gui_alt: &str) -> CleanerError {
+    let lower = stderr.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "a password is required",
+            "a terminal is required",
+            "no tty present",
+            "askpass",
+        ],
+    ) {
+        let hint = format!(
+            "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use {gui_alt}."
+        );
+        return escalation_error("sudo", stderr.trim(), Some(&hint));
+    }
+    if contains_any(
+        &lower,
+        &[
+            "not in the sudoers",
+            "not allowed to execute",
+            "not allowed to run",
+        ],
+    ) {
+        let hint = format!("Grant sudo privileges to your user account or run with {gui_alt}.");
+        return escalation_error("sudo", stderr.trim(), Some(&hint));
+    }
+    if contains_any(
+        &lower,
+        &[
+            "incorrect password",
+            "authentication failure",
+            "sorry, try again",
+        ],
+    ) {
+        return escalation_error(
+            "sudo",
+            "sudo authentication failed",
+            Some("Verify your password and try again."),
+        );
+    }
+    err
 }
 
 /// Converts `sudo` elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
@@ -435,110 +486,67 @@ pub fn classify_sudo_failure(err: CleanerError, platform: HostPlatform) -> Clean
         HostPlatform::MacOs => "`--elevator osascript` in a desktop session",
     };
 
-    match err {
-        CleanerError::CommandNotFound { ref program } if is_program_name(program, "sudo") => {
-            CleanerError::PrivilegeEscalationFailed {
-                backend: "sudo".to_string(),
-                reason: "sudo is not installed".to_string(),
-                hint: Some(format!("Install `sudo` or run with {gui_alt}.")),
-            }
+    match &err {
+        CleanerError::CommandNotFound { program } if is_program_name(program, "sudo") => {
+            let hint = format!("Install `sudo` or run with {gui_alt}.");
+            escalation_error("sudo", "sudo is not installed", Some(&hint))
         }
         CleanerError::CommandFailed {
-            ref program,
-            ref stderr,
-            ..
+            program, stderr, ..
         } if is_program_name(program, "sudo") => {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("a password is required")
-                || lower.contains("a terminal is required")
-                || lower.contains("no tty present")
-                || lower.contains("askpass")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "sudo".to_string(),
-                    reason: stderr.trim().to_string(),
-                    hint: Some(format!(
-                        "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use {gui_alt}."
-                    )),
-                }
-            } else if lower.contains("not in the sudoers")
-                || lower.contains("not allowed to execute")
-                || lower.contains("not allowed to run")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "sudo".to_string(),
-                    reason: stderr.trim().to_string(),
-                    hint: Some(format!(
-                        "Grant sudo privileges to your user account or run with {gui_alt}."
-                    )),
-                }
-            } else if lower.contains("incorrect password")
-                || lower.contains("authentication failure")
-                || lower.contains("sorry, try again")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "sudo".to_string(),
-                    reason: "sudo authentication failed".to_string(),
-                    hint: Some("Verify your password and try again.".to_string()),
-                }
-            } else {
-                err
-            }
+            let stderr = stderr.clone();
+            classify_sudo_failed(err, &stderr, gui_alt)
         }
-        other => other,
+        _ => err,
     }
+}
+
+fn classify_osascript_failed(err: CleanerError, stderr: &str) -> CleanerError {
+    let lower = stderr.to_ascii_lowercase();
+    if contains_any(&lower, &["(-128)", "user canceled", "user cancelled"]) {
+        return escalation_error(
+            "osascript",
+            "authentication was cancelled by the user",
+            None,
+        );
+    }
+    if contains_any(
+        &lower,
+        &[
+            "(-1713)",
+            "no user interaction allowed",
+            "user interaction is not allowed",
+            "(-60005)",
+            "(-60006)",
+            "(-60007)",
+            "authorization",
+        ],
+    ) {
+        return escalation_error(
+            "osascript",
+            "macOS administrator authentication failed or no interactive GUI session is available",
+            Some("Run from a terminal with `bit-janitor clean --elevator sudo`."),
+        );
+    }
+    err
 }
 
 /// Converts macOS `osascript` SecurityAgent failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
 pub fn classify_osascript_failure(err: CleanerError) -> CleanerError {
     let is_osascript = |prog: &str| prog == "osascript" || prog == "/usr/bin/osascript";
-    match err {
-        CleanerError::CommandNotFound { ref program } if is_osascript(program) => {
-            CleanerError::PrivilegeEscalationFailed {
-                backend: "osascript".to_string(),
-                reason: "osascript is not available".to_string(),
-                hint: Some(
-                    "Run from a terminal with `bit-janitor clean --elevator sudo`.".to_string(),
-                ),
-            }
-        }
+    match &err {
+        CleanerError::CommandNotFound { program } if is_osascript(program) => escalation_error(
+            "osascript",
+            "osascript is not available",
+            Some("Run from a terminal with `bit-janitor clean --elevator sudo`."),
+        ),
         CleanerError::CommandFailed {
-            ref program,
-            ref stderr,
-            ..
+            program, stderr, ..
         } if is_osascript(program) => {
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("(-128)")
-                || lower.contains("user canceled")
-                || lower.contains("user cancelled")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "osascript".to_string(),
-                    reason: "authentication was cancelled by the user".to_string(),
-                    hint: None,
-                }
-            } else if lower.contains("(-1713)")
-                || lower.contains("no user interaction allowed")
-                || lower.contains("user interaction is not allowed")
-                || lower.contains("(-60005)")
-                || lower.contains("(-60006)")
-                || lower.contains("(-60007)")
-                || lower.contains("authorization")
-            {
-                CleanerError::PrivilegeEscalationFailed {
-                    backend: "osascript".to_string(),
-                    reason:
-                        "macOS administrator authentication failed or no interactive GUI session is available"
-                            .to_string(),
-                    hint: Some(
-                        "Run from a terminal with `bit-janitor clean --elevator sudo`.".to_string(),
-                    ),
-                }
-            } else {
-                err
-            }
+            let stderr = stderr.clone();
+            classify_osascript_failed(err, &stderr)
         }
-        other => other,
+        _ => err,
     }
 }
 
@@ -650,6 +658,41 @@ pub fn build_osascript_resilient_script(tasks: &[PrivilegedTask], nonce: &str) -
     ))
 }
 
+fn parse_start_marker(rest: &str, task_count: usize) -> Option<usize> {
+    rest.strip_suffix("_START__")?
+        .parse::<usize>()
+        .ok()
+        .filter(|&idx| idx < task_count)
+}
+
+fn parse_end_marker(
+    rest: &str,
+    current_idx: Option<usize>,
+    task_count: usize,
+) -> Option<(usize, &str)> {
+    let (idx_str, rc_str) = rest.split_once("_END__:")?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    (current_idx == Some(idx) && idx < task_count).then_some((idx, rc_str))
+}
+
+fn finalize_task_record(lines: &mut Vec<String>, rc_str: &str) -> (i32, String) {
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let output = lines.join("\n").trim().to_string();
+    match rc_str.trim().parse::<i32>() {
+        Ok(exit_code) => (exit_code, output),
+        Err(_) => {
+            let msg = if output.is_empty() {
+                "privileged task emitted malformed exit status marker".to_string()
+            } else {
+                format!("{output}\n(malformed exit status marker)")
+            };
+            (-1, msg)
+        }
+    }
+}
+
 /// Parses stdout from [`build_resilient_privileged_batch_script`] into per-task outcomes.
 ///
 /// Missing or malformed task markers always produce `exit_code = -1` (fail loudly).
@@ -666,45 +709,19 @@ pub fn parse_resilient_privileged_batch_output(
 
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
-
         if let Some(rest) = line.strip_prefix(&prefix) {
-            if let Some(idx_str) = rest.strip_suffix("_START__")
-                && let Ok(idx) = idx_str.parse::<usize>()
-                && idx < task_count
-            {
+            if let Some(idx) = parse_start_marker(rest, task_count) {
                 current_idx = Some(idx);
                 current_lines.clear();
                 continue;
             }
-
-            if let Some((idx_str, rc_str)) = rest.split_once("_END__:")
-                && let Ok(idx) = idx_str.parse::<usize>()
-                && current_idx == Some(idx)
-                && idx < task_count
-            {
-                if current_lines.last().is_some_and(String::is_empty) {
-                    current_lines.pop();
-                }
-                let output = current_lines.join("\n").trim().to_string();
-                match rc_str.trim().parse::<i32>() {
-                    Ok(exit_code) => {
-                        parsed[idx] = Some((exit_code, output));
-                    }
-                    Err(_) => {
-                        let msg = if output.is_empty() {
-                            "privileged task emitted malformed exit status marker".to_string()
-                        } else {
-                            format!("{output}\n(malformed exit status marker)")
-                        };
-                        parsed[idx] = Some((-1, msg));
-                    }
-                }
+            if let Some((idx, rc_str)) = parse_end_marker(rest, current_idx, task_count) {
+                parsed[idx] = Some(finalize_task_record(&mut current_lines, rc_str));
                 current_idx = None;
                 current_lines.clear();
                 continue;
             }
         }
-
         if current_idx.is_some() {
             current_lines.push(line.to_string());
         }
