@@ -1,6 +1,7 @@
 pub mod app;
 pub mod copy;
 pub mod icons;
+pub mod state;
 pub mod theme;
 pub mod views;
 pub mod widgets;

@@ -1,17 +1,51 @@
+use super::components::BannerTone;
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
-use crate::gui::app::{App, Message};
+use crate::core::selection::SelectionSummary;
+use crate::gui::state::{App, Message};
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 
-pub fn view(app: &App) -> Element<'_, Message> {
-    let summary = app.selection.summary();
-    let total_bytes = summary.selected_bytes;
-    let total_items = summary.selected_item_count;
-    let needs_root = summary.requires_root;
-    let has_caution = summary.has_caution;
+fn modal_notice_banner<'a>(
+    icon_bytes: &'static [u8],
+    message: impl Into<String>,
+    tone: BannerTone,
+) -> Element<'a, Message> {
+    container(
+        row![
+            icons::icon(icon_bytes, 18.0, tone.fg),
+            text(message.into()).size(13).color(tone.fg),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Start),
+    )
+    .padding(10)
+    .width(Fill)
+    .style(tone.style())
+    .into()
+}
 
+fn caution_notice_text(caution_titles: &[String]) -> String {
+    let preview_items: Vec<&str> = caution_titles.iter().take(3).map(String::as_str).collect();
+    let extra = caution_titles.len().saturating_sub(3);
+    if preview_items.is_empty() {
+        "Caution: One or more Caution-level items are selected and cannot be recovered once removed."
+            .to_string()
+    } else if extra > 0 {
+        format!(
+            "Caution: Caution-level items selected ({}, +{extra} more). Review carefully before confirming.",
+            preview_items.join(", ")
+        )
+    } else {
+        format!(
+            "Caution: Caution-level items selected ({}). Review carefully before confirming.",
+            preview_items.join(", ")
+        )
+    }
+}
+
+fn breakdown_scroll(app: &App) -> Element<'_, Message> {
     let mut breakdown = column![].spacing(8);
     for mod_summary in app.selection.selected_module_summaries() {
         let item_noun = if mod_summary.selected_count == 1 {
@@ -38,83 +72,37 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    let breakdown_scroll = container(scrollable(breakdown).width(Fill))
+    container(scrollable(breakdown).width(Fill))
         .max_height(220.0)
-        .width(Fill);
+        .width(Fill)
+        .into()
+}
 
+fn cleanup_notices<'a>(summary: &SelectionSummary) -> Element<'a, Message> {
     let mut notices = column![].spacing(8);
-
-    if needs_root {
-        notices = notices.push(
-            container(
-                row![
-                    icons::icon(icons::ADMIN_SHIELD, 18.0, theme::ON_TERTIARY_CONTAINER),
-                    text(crate::gui::copy::privilege_modal_notice(
-                        HostPlatform::current(),
-                    ))
-                    .size(13)
-                    .color(theme::ON_TERTIARY_CONTAINER),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Start),
-            )
-            .padding(10)
-            .width(Fill)
-            .style(|_| {
-                theme::banner_style(
-                    theme::ON_TERTIARY_CONTAINER,
-                    theme::TERTIARY_CONTAINER,
-                    theme::with_alpha(theme::TERTIARY, 0.35),
-                )
-            }),
-        );
+    if summary.requires_root {
+        notices = notices.push(modal_notice_banner(
+            icons::ADMIN_SHIELD,
+            crate::gui::copy::privilege_modal_notice(HostPlatform::current()),
+            BannerTone::warning(),
+        ));
     }
-
-    if has_caution {
-        let caution_titles = &summary.caution_titles;
-        let preview_items: Vec<&str> = caution_titles.iter().take(3).map(String::as_str).collect();
-        let extra = caution_titles.len().saturating_sub(3);
-        let caution_copy = if preview_items.is_empty() {
-            "Caution: One or more Caution-level items are selected and cannot be recovered once removed."
-                .to_string()
-        } else if extra > 0 {
-            format!(
-                "Caution: Caution-level items selected ({}, +{extra} more). Review carefully before confirming.",
-                preview_items.join(", ")
-            )
-        } else {
-            format!(
-                "Caution: Caution-level items selected ({}). Review carefully before confirming.",
-                preview_items.join(", ")
-            )
-        };
-
-        notices = notices.push(
-            container(
-                row![
-                    icons::icon(icons::WARNING, 18.0, theme::ON_ERROR_CONTAINER),
-                    text(caution_copy).size(13).color(theme::ON_ERROR_CONTAINER),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Start),
-            )
-            .padding(10)
-            .width(Fill)
-            .style(|_| {
-                theme::banner_style(
-                    theme::ON_ERROR_CONTAINER,
-                    theme::ERROR_CONTAINER,
-                    theme::with_alpha(theme::ERROR, 0.35),
-                )
-            }),
-        );
+    if summary.has_caution {
+        notices = notices.push(modal_notice_banner(
+            icons::WARNING,
+            caution_notice_text(&summary.caution_titles),
+            BannerTone::error(),
+        ));
     }
+    notices.into()
+}
 
+pub fn view(app: &App) -> Element<'_, Message> {
+    let summary = app.selection.summary();
     let confirm_btn = button(text("Clean Now").size(13).font(theme::FONT_SANS_SEMIBOLD))
         .padding([8, 18])
         .style(theme::danger_button)
         .on_press(Message::ConfirmClean);
-
     let cancel_btn = button(text("Cancel").size(13).font(theme::FONT_SANS_SEMIBOLD))
         .padding([8, 18])
         .style(theme::secondary_button)
@@ -128,16 +116,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .font(theme::FONT_SANS_SEMIBOLD)
                     .color(theme::ON_SURFACE),
                 text(format!(
-                    "{total_items} item(s) selected · ~{} estimated space to free",
-                    format_bytes(total_bytes)
+                    "{} item(s) selected · ~{} estimated space to free",
+                    summary.selected_item_count,
+                    format_bytes(summary.selected_bytes)
                 ))
                 .size(13)
                 .color(theme::ON_SURFACE_VARIANT),
             ]
             .spacing(4),
             rule::horizontal(1),
-            breakdown_scroll,
-            notices,
+            breakdown_scroll(app),
+            cleanup_notices(&summary),
             row![space::horizontal(), cancel_btn, confirm_btn]
                 .spacing(10)
                 .align_y(Alignment::Center)
@@ -152,28 +141,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
 }
 
 pub fn close_during_clean_view(_app: &App) -> Element<'_, Message> {
-    let notice = container(
-        row![
-            icons::icon(icons::WARNING, 18.0, theme::ON_TERTIARY_CONTAINER),
-            text(
-                "Active privileged or filesystem cleanup operations will not be cancelled and may finish in the background or leave caches partially cleared."
-            )
-            .size(13)
-            .color(theme::ON_TERTIARY_CONTAINER),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Start),
-    )
-    .padding(10)
-    .width(Fill)
-    .style(|_| {
-        theme::banner_style(
-            theme::ON_TERTIARY_CONTAINER,
-            theme::TERTIARY_CONTAINER,
-            theme::with_alpha(theme::TERTIARY, 0.35),
-        )
-    });
-
+    let notice = modal_notice_banner(
+        icons::WARNING,
+        "Active privileged or filesystem cleanup operations will not be cancelled and may finish in the background or leave caches partially cleared.",
+        BannerTone::warning(),
+    );
     let keep_btn = button(
         text("Keep Waiting")
             .size(13)
@@ -182,7 +154,6 @@ pub fn close_during_clean_view(_app: &App) -> Element<'_, Message> {
     .padding([8, 18])
     .style(theme::secondary_button)
     .on_press(Message::DismissCloseModal);
-
     let force_btn = button(
         text("Close Anyway")
             .size(13)

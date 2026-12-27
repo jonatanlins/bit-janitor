@@ -1,0 +1,147 @@
+#[cfg(test)]
+mod tests;
+mod update;
+mod workers;
+
+use crate::core::Engine;
+use crate::core::command::{HostPlatform, SystemCommandRunner};
+use crate::core::platform::{HostCapabilities, HostPaths};
+use crate::core::selection::CleanupSelection;
+use crate::core::sys::{primary_disk_usage, primary_volume_info};
+use crate::gui::theme;
+use crate::gui::views;
+use iced::event;
+use iced::widget::{container, row, stack};
+use iced::{Element, Fill, Subscription, Task, Theme, window};
+use std::sync::Arc;
+
+pub use crate::gui::state::{
+    App, AppPhase, CleanSummary, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome,
+    ScanTaskResult,
+};
+
+fn modal_overlay<'a>(
+    base: Element<'a, Message>,
+    dialog: Element<'a, Message>,
+    dismiss_message: Message,
+) -> Element<'a, Message> {
+    stack![
+        base,
+        iced::widget::opaque(
+            iced::widget::mouse_area(iced::widget::center(iced::widget::opaque(dialog)).style(
+                |_| {
+                    container::Style {
+                        background: Some(
+                            iced::Color {
+                                a: 0.72,
+                                ..iced::Color::BLACK
+                            }
+                            .into(),
+                        ),
+                        ..container::Style::default()
+                    }
+                }
+            ))
+            .on_press(dismiss_message)
+        )
+    ]
+    .into()
+}
+
+impl App {
+    pub fn boot() -> (Self, Task<Message>) {
+        let runner = SystemCommandRunner::new();
+        let capabilities = HostCapabilities::from_host_env(&runner);
+        let engine = Arc::new(Engine::for_capabilities(&capabilities));
+        let home_dir = HostPaths::from_host(HostPlatform::current())
+            .ok()
+            .map(|p| p.home_dir);
+        let mut state = Self {
+            engine,
+            capabilities,
+            home_dir,
+            active_page: NavPage::SmartScan,
+            phase: AppPhase::Idle,
+            disk_usage: primary_disk_usage().ok(),
+            volume_info: primary_volume_info(),
+            selection: CleanupSelection::empty(),
+            keep_generations: 5,
+            older_than_days: None,
+            show_confirm_modal: false,
+            show_close_during_clean_modal: false,
+            active_scan_cancel: None,
+            scan_id: 0,
+            execution_logs: Vec::new(),
+            log_filter: LogFilter::All,
+            last_clean_summary: None,
+            last_error: None,
+            banner_dismissed: false,
+            status_message: "Scanning system...".to_string(),
+            anim_phase: 0.0,
+            last_frame: None,
+        };
+        state.push_log(
+            LogCategory::Scan,
+            false,
+            "BitJanitor ready. Starting initial smart scan...",
+        );
+        (state, Task::done(Message::StartScan))
+    }
+
+    pub fn title(&self) -> String {
+        "BitJanitor".to_string()
+    }
+
+    pub fn theme(&self) -> Theme {
+        Theme::Dark
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let events = event::listen().map(Message::Event);
+        let close = window::close_requests().map(Message::CloseRequested);
+        if self.is_busy() {
+            Subscription::batch([events, close, window::frames().map(Message::AnimationTick)])
+        } else {
+            Subscription::batch([events, close])
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let sidebar = views::sidebar::view(self);
+        let main_body = match &self.active_page {
+            NavPage::SmartScan => views::overview::view(self),
+            NavPage::ModuleDetail(id) => views::detail::view(self, id),
+            NavPage::ExecutionLogs => views::logs::view(self),
+            NavPage::DiskAnalyzer => views::roadmap::disk_analyzer_view(),
+            NavPage::ScheduledClean => views::roadmap::scheduled_clean_view(),
+        };
+
+        let base: Element<'_, Message> = container(
+            row![
+                sidebar,
+                container(main_body)
+                    .width(Fill)
+                    .height(Fill)
+                    .style(theme::canvas_style),
+            ]
+            .height(Fill)
+            .width(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .style(theme::canvas_style)
+        .into();
+
+        if self.show_close_during_clean_modal {
+            modal_overlay(
+                base,
+                views::modal::close_during_clean_view(self),
+                Message::DismissCloseModal,
+            )
+        } else if self.show_confirm_modal {
+            modal_overlay(base, views::modal::view(self), Message::CancelCleanModal)
+        } else {
+            base
+        }
+    }
+}
