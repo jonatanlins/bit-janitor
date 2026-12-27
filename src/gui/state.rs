@@ -175,4 +175,37 @@ impl App {
             self.execution_logs.drain(0..overflow);
         }
     }
+
+    pub(crate) fn record_clean_reports(&mut self, clean_reports: Vec<CleanReport>) -> (u64, usize) {
+        let mut total_freed = 0u64;
+        let mut total_errors = 0usize;
+
+        for report in clean_reports {
+            total_freed = total_freed.saturating_add(report.bytes_reclaimed);
+            total_errors += report.errors.len();
+            for log in report.logs {
+                self.push_log(
+                    LogCategory::Clean,
+                    false,
+                    format!("[{}] {}", report.module_id, log),
+                );
+            }
+            for err in report.errors {
+                self.push_log(
+                    LogCategory::Error,
+                    false,
+                    format!("[error:{}] {}", report.module_id, err),
+                );
+            }
+        }
+        (total_freed, total_errors)
+    }
+
+    pub(crate) fn dismiss_active_modal(&mut self) {
+        if self.show_close_during_clean_modal {
+            self.show_close_during_clean_modal = false;
+        } else if self.show_confirm_modal {
+            self.show_confirm_modal = false;
+        }
+    }
 }
