@@ -1,12 +1,39 @@
 use crate::core::command::{CommandRunner, HostPlatform};
 use crate::core::error::{CleanerError, Result};
-use crate::core::modules::nix_common::resolve_nix_bin;
 use crate::core::safety::{assert_safe_user_clean_dir, canonical_or_normalized};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+/// Resolves a Nix CLI executable (`nix`, `nix-env`, `nix-collect-garbage`, etc.) by checking
+/// `PATH` first via [`CommandRunner::command_exists`], then standard system/standalone Nix profile locations.
+pub fn resolve_nix_bin(
+    runner: &dyn CommandRunner,
+    home_dir: &Path,
+    xdg_state_home: &Path,
+    program: &str,
+) -> Option<String> {
+    if runner.command_exists(program) {
+        return Some(program.to_string());
+    }
+
+    let candidates = [
+        PathBuf::from("/run/current-system/sw/bin").join(program),
+        PathBuf::from("/nix/var/nix/profiles/default/bin").join(program),
+        home_dir.join(".nix-profile/bin").join(program),
+        xdg_state_home.join("nix/profile/bin").join(program),
+    ];
+    for candidate in candidates {
+        let s = candidate.to_string_lossy();
+        if runner.command_exists(&s) {
+            return Some(s.into_owned());
+        }
+    }
+
+    None
+}
 
 /// Linux distribution family classified from `/etc/os-release`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -268,6 +295,23 @@ impl HostPaths {
             .map(str::to_string)
     }
 
+    fn linux_system_probe_paths(platform: HostPlatform) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        match platform {
+            HostPlatform::Linux => (
+                PathBuf::from("/run/booted-system"),
+                PathBuf::from("/run/current-system/bin/switch-to-configuration"),
+                PathBuf::from("/run/ostree-booted"),
+                PathBuf::from("/var/lib/systemd/coredump"),
+            ),
+            HostPlatform::MacOs => (
+                PathBuf::new(),
+                PathBuf::new(),
+                PathBuf::new(),
+                PathBuf::new(),
+            ),
+        }
+    }
+
     /// Resolves standard host paths from the live environment.
     pub fn from_host(platform: HostPlatform) -> Result<Self> {
         let home =
@@ -292,11 +336,6 @@ impl HostPaths {
         );
         let legacy_hm_profiles_dir = Self::resolve_safe_username(env::var("USER").ok().as_deref())
             .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
-
-        let hm_profiles_dir = xdg_state_home.join("nix/profiles");
-        let cargo_home =
-            Self::resolve_xdg_dir(env::var_os("CARGO_HOME").as_deref(), &home, ".cargo");
-        let go_path = Self::resolve_gopath(env::var_os("GOPATH").as_deref(), &home);
         let go_cache = Self::resolve_gocache_for_platform(
             env::var_os("GOCACHE").as_deref(),
             &home,
@@ -305,50 +344,23 @@ impl HostPaths {
         );
         let npm_cache = Self::resolve_optional_abs_dir(env::var_os("NPM_CONFIG_CACHE").as_deref())
             .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
-        let tmp_dirs = Self::resolve_tmp_dirs(platform, env::var_os("TMPDIR").as_deref(), &home);
-        let (booted_system_path, switch_to_configuration_bin, ostree_booted_path, coredump_dir) =
-            match platform {
-                HostPlatform::Linux => (
-                    PathBuf::from("/run/booted-system"),
-                    PathBuf::from("/run/current-system/bin/switch-to-configuration"),
-                    PathBuf::from("/run/ostree-booted"),
-                    PathBuf::from("/var/lib/systemd/coredump"),
-                ),
-                HostPlatform::MacOs => (
-                    PathBuf::new(),
-                    PathBuf::new(),
-                    PathBuf::new(),
-                    PathBuf::new(),
-                ),
-            };
 
-        Ok(Self {
-            xcode_dir: home.join("Library/Developer/Xcode"),
-            homebrew_cache_dir: home.join("Library/Caches/Homebrew"),
-            home_dir: home,
-            xdg_cache_home,
-            xdg_data_home,
-            xdg_state_home,
-            system_profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
-            hm_profiles_dir,
-            legacy_hm_profiles_dir,
-            nix_store_dir: PathBuf::from("/nix/store"),
-            nix_daemon_socket: PathBuf::from("/nix/var/nix/daemon-socket/socket"),
-            booted_system_path,
-            switch_to_configuration_bin,
-            ostree_booted_path,
-            dnf4_cache_dir: PathBuf::from("/var/cache/dnf"),
-            dnf5_cache_dir: PathBuf::from("/var/cache/libdnf5"),
-            rpm_ostree_cache_dir: PathBuf::from("/var/cache/rpm-ostree"),
-            pacman_cache_dir: PathBuf::from("/var/cache/pacman/pkg"),
-            zypper_cache_dir: PathBuf::from("/var/cache/zypp"),
-            coredump_dir,
-            cargo_home,
-            go_path,
-            go_cache,
-            npm_cache,
-            tmp_dirs,
-        })
+        let mut paths = Self::system_defaults(platform);
+        paths.xcode_dir = home.join("Library/Developer/Xcode");
+        paths.homebrew_cache_dir = home.join("Library/Caches/Homebrew");
+        paths.hm_profiles_dir = xdg_state_home.join("nix/profiles");
+        paths.legacy_hm_profiles_dir = legacy_hm_profiles_dir;
+        paths.cargo_home =
+            Self::resolve_xdg_dir(env::var_os("CARGO_HOME").as_deref(), &home, ".cargo");
+        paths.go_path = Self::resolve_gopath(env::var_os("GOPATH").as_deref(), &home);
+        paths.go_cache = go_cache;
+        paths.npm_cache = npm_cache;
+        paths.tmp_dirs = Self::resolve_tmp_dirs(platform, env::var_os("TMPDIR").as_deref(), &home);
+        paths.home_dir = home;
+        paths.xdg_cache_home = xdg_cache_home;
+        paths.xdg_data_home = xdg_data_home;
+        paths.xdg_state_home = xdg_state_home;
+        Ok(paths)
     }
 
     /// Fallback system paths when `$HOME` is unset, preserving real system probe paths
@@ -356,20 +368,7 @@ impl HostPaths {
     /// so host capability detection stays accurate.
     pub(crate) fn system_defaults(platform: HostPlatform) -> Self {
         let (booted_system_path, switch_to_configuration_bin, ostree_booted_path, coredump_dir) =
-            match platform {
-                HostPlatform::Linux => (
-                    PathBuf::from("/run/booted-system"),
-                    PathBuf::from("/run/current-system/bin/switch-to-configuration"),
-                    PathBuf::from("/run/ostree-booted"),
-                    PathBuf::from("/var/lib/systemd/coredump"),
-                ),
-                HostPlatform::MacOs => (
-                    PathBuf::new(),
-                    PathBuf::new(),
-                    PathBuf::new(),
-                    PathBuf::new(),
-                ),
-            };
+            Self::linux_system_probe_paths(platform);
 
         Self {
             home_dir: PathBuf::new(),
@@ -492,6 +491,68 @@ impl HostCapabilities {
             })
     }
 
+    fn detect_ostree(
+        platform: HostPlatform,
+        os_release: Option<&OsReleaseInfo>,
+        paths: &HostPaths,
+    ) -> bool {
+        if platform != HostPlatform::Linux {
+            return false;
+        }
+        let booted_marker =
+            !paths.ostree_booted_path.as_os_str().is_empty() && paths.ostree_booted_path.exists();
+        let ostree_variant = os_release
+            .and_then(|info| info.variant_id.as_deref())
+            .is_some_and(|v| {
+                matches!(
+                    v,
+                    "silverblue" | "kinoite" | "sericea" | "onyx" | "iot" | "coreos"
+                )
+            });
+        booted_marker || ostree_variant
+    }
+
+    fn detect_has_nix(runner: &dyn CommandRunner, paths: &HostPaths) -> bool {
+        (!paths.nix_store_dir.as_os_str().is_empty() && paths.nix_store_dir.is_dir())
+            || ["nix", "nix-env", "nix-collect-garbage"]
+                .into_iter()
+                .any(|bin| {
+                    resolve_nix_bin(runner, &paths.home_dir, &paths.xdg_state_home, bin).is_some()
+                })
+            || Self::has_profile_symlink(&paths.system_profiles_dir, "system")
+            || Self::has_profile_symlink(&paths.hm_profiles_dir, "home-manager")
+    }
+
+    fn detect_linux_tools(
+        runner: &dyn CommandRunner,
+        paths: &HostPaths,
+    ) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
+        (
+            runner.command_exists("dnf5")
+                || runner.command_exists("dnf")
+                || runner.command_exists("dnf4"),
+            runner.command_exists("rpm-ostree"),
+            runner.command_exists("pacman"),
+            runner.command_exists("paccache"),
+            runner.command_exists("zypper"),
+            runner.command_exists("snapper"),
+            runner.command_exists("flatpak"),
+            runner.command_exists("coredumpctl")
+                || (!paths.coredump_dir.as_os_str().is_empty() && paths.coredump_dir.is_dir()),
+        )
+    }
+
+    fn detect_macos_tools(runner: &dyn CommandRunner, paths: &HostPaths) -> (bool, bool, bool) {
+        (
+            runner.command_exists("brew")
+                || (!paths.homebrew_cache_dir.as_os_str().is_empty()
+                    && paths.homebrew_cache_dir.is_dir()),
+            (!paths.xcode_dir.as_os_str().is_empty() && paths.xcode_dir.is_dir())
+                || runner.command_exists("xcrun"),
+            runner.command_exists("tmutil"),
+        )
+    }
+
     /// Pure, deterministic capability detector testable offline with [`CommandRunner`].
     pub fn detect(
         platform: HostPlatform,
@@ -500,14 +561,11 @@ impl HostCapabilities {
         paths: &HostPaths,
     ) -> Self {
         let os_release = os_release_content.map(OsReleaseInfo::parse);
-        let distro = match platform {
-            HostPlatform::Linux => Some(
-                os_release
-                    .as_ref()
-                    .map_or(LinuxDistro::Other, OsReleaseInfo::classify_distro),
-            ),
-            HostPlatform::MacOs => None,
-        };
+        let distro = (platform == HostPlatform::Linux).then(|| {
+            os_release
+                .as_ref()
+                .map_or(LinuxDistro::Other, OsReleaseInfo::classify_distro)
+        });
         let pretty_os_name = match platform {
             HostPlatform::Linux => os_release
                 .as_ref()
@@ -515,32 +573,6 @@ impl HostCapabilities {
                 .or_else(|| distro.map(|d| d.display_name().to_string())),
             HostPlatform::MacOs => Some("macOS".to_string()),
         };
-
-        let is_ostree = platform == HostPlatform::Linux
-            && ((!paths.ostree_booted_path.as_os_str().is_empty()
-                && paths.ostree_booted_path.exists())
-                || os_release
-                    .as_ref()
-                    .and_then(|info| info.variant_id.as_deref())
-                    .is_some_and(|v| {
-                        matches!(
-                            v,
-                            "silverblue" | "kinoite" | "sericea" | "onyx" | "iot" | "coreos"
-                        )
-                    }));
-
-        let has_nix = (!paths.nix_store_dir.as_os_str().is_empty() && paths.nix_store_dir.is_dir())
-            || resolve_nix_bin(runner, &paths.home_dir, &paths.xdg_state_home, "nix").is_some()
-            || resolve_nix_bin(runner, &paths.home_dir, &paths.xdg_state_home, "nix-env").is_some()
-            || resolve_nix_bin(
-                runner,
-                &paths.home_dir,
-                &paths.xdg_state_home,
-                "nix-collect-garbage",
-            )
-            .is_some()
-            || Self::has_profile_symlink(&paths.system_profiles_dir, "system")
-            || Self::has_profile_symlink(&paths.hm_profiles_dir, "home-manager");
 
         let (
             has_dnf,
@@ -552,32 +584,12 @@ impl HostCapabilities {
             has_flatpak,
             has_systemd_coredump,
         ) = if platform == HostPlatform::Linux {
-            (
-                runner.command_exists("dnf5")
-                    || runner.command_exists("dnf")
-                    || runner.command_exists("dnf4"),
-                runner.command_exists("rpm-ostree"),
-                runner.command_exists("pacman"),
-                runner.command_exists("paccache"),
-                runner.command_exists("zypper"),
-                runner.command_exists("snapper"),
-                runner.command_exists("flatpak"),
-                runner.command_exists("coredumpctl")
-                    || (!paths.coredump_dir.as_os_str().is_empty() && paths.coredump_dir.is_dir()),
-            )
+            Self::detect_linux_tools(runner, paths)
         } else {
             (false, false, false, false, false, false, false, false)
         };
-
         let (has_homebrew, has_xcode, has_tmutil) = if platform == HostPlatform::MacOs {
-            (
-                runner.command_exists("brew")
-                    || (!paths.homebrew_cache_dir.as_os_str().is_empty()
-                        && paths.homebrew_cache_dir.is_dir()),
-                (!paths.xcode_dir.as_os_str().is_empty() && paths.xcode_dir.is_dir())
-                    || runner.command_exists("xcrun"),
-                runner.command_exists("tmutil"),
-            )
+            Self::detect_macos_tools(runner, paths)
         } else {
             (false, false, false)
         };
@@ -586,8 +598,8 @@ impl HostCapabilities {
             platform,
             distro,
             pretty_os_name,
-            is_ostree,
-            has_nix,
+            is_ostree: Self::detect_ostree(platform, os_release.as_ref(), paths),
+            has_nix: Self::detect_has_nix(runner, paths),
             has_dnf,
             has_rpm_ostree,
             has_pacman,
