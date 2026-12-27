@@ -213,29 +213,49 @@ fn path_is_same_or_ancestor(candidate: &Path, target: &Path, case_insensitive: b
     true
 }
 
+fn path_components_as_parts(path: &Path) -> Vec<PathBuf> {
+    path.components()
+        .filter_map(|comp| match comp {
+            Component::RootDir => Some(PathBuf::from("/")),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PathBuf::from("..")),
+            Component::Normal(part) => Some(PathBuf::from(part)),
+            Component::Prefix(_) => None,
+        })
+        .collect()
+}
+
+fn expand_symlink_hop(
+    next: &Path,
+    original: &Path,
+    hops: &mut usize,
+    queue: &mut VecDeque<PathBuf>,
+) -> Result<bool> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    *hops += 1;
+    if *hops > MAX_SYMLINK_HOPS {
+        return Err(CleanerError::UnsafePath {
+            path: original.to_path_buf(),
+            reason: "exceeded maximum symlink resolution depth in parent path".to_string(),
+        });
+    }
+    let Ok(target) = fs::read_link(next) else {
+        return Ok(false);
+    };
+    for part in path_components_as_parts(&target).into_iter().rev() {
+        queue.push_front(part);
+    }
+    Ok(true)
+}
+
 /// Resolves all symlinked ancestors of `normalized` (both live and dangling) without
 /// dereferencing the final symlink component itself.
 fn resolve_with_canonical_ancestors(normalized: &Path, original: &Path) -> Result<PathBuf> {
-    const MAX_SYMLINK_HOPS: usize = 40;
-
-    let Some(parent) = normalized.parent() else {
-        return Ok(normalized.to_path_buf());
-    };
-    let Some(file_name) = normalized.file_name() else {
+    let (Some(parent), Some(file_name)) = (normalized.parent(), normalized.file_name()) else {
         return Ok(normalized.to_path_buf());
     };
 
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    for comp in parent.components() {
-        match comp {
-            Component::RootDir => queue.push_back(PathBuf::from("/")),
-            Component::CurDir => {}
-            Component::ParentDir => queue.push_back(PathBuf::from("..")),
-            Component::Normal(part) => queue.push_back(PathBuf::from(part)),
-            Component::Prefix(_) => {}
-        }
-    }
-
+    let mut queue: VecDeque<PathBuf> = path_components_as_parts(parent).into();
     let mut resolved = PathBuf::from("/");
     let mut hops = 0usize;
 
@@ -244,49 +264,15 @@ fn resolve_with_canonical_ancestors(normalized: &Path, original: &Path) -> Resul
             resolved = PathBuf::from("/");
             continue;
         }
-        if part == Path::new(".") {
-            continue;
-        }
         if part == Path::new("..") {
             resolved.pop();
             continue;
         }
-
         let next = resolved.join(&part);
-        match fs::symlink_metadata(&next) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    return Err(CleanerError::UnsafePath {
-                        path: original.to_path_buf(),
-                        reason: "exceeded maximum symlink resolution depth in parent path"
-                            .to_string(),
-                    });
-                }
-                match fs::read_link(&next) {
-                    Ok(target) => {
-                        let target_parts: Vec<PathBuf> = target
-                            .components()
-                            .filter_map(|c| match c {
-                                Component::RootDir => Some(PathBuf::from("/")),
-                                Component::CurDir => None,
-                                Component::ParentDir => Some(PathBuf::from("..")),
-                                Component::Normal(p) => Some(PathBuf::from(p)),
-                                Component::Prefix(_) => None,
-                            })
-                            .collect();
-                        for tp in target_parts.into_iter().rev() {
-                            queue.push_front(tp);
-                        }
-                    }
-                    Err(_) => {
-                        resolved = next;
-                    }
-                }
-            }
-            _ => {
-                resolved = next;
-            }
+        let is_symlink =
+            fs::symlink_metadata(&next).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_symlink || !expand_symlink_hop(&next, original, &mut hops, &mut queue)? {
+            resolved = next;
         }
     }
 
@@ -355,6 +341,45 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn canonical_or_resolved_ancestors(normalized: &Path, original: &Path) -> Option<PathBuf> {
+    fs::canonicalize(normalized)
+        .ok()
+        .or_else(|| resolve_with_canonical_ancestors(normalized, original).ok())
+}
+
+struct ResolvedPair<'a> {
+    original: &'a Path,
+    normalized: &'a Path,
+    canonical: Option<&'a Path>,
+}
+
+fn check_protected_home_subdirs(
+    target: &ResolvedPair<'_>,
+    home: &ResolvedPair<'_>,
+    case_insensitive: bool,
+) -> Result<()> {
+    for sub in PROTECTED_HOME_SUBDIRS {
+        let protected_lex = home.normalized.join(sub);
+        let protected_canon = fs::canonicalize(&protected_lex)
+            .ok()
+            .or_else(|| home.canonical.map(|ch| ch.join(sub)));
+        let matches_lex = paths_equal(target.normalized, &protected_lex, case_insensitive);
+        let matches_canon = target
+            .canonical
+            .zip(protected_canon.as_deref())
+            .is_some_and(|(cp, pc)| paths_equal(cp, pc, case_insensitive));
+        if matches_lex || matches_canon {
+            return Err(CleanerError::UnsafePath {
+                path: target.original.to_path_buf(),
+                reason: format!(
+                    "direct deletion of protected user directory `~/{sub}` is forbidden"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validates that `path` is safe for direct user cache cleanup, additionally forbidding `home_dir`,
 /// any ancestor of `home_dir`, and protected top-level user directories (`~/Library`,
 /// `~/Library/Caches`, `~/Documents`, etc.).
@@ -365,7 +390,16 @@ pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
     let normalized_path = normalize_lexical(path)?;
     let normalized_home = normalize_lexical(home_dir)?;
 
-    if path_is_same_or_ancestor(&normalized_path, &normalized_home, case_insensitive) {
+    let canon_path = canonical_or_resolved_ancestors(&normalized_path, path);
+    let canon_home = canonical_or_resolved_ancestors(&normalized_home, home_dir);
+    let is_home_or_ancestor =
+        path_is_same_or_ancestor(&normalized_path, &normalized_home, case_insensitive)
+            || canon_path
+                .as_deref()
+                .zip(canon_home.as_deref())
+                .is_some_and(|(cp, ch)| path_is_same_or_ancestor(cp, ch, case_insensitive));
+
+    if is_home_or_ancestor {
         return Err(CleanerError::UnsafePath {
             path: path.to_path_buf(),
             reason: "direct deletion of the user home directory or its ancestor is forbidden"
@@ -373,50 +407,17 @@ pub fn assert_safe_user_clean_dir(path: &Path, home_dir: &Path) -> Result<()> {
         });
     }
 
-    let canon_path = fs::canonicalize(&normalized_path)
-        .ok()
-        .or_else(|| resolve_with_canonical_ancestors(&normalized_path, path).ok());
-    let canon_home = fs::canonicalize(&normalized_home)
-        .ok()
-        .or_else(|| resolve_with_canonical_ancestors(&normalized_home, home_dir).ok());
-    if let (Some(cp), Some(ch)) = (&canon_path, &canon_home)
-        && path_is_same_or_ancestor(cp, ch, case_insensitive)
-    {
-        return Err(CleanerError::UnsafePath {
-            path: path.to_path_buf(),
-            reason: "direct deletion of the user home directory or its ancestor is forbidden"
-                .to_string(),
-        });
-    }
-
-    for sub in PROTECTED_HOME_SUBDIRS {
-        let protected_lex = normalized_home.join(sub);
-        if paths_equal(&normalized_path, &protected_lex, case_insensitive) {
-            return Err(CleanerError::UnsafePath {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "direct deletion of protected user directory `~/{sub}` is forbidden"
-                ),
-            });
-        }
-        if let Some(cp) = &canon_path {
-            let protected_canon = fs::canonicalize(&protected_lex)
-                .ok()
-                .or_else(|| canon_home.as_ref().map(|ch| ch.join(sub)));
-            if let Some(pc) = protected_canon
-                && paths_equal(cp, &pc, case_insensitive)
-            {
-                return Err(CleanerError::UnsafePath {
-                    path: path.to_path_buf(),
-                    reason: format!(
-                        "direct deletion of protected user directory `~/{sub}` is forbidden"
-                    ),
-                });
-            }
-        }
-    }
-
-    Ok(())
+    let target_pair = ResolvedPair {
+        original: path,
+        normalized: &normalized_path,
+        canonical: canon_path.as_deref(),
+    };
+    let home_pair = ResolvedPair {
+        original: home_dir,
+        normalized: &normalized_home,
+        canonical: canon_home.as_deref(),
+    };
+    check_protected_home_subdirs(&target_pair, &home_pair, case_insensitive)
 }
 
 /// Restores owner `rwx` (`0o700`) on non-symlink directories owned by the current user inside
@@ -541,6 +542,46 @@ pub fn inspect_user_clean_dir(
         .unwrap_or(DirInspectOutcome::Missing)
 }
 
+fn open_inspectable_user_dir(
+    dir: &Path,
+    home_dir: &Path,
+    label: &str,
+) -> std::result::Result<fs::ReadDir, DirInspectOutcome> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(DirInspectOutcome::Missing),
+        Err(err) => {
+            return Err(DirInspectOutcome::Warning(format!(
+                "Cannot inspect {label} directory {}: {err}",
+                dir.display()
+            )));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(DirInspectOutcome::Warning(format!(
+            "Skipping {label} directory {} because it is a symlink",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(DirInspectOutcome::Missing);
+    }
+    if let Err(err) = assert_safe_user_clean_dir(dir, home_dir) {
+        return Err(DirInspectOutcome::Warning(format!(
+            "Skipped unsafe {label} directory {}: {err}",
+            dir.display()
+        )));
+    }
+
+    fs::read_dir(dir).map_err(|err| {
+        DirInspectOutcome::Warning(format!(
+            "Cannot inspect {label} directory {}: {err}",
+            dir.display()
+        ))
+    })
+}
+
 /// Cancellable variant of [`inspect_user_clean_dir`] that returns `Err(CleanerError::Cancelled)`
 /// if `cancel` is triggered while walking directory entries.
 pub fn inspect_user_clean_dir_cancellable(
@@ -551,41 +592,9 @@ pub fn inspect_user_clean_dir_cancellable(
     cancel: &CancelToken,
 ) -> Result<DirInspectOutcome> {
     cancel.check()?;
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DirInspectOutcome::Missing),
-        Err(err) => {
-            return Ok(DirInspectOutcome::Warning(format!(
-                "Cannot inspect {label} directory {}: {err}",
-                dir.display()
-            )));
-        }
-    };
-
-    if meta.file_type().is_symlink() {
-        return Ok(DirInspectOutcome::Warning(format!(
-            "Skipping {label} directory {} because it is a symlink",
-            dir.display()
-        )));
-    }
-    if !meta.is_dir() {
-        return Ok(DirInspectOutcome::Missing);
-    }
-    if let Err(err) = assert_safe_user_clean_dir(dir, home_dir) {
-        return Ok(DirInspectOutcome::Warning(format!(
-            "Skipped unsafe {label} directory {}: {err}",
-            dir.display()
-        )));
-    }
-
-    let entries = match fs::read_dir(dir) {
+    let entries = match open_inspectable_user_dir(dir, home_dir, label) {
         Ok(rd) => rd,
-        Err(err) => {
-            return Ok(DirInspectOutcome::Warning(format!(
-                "Cannot inspect {label} directory {}: {err}",
-                dir.display()
-            )));
-        }
+        Err(outcome) => return Ok(outcome),
     };
 
     let mut bytes = 0u64;
@@ -595,8 +604,7 @@ pub fn inspect_user_clean_dir_cancellable(
         let Ok(entry) = entry_res else {
             continue;
         };
-        let file_name = entry.file_name();
-        if skip_name(&file_name) {
+        if skip_name(&entry.file_name()) {
             continue;
         }
         entry_count += 1;
@@ -697,26 +705,16 @@ pub fn measure_cache_dir_cancellable(
     }
 }
 
-/// Removes child entries inside `dir` (preserving `dir` itself and any entry matching `keep_name`).
-///
-/// When `home_dir` is `Some`, enforces [`assert_safe_user_clean_dir`]; otherwise enforces
-/// [`assert_safe_direct_delete`]. Refuses symlinked roots without following them.
-pub fn safe_remove_dir_contents_filtered(
-    dir: &Path,
-    home_dir: Option<&Path>,
-    keep_name: impl Fn(&OsStr) -> bool,
-) -> Result<u64> {
+fn validate_removable_dir(dir: &Path, home_dir: Option<&Path>) -> Result<bool> {
     match home_dir {
         Some(home) => assert_safe_user_clean_dir(dir, home)?,
         None => assert_safe_direct_delete(dir)?,
     }
-
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(CleanerError::io(dir, err)),
     };
-
     if meta.file_type().is_symlink() {
         return Err(CleanerError::UnsafePath {
             path: dir.to_path_buf(),
@@ -729,6 +727,57 @@ pub fn safe_remove_dir_contents_filtered(
             reason: "target is not a directory".to_string(),
         });
     }
+    Ok(true)
+}
+
+fn remove_dir_tree_ignoring_missing(path: &Path) -> Result<bool> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            make_user_owned_dirs_writable(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(CleanerError::io(path, e)),
+            }
+        }
+        Err(err) => Err(CleanerError::io(path, err)),
+    }
+}
+
+fn remove_validated_child(child: &Path) -> Result<u64> {
+    assert_safe_direct_delete(child)?;
+    let child_meta = match fs::symlink_metadata(child) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(CleanerError::io(child, err)),
+    };
+    let child_bytes = measure_path_bytes(child);
+    let removed = if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+        remove_dir_tree_ignoring_missing(child)?
+    } else {
+        match fs::remove_file(child) {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(err) => return Err(CleanerError::io(child, err)),
+        }
+    };
+    Ok(if removed { child_bytes } else { 0 })
+}
+
+/// Removes child entries inside `dir` (preserving `dir` itself and any entry matching `keep_name`).
+///
+/// When `home_dir` is `Some`, enforces [`assert_safe_user_clean_dir`]; otherwise enforces
+/// [`assert_safe_direct_delete`]. Refuses symlinked roots without following them.
+pub fn safe_remove_dir_contents_filtered(
+    dir: &Path,
+    home_dir: Option<&Path>,
+    keep_name: impl Fn(&OsStr) -> bool,
+) -> Result<u64> {
+    if !validate_removable_dir(dir, home_dir)? {
+        return Ok(0);
+    }
 
     let mut freed = 0u64;
     let entries = fs::read_dir(dir).map_err(|e| CleanerError::io(dir, e))?;
@@ -737,38 +786,7 @@ pub fn safe_remove_dir_contents_filtered(
         if keep_name(&entry.file_name()) {
             continue;
         }
-        let child = entry.path();
-        assert_safe_direct_delete(&child)?;
-        let child_meta = match fs::symlink_metadata(&child) {
-            Ok(m) => m,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(CleanerError::io(&child, err)),
-        };
-        let child_bytes = measure_path_bytes(&child);
-        let remove_res = if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
-            match fs::remove_dir_all(&child) {
-                Ok(()) => Ok(true),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                    make_user_owned_dirs_writable(&child);
-                    match fs::remove_dir_all(&child) {
-                        Ok(()) => Ok(true),
-                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-                        Err(e) => Err(CleanerError::io(&child, e)),
-                    }
-                }
-                Err(err) => Err(CleanerError::io(&child, err)),
-            }
-        } else {
-            match fs::remove_file(&child) {
-                Ok(()) => Ok(true),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(CleanerError::io(&child, err)),
-            }
-        };
-        if remove_res? {
-            freed = freed.saturating_add(child_bytes);
-        }
+        freed = freed.saturating_add(remove_validated_child(&entry.path())?);
     }
 
     Ok(freed)
