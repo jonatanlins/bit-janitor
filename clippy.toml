@@ -1,0 +1,5 @@
+# Deterministic readability and complexity thresholds for production code.
+# Check production code with:
+#   cargo clippy --lib --bins --all-features -- -W clippy::too_many_lines -W clippy::cognitive_complexity -D warnings
+too-many-lines-threshold = 50
+cognitive-complexity-threshold = 10
