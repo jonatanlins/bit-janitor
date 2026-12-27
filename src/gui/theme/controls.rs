@@ -1,0 +1,235 @@
+use super::palette::*;
+use iced::widget::{button, checkbox, progress_bar};
+use iced::{Border, Color, Theme};
+
+pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => PRIMARY_CONTAINER,
+        button::Status::Disabled => SURFACE_CONTAINER_HIGHEST,
+        button::Status::Active => PRIMARY,
+    };
+    let fg = match status {
+        button::Status::Disabled => ON_SURFACE_VARIANT,
+        _ => ON_PRIMARY,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: fg,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => SURFACE_BRIGHT,
+        button::Status::Disabled => SURFACE_CONTAINER_LOW,
+        button::Status::Active => SURFACE_CONTAINER,
+    };
+    let fg = match status {
+        button::Status::Disabled => OUTLINE,
+        _ => ON_SURFACE,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: fg,
+        border: Border {
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => with_alpha(ERROR, 0.88),
+        button::Status::Disabled => ERROR_CONTAINER,
+        button::Status::Active => ERROR,
+    };
+    let fg = match status {
+        button::Status::Disabled => ON_SURFACE_VARIANT,
+        _ => ON_ERROR,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: fg,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            SURFACE_VARIANT
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            SURFACE_CONTAINER
+        } else {
+            Color::TRANSPARENT
+        };
+        let border_color = if active {
+            with_alpha(PRIMARY, 0.45)
+        } else {
+            Color::TRANSPARENT
+        };
+        let text_color = if active {
+            PRIMARY
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            ON_SURFACE
+        } else {
+            ON_SURFACE_VARIANT
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: if active { 1.0 } else { 0.0 },
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn pill_filter_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            PRIMARY
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            SURFACE_BRIGHT
+        } else {
+            SURFACE_CONTAINER_LOW
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: if active {
+                ON_PRIMARY
+            } else {
+                ON_SURFACE_VARIANT
+            },
+            border: Border {
+                color: if active {
+                    Color::TRANSPARENT
+                } else {
+                    OUTLINE_VARIANT
+                },
+                width: if active { 0.0 } else { 1.0 },
+                radius: 9999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn circular_check_button(
+    checked: bool,
+    disabled: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if checked {
+            if disabled {
+                SURFACE_CONTAINER_HIGHEST
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                PRIMARY_CONTAINER
+            } else {
+                PRIMARY
+            }
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) && !disabled {
+            SURFACE_BRIGHT
+        } else {
+            SURFACE_CONTAINER_LOW
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: if checked { ON_PRIMARY } else { OUTLINE },
+            border: Border {
+                color: if checked { PRIMARY } else { OUTLINE },
+                width: 1.5,
+                radius: 9999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn transparent_card_button(_theme: &Theme, _status: button::Status) -> button::Style {
+    button::Style {
+        background: None,
+        text_color: ON_SURFACE,
+        border: Border::default(),
+        ..button::Style::default()
+    }
+}
+
+pub fn hero_ring_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => with_alpha(SURFACE_BRIGHT, 0.25),
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: ON_SURFACE,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 9999.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn link_text_button(_theme: &Theme, _status: button::Status) -> button::Style {
+    button::Style {
+        background: None,
+        text_color: ON_SURFACE,
+        border: Border::default(),
+        ..button::Style::default()
+    }
+}
+
+pub fn disk_bar_style(_theme: &Theme) -> progress_bar::Style {
+    progress_bar::Style {
+        background: SURFACE_CONTAINER_LOW.into(),
+        bar: PRIMARY.into(),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 9999.0.into(),
+        },
+    }
+}
+
+pub fn checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let (is_checked, is_hovered) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false),
+    };
+    checkbox::Style {
+        background: if is_checked {
+            PRIMARY.into()
+        } else if is_hovered {
+            SURFACE_BRIGHT.into()
+        } else {
+            Color::TRANSPARENT.into()
+        },
+        icon_color: ON_PRIMARY,
+        border: Border {
+            color: if is_checked { PRIMARY } else { OUTLINE },
+            width: 1.5,
+            radius: 5.0.into(),
+        },
+        text_color: Some(ON_SURFACE),
+    }
+}

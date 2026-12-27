@@ -4,6 +4,17 @@ use iced::widget::canvas::{self, Frame, Geometry, LineCap, Path, Stroke, path::A
 use iced::{Color, Element, Pixels, Point, Radians, Rectangle, Renderer, Theme};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+const HERO_BASE_DIMENSION: f32 = 256.0;
+const HERO_CORE_RADIUS: f32 = 114.0;
+const HERO_GLOW_RADIUS: f32 = 100.0;
+const HERO_OUTER_RING_RADIUS: f32 = 118.0;
+const HERO_MAIN_TRACK_RADIUS: f32 = 106.0;
+const HERO_INNER_RING_1_RADIUS: f32 = 92.0;
+const HERO_INNER_RING_2_RADIUS: f32 = 84.0;
+const HERO_ACTIVE_ARC_SWEEP: f32 = TAU * 0.65;
+const HERO_PULSE_FREQ: f32 = 3.0;
+const GAUGE_STROKE_WIDTH: f32 = 4.0;
+
 /// Circular hero scan/clean ring rendered with Iced `canvas`.
 #[derive(Debug, Clone, Copy)]
 pub struct HeroScanRing {
@@ -12,58 +23,46 @@ pub struct HeroScanRing {
     pub anim_phase: f32,
 }
 
-impl<Message> canvas::Program<Message> for HeroScanRing {
-    type State = ();
+impl HeroScanRing {
+    fn pulse_wave(&self) -> f32 {
+        (self.anim_phase * HERO_PULSE_FREQ).sin().abs()
+    }
 
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let min_dim = bounds.width.min(bounds.height);
-        let scale = min_dim / 256.0;
-
-        // Core filled surface
-        let core_bg = Path::circle(center, 114.0 * scale);
+    fn draw_backdrop(&self, frame: &mut Frame<Renderer>, center: Point, scale: f32) {
+        let core_bg = Path::circle(center, HERO_CORE_RADIUS * scale);
         frame.fill(&core_bg, theme::SURFACE_CONTAINER);
 
-        // Subtle inner radial tint
         let glow_alpha = if self.busy {
-            0.22 + 0.12 * (self.anim_phase * 3.0).sin().abs()
+            0.22 + 0.12 * self.pulse_wave()
         } else if self.has_selection {
             0.22
         } else {
             0.08
         };
-        let glow_circle = Path::circle(center, 100.0 * scale);
+        let glow_circle = Path::circle(center, HERO_GLOW_RADIUS * scale);
         frame.fill(
             &glow_circle,
             theme::with_alpha(theme::SURFACE_VARIANT, glow_alpha * 2.5),
         );
 
-        // Outer subtle ring
         let outer_alpha = if self.busy {
-            0.25 + 0.45 * (self.anim_phase * 3.0).sin().abs()
+            0.25 + 0.45 * self.pulse_wave()
         } else if self.has_selection {
             0.35
         } else {
             0.12
         };
-        let outer_ring = Path::circle(center, 118.0 * scale);
+        let outer_ring = Path::circle(center, HERO_OUTER_RING_RADIUS * scale);
         frame.stroke(
             &outer_ring,
             Stroke::default()
                 .with_width(2.0 * scale)
                 .with_color(theme::with_alpha(theme::PRIMARY, outer_alpha)),
         );
+    }
 
-        // Primary track ring
-        let main_radius = 106.0 * scale;
+    fn draw_primary_track(&self, frame: &mut Frame<Renderer>, center: Point, scale: f32) {
+        let main_radius = HERO_MAIN_TRACK_RADIUS * scale;
         let track_ring = Path::circle(center, main_radius);
         frame.stroke(
             &track_ring,
@@ -72,16 +71,14 @@ impl<Message> canvas::Program<Message> for HeroScanRing {
                 .with_color(theme::OUTLINE_VARIANT),
         );
 
-        // Active arc or full ring
         if self.busy {
             let start = -FRAC_PI_2 + (self.anim_phase * TAU);
-            let sweep = TAU * 0.65;
             let arc_path = Path::new(|builder| {
                 builder.arc(Arc {
                     center,
                     radius: main_radius,
                     start_angle: Radians(start),
-                    end_angle: Radians(start + sweep),
+                    end_angle: Radians(start + HERO_ACTIVE_ARC_SWEEP),
                 });
             });
             frame.stroke(
@@ -104,9 +101,10 @@ impl<Message> canvas::Program<Message> for HeroScanRing {
                     .with_color(ring_color),
             );
         }
+    }
 
-        // Inner concentric rings
-        let inner_1 = Path::circle(center, 92.0 * scale);
+    fn draw_inner_rings(frame: &mut Frame<Renderer>, center: Point, scale: f32) {
+        let inner_1 = Path::circle(center, HERO_INNER_RING_1_RADIUS * scale);
         frame.stroke(
             &inner_1,
             Stroke::default()
@@ -114,13 +112,34 @@ impl<Message> canvas::Program<Message> for HeroScanRing {
                 .with_color(theme::with_alpha(theme::PRIMARY, 0.28)),
         );
 
-        let inner_2 = Path::circle(center, 84.0 * scale);
+        let inner_2 = Path::circle(center, HERO_INNER_RING_2_RADIUS * scale);
         frame.stroke(
             &inner_2,
             Stroke::default()
                 .with_width(1.0 * scale)
                 .with_color(theme::with_alpha(theme::PRIMARY_CONTAINER, 0.35)),
         );
+    }
+}
+
+impl<Message> canvas::Program<Message> for HeroScanRing {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let scale = bounds.width.min(bounds.height) / HERO_BASE_DIMENSION;
+
+        self.draw_backdrop(&mut frame, center, scale);
+        self.draw_primary_track(&mut frame, center, scale);
+        Self::draw_inner_rings(&mut frame, center, scale);
 
         vec![frame.into_geometry()]
     }
@@ -147,13 +166,13 @@ impl<Message> canvas::Program<Message> for ModuleGaugeRing {
     ) -> Vec<Geometry<Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
         let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let radius = (bounds.width.min(bounds.height) / 2.0) - 4.0;
+        let radius = (bounds.width.min(bounds.height) / 2.0) - GAUGE_STROKE_WIDTH;
 
         let track = Path::circle(center, radius);
         frame.stroke(
             &track,
             Stroke::default()
-                .with_width(4.0)
+                .with_width(GAUGE_STROKE_WIDTH)
                 .with_color(self.track_color),
         );
 
@@ -172,7 +191,7 @@ impl<Message> canvas::Program<Message> for ModuleGaugeRing {
             frame.stroke(
                 &arc_path,
                 Stroke::default()
-                    .with_width(4.0)
+                    .with_width(GAUGE_STROKE_WIDTH)
                     .with_line_cap(LineCap::Round)
                     .with_color(self.color),
             );
