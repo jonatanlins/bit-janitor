@@ -80,7 +80,7 @@
 
           bit-janitor = pkgs.rustPlatform.buildRustPackage {
             pname = "bit-janitor";
-            version = "0.3.0"; # x-release-please-version
+            version = "0.4.0"; # x-release-please-version
             src = cleanSrc;
 
             cargoLock = {
@@ -129,7 +129,7 @@
 
           bit-janitor-cli = pkgs.rustPlatform.buildRustPackage {
             pname = "bit-janitor-cli";
-            version = "0.3.0"; # x-release-please-version
+            version = "0.4.0"; # x-release-please-version
             src = cleanSrc;
 
             cargoLock = {
@@ -316,7 +316,7 @@
 
           clippy = pkgs.rustPlatform.buildRustPackage {
             pname = "bit-janitor-clippy";
-            version = "0.3.0"; # x-release-please-version
+            version = "0.4.0"; # x-release-please-version
             src = cleanSrc;
 
             cargoLock = {
