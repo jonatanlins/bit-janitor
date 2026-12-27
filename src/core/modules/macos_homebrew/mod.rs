@@ -73,38 +73,6 @@ impl HomebrewModule {
         }
     }
 
-    fn build_brew_cleanup_item(
-        ctx: &ScanContext,
-        dry_run_info: (usize, u64),
-        cache_info: (bool, u64),
-    ) -> Option<ScanItem> {
-        let (dry_count, dry_bytes) = dry_run_info;
-        let (cache_valid, cache_bytes) = cache_info;
-        if dry_count == 0 && cache_bytes == 0 {
-            return None;
-        }
-        let title = if dry_count > 0 {
-            format!("Homebrew outdated bottles & downloads ({dry_count} item(s))")
-        } else {
-            "Homebrew download cache (`brew cleanup -s`)".to_string()
-        };
-        Some(ScanItem {
-            id: "homebrew:cleanup".to_string(),
-            title,
-            description: format!(
-                "Runs `brew cleanup -s` (cache: {}; preserves installed formulae and casks)",
-                ctx.paths.homebrew_cache_dir.display()
-            ),
-            path: cache_valid.then(|| ctx.paths.homebrew_cache_dir.clone()),
-            size_bytes: dry_bytes.max(cache_bytes),
-            size_estimated: dry_bytes > cache_bytes,
-            risk_level: RiskLevel::Safe,
-            selected_by_default: true,
-            opt_in: None,
-            requires_root: false,
-        })
-    }
-
     fn clean_brew_cli_item(
         ctx: &CleanContext,
         item: &ScanItem,
@@ -254,9 +222,11 @@ impl CleanerModule for HomebrewModule {
         let mut items = Vec::new();
         if has_brew {
             let dry_info = Self::query_brew_dry_run(ctx, &mut warnings)?;
-            if let Some(item) =
-                Self::build_brew_cleanup_item(ctx, dry_info, (cache_valid, cache_bytes))
-            {
+            if let Some(item) = parse::build_brew_cleanup_item(
+                &ctx.paths.homebrew_cache_dir,
+                dry_info,
+                (cache_valid, cache_bytes),
+            ) {
                 items.push(item);
             }
         } else if cache_valid && cache_bytes > 0 {

@@ -1,4 +1,5 @@
 mod batch;
+mod reconcile;
 #[cfg(test)]
 mod tests;
 
@@ -9,9 +10,10 @@ use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
     ScanItem,
 };
-use batch::{
-    QueuedPrivilegedEntry, ReconcileOptions, TaskBinding, mark_actions_failed,
-    reconcile_task_outcome, summarize_commands,
+use batch::QueuedPrivilegedEntry;
+use reconcile::{
+    LocalPrivilegedEntry, append_pending_placeholders, execute_local_privileged_tasks,
+    record_privileged_dry_run, summarize_commands,
 };
 use std::sync::Arc;
 
@@ -22,11 +24,6 @@ pub struct PendingAction {
     pub description: String,
     pub bytes_reclaimed: u64,
     pub bytes_estimated: bool,
-}
-
-struct LocalPrivilegedEntry {
-    action_indices: Vec<usize>,
-    task: PrivilegedTask,
 }
 
 /// Deep coordinator managing dry-run, unprivileged, and privileged task recording and reconciliation
@@ -77,6 +74,15 @@ impl ModuleCleanSession {
         self.report.errors.push(msg.into());
     }
 
+    fn record_action_with_log(&mut self, action: CleanActionResult, log_line: impl Into<String>) {
+        self.report.logs.push(log_line.into());
+        self.report.bytes_reclaimed = self
+            .report
+            .bytes_reclaimed
+            .saturating_add(action.bytes_reclaimed);
+        self.report.actions.push(action);
+    }
+
     /// Records a dry-run action and credits `bytes_reclaimed`.
     pub fn record_dry_run(
         &mut self,
@@ -87,16 +93,17 @@ impl ModuleCleanSession {
         command: Option<String>,
         log_line: impl Into<String>,
     ) {
-        self.report.logs.push(log_line.into());
-        self.report.bytes_reclaimed = self.report.bytes_reclaimed.saturating_add(bytes_reclaimed);
-        self.report.actions.push(CleanActionResult {
-            item_id: item_id.into(),
-            description: description.into(),
-            bytes_reclaimed,
-            bytes_estimated,
-            command,
-            status: ActionStatus::DryRun,
-        });
+        self.record_action_with_log(
+            CleanActionResult {
+                item_id: item_id.into(),
+                description: description.into(),
+                bytes_reclaimed,
+                bytes_estimated,
+                command,
+                status: ActionStatus::DryRun,
+            },
+            log_line,
+        );
     }
 
     /// Records an immediately completed unprivileged clean action.
@@ -109,16 +116,17 @@ impl ModuleCleanSession {
         command: Option<String>,
         log_line: impl Into<String>,
     ) {
-        self.report.logs.push(log_line.into());
-        self.report.bytes_reclaimed = self.report.bytes_reclaimed.saturating_add(bytes_reclaimed);
-        self.report.actions.push(CleanActionResult {
-            item_id: item_id.into(),
-            description: description.into(),
-            bytes_reclaimed,
-            bytes_estimated,
-            command,
-            status: ActionStatus::Cleaned,
-        });
+        self.record_action_with_log(
+            CleanActionResult {
+                item_id: item_id.into(),
+                description: description.into(),
+                bytes_reclaimed,
+                bytes_estimated,
+                command,
+                status: ActionStatus::Cleaned,
+            },
+            log_line,
+        );
     }
 
     /// Records a failed action with `bytes_reclaimed = 0` and pushes `error_msg` to `report.errors`
@@ -221,12 +229,12 @@ impl ModuleCleanSession {
         let backend = self.privilege_backend();
 
         if self.report.dry_run {
-            self.record_privileged_dry_run(backend, &cmd_summary, items);
+            record_privileged_dry_run(&mut self.report, backend, &cmd_summary, items);
             return;
         }
 
         let (action_indices, item_ids, total_est) =
-            self.append_pending_placeholders(&cmd_summary, items);
+            append_pending_placeholders(&mut self.report, &cmd_summary, items);
 
         let task = PrivilegedTask {
             module_id: self.report.module_id.clone(),
@@ -255,84 +263,15 @@ impl ModuleCleanSession {
         }
     }
 
-    fn record_privileged_dry_run(
-        &mut self,
-        backend: &str,
-        cmd_summary: &str,
-        items: Vec<PendingAction>,
-    ) {
-        self.report.logs.push(format!(
-            "[dry-run] Would execute ({backend}): {cmd_summary}"
-        ));
-        for item in items {
-            self.report.bytes_reclaimed = self
-                .report
-                .bytes_reclaimed
-                .saturating_add(item.bytes_reclaimed);
-            self.report.actions.push(CleanActionResult {
-                item_id: item.item_id,
-                description: item.description,
-                bytes_reclaimed: item.bytes_reclaimed,
-                bytes_estimated: item.bytes_estimated,
-                command: Some(cmd_summary.to_string()),
-                status: ActionStatus::DryRun,
-            });
-        }
-    }
-
-    fn append_pending_placeholders(
-        &mut self,
-        cmd_summary: &str,
-        items: Vec<PendingAction>,
-    ) -> (Vec<usize>, Vec<String>, u64) {
-        let mut total_est = 0u64;
-        let mut item_ids = Vec::with_capacity(items.len());
-        let mut action_indices = Vec::with_capacity(items.len());
-
-        for item in items {
-            total_est = total_est.saturating_add(item.bytes_reclaimed);
-            item_ids.push(item.item_id.clone());
-            action_indices.push(self.report.actions.len());
-            self.report.actions.push(CleanActionResult {
-                item_id: item.item_id,
-                description: item.description,
-                bytes_reclaimed: item.bytes_reclaimed,
-                bytes_estimated: item.bytes_estimated,
-                command: Some(cmd_summary.to_string()),
-                status: ActionStatus::Skipped,
-            });
-        }
-
-        (action_indices, item_ids, total_est)
-    }
-
     /// Finalizes the session, executing any standalone privileged tasks once via
     /// [`CommandRunner::run_privileged_tasks`] and reconciling their outcomes.
     pub fn finish(mut self) -> CleanReport {
         if !self.report.dry_run && !self.local_tasks.is_empty() {
-            let tasks: Vec<PrivilegedTask> =
-                self.local_tasks.iter().map(|e| e.task.clone()).collect();
-            let opts = ReconcileOptions {
-                backend: self.runner.privilege_backend_label(),
-                success_verb: "Executed",
-            };
-            match self.runner.run_privileged_tasks(&tasks) {
-                Ok(outcomes) => {
-                    for (idx, entry) in self.local_tasks.iter().enumerate() {
-                        let binding = TaskBinding {
-                            task: &entry.task,
-                            action_indices: &entry.action_indices,
-                        };
-                        reconcile_task_outcome(&mut self.report, binding, outcomes.get(idx), opts);
-                    }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    for entry in &self.local_tasks {
-                        mark_actions_failed(&mut self.report, &entry.action_indices, &msg);
-                    }
-                }
-            }
+            execute_local_privileged_tasks(
+                self.runner.as_ref(),
+                &mut self.report,
+                &self.local_tasks,
+            );
         }
 
         self.report

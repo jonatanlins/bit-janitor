@@ -1,6 +1,42 @@
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_sample_list;
+use crate::core::types::{RiskLevel, ScanItem};
 use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct DnfBins {
+    pub(super) dnf5: Option<String>,
+    pub(super) dnf4: Option<String>,
+}
+
+impl DnfBins {
+    pub(super) fn primary(&self) -> Option<&str> {
+        self.dnf5.as_deref().or(self.dnf4.as_deref())
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.dnf5.is_some() || self.dnf4.is_some()
+    }
+}
+
+pub(super) fn make_dnf_cache_item(id: &str, title: &str, dir: &Path, bytes: u64) -> ScanItem {
+    ScanItem {
+        id: id.to_string(),
+        title: title.to_string(),
+        description: format!(
+            "Cached metadata and RPMs in {} (cleaned via clean all)",
+            dir.display()
+        ),
+        path: Some(dir.to_path_buf()),
+        size_bytes: bytes,
+        size_estimated: false,
+        risk_level: RiskLevel::Safe,
+        selected_by_default: true,
+        opt_in: None,
+        requires_root: true,
+    }
+}
 
 /// Summary of an `rpm-ostree` deployment parsed from `rpm-ostree status --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

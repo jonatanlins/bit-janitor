@@ -1,28 +1,12 @@
 use super::FedoraDnfModule;
 use super::parse::{
-    OstreeDeployment, format_pkg_sample, parse_dnf_unneeded_output, parse_rpm_ostree_deployments,
-    removable_ostree_versions,
+    DnfBins, OstreeDeployment, format_pkg_sample, make_dnf_cache_item, parse_dnf_unneeded_output,
+    parse_rpm_ostree_deployments, removable_ostree_versions,
 };
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::measure_cache_dir_cancellable;
 use crate::core::types::{OptInKind, RiskLevel, ScanContext, ScanItem, ScanReport};
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct DnfBins {
-    pub(super) dnf5: Option<String>,
-    pub(super) dnf4: Option<String>,
-}
-
-impl DnfBins {
-    pub(super) fn primary(&self) -> Option<&str> {
-        self.dnf5.as_deref().or(self.dnf4.as_deref())
-    }
-
-    fn any(&self) -> bool {
-        self.dnf5.is_some() || self.dnf4.is_some()
-    }
-}
 
 struct OstreeProbe {
     has_bin: bool,
@@ -178,24 +162,6 @@ fn scan_dnf_caches(
         ));
     }
     Ok(())
-}
-
-fn make_dnf_cache_item(id: &str, title: &str, dir: &std::path::Path, bytes: u64) -> ScanItem {
-    ScanItem {
-        id: id.to_string(),
-        title: title.to_string(),
-        description: format!(
-            "Cached metadata and RPMs in {} (cleaned via clean all)",
-            dir.display()
-        ),
-        path: Some(dir.to_path_buf()),
-        size_bytes: bytes,
-        size_estimated: false,
-        risk_level: RiskLevel::Safe,
-        selected_by_default: true,
-        opt_in: None,
-        requires_root: true,
-    }
 }
 
 fn scan_dnf_unneeded(

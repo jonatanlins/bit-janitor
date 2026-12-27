@@ -12,7 +12,8 @@ use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanReport,
 };
-use scan::{DnfBins, detect_dnf_bins};
+use parse::DnfBins;
+use scan::detect_dnf_bins;
 
 /// Cleaner module for Fedora Linux (`dnf`, `dnf5`, and `rpm-ostree` on Silverblue/Kinoite).
 #[derive(Debug, Default)]
