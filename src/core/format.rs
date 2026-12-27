@@ -78,6 +78,16 @@ pub fn checked_cutoff_days(
     now.checked_sub_signed(delta)
 }
 
+/// Formats up to `max_shown` comma-separated labels, appending ` (+N more)` when truncated.
+pub fn format_sample_list<S: AsRef<str>>(items: &[S], max_shown: usize) -> String {
+    let shown: Vec<&str> = items.iter().take(max_shown).map(AsRef::as_ref).collect();
+    if items.len() > max_shown {
+        format!("{} (+{} more)", shown.join(", "), items.len() - max_shown)
+    } else {
+        shown.join(", ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +132,16 @@ mod tests {
         assert_eq!(checked_cutoff_days(now, u64::MAX), None);
         assert_eq!(checked_cutoff_days(now, i64::MAX as u64), None);
         assert_eq!(checked_cutoff_days(now, 100_000_000_000_000), None);
+    }
+
+    #[test]
+    fn formats_sample_lists_with_and_without_truncation() {
+        assert_eq!(format_sample_list::<&str>(&[], 3), "");
+        assert_eq!(format_sample_list(&["a", "b"], 3), "a, b");
+        assert_eq!(format_sample_list(&["a", "b", "c"], 3), "a, b, c");
+        assert_eq!(
+            format_sample_list(&["a", "b", "c", "d", "e"], 3),
+            "a, b, c (+2 more)"
+        );
     }
 }
