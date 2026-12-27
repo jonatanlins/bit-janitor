@@ -299,7 +299,7 @@ bit-janitor clean --include-xcode-archives --include-apfs-snapshots  # macOS
 
 See [docs/architecture.md](./docs/architecture.md), [ADR-0001](./docs/adr/0001-initial-architecture.md), [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md), [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md), and [ADR-0005](./docs/adr/0005-systemd-run0-privilege-escalation.md):
 
-- `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform.rs`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
+- `src/core/` (`bit_janitor::core`) — Decoupled cleaning engine, capability detector (`platform/`), `CleanerModule` trait, `CommandRunner` abstraction (`SystemCommandRunner` + `MockCommandRunner`), safety guards, and all 16 cleaner modules.
 - `src/cli/` (`bit_janitor::cli`) — `clap` CLI (`modules`, `scan`, `clean`) and human/JSON formatters.
 - `src/gui/` (`bit_janitor::gui`, feature `gui`) — Iced 0.14 dark-mode GUI ("Midnight Utility System") with persistent navigation + root/data volume telemetry sidebar, Smart Scan circular hero ring + responsive module gauge card grid, Module Detail table with retention/min-age controls and warnings, dynamic Caution confirmation modal, full-page timestamped Execution Logs with severity filters, and Coming Soon roadmap previews.
 - `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
