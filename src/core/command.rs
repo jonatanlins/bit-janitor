@@ -149,6 +149,128 @@ const MACOS_UNPRIVILEGED_FALLBACK_PATHS: &[&str] = &[
     "/Applications/Docker.app/Contents/Resources/bin",
 ];
 
+#[derive(Clone, Copy)]
+struct CaptureOptions {
+    allow_nonzero: bool,
+    allow_cancel: bool,
+}
+
+fn map_spawn_error(program: &str, err: std::io::Error) -> CleanerError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        CleanerError::CommandNotFound {
+            program: program.to_string(),
+        }
+    } else {
+        CleanerError::io(program, err)
+    }
+}
+
+fn read_child_pipes(
+    stdout_pipe: Option<std::process::ChildStdout>,
+    stderr_pipe: Option<std::process::ChildStderr>,
+) -> (Vec<u8>, Vec<u8>) {
+    std::thread::scope(|scope| {
+        let out_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        (
+            out_handle.join().unwrap_or_default(),
+            err_handle.join().unwrap_or_default(),
+        )
+    })
+}
+
+fn run_cancellable_command(
+    mut cmd: Command,
+    program: &str,
+    token: &CancelToken,
+) -> Result<(i32, Option<i32>, String, String)> {
+    token.check()?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|e| map_spawn_error(program, e))?;
+    let pid = child.id();
+    if !token.register_pgid(pid) {
+        CancelToken::kill_process_group(pid);
+        let _ = child.wait();
+        return Err(CleanerError::Cancelled);
+    }
+
+    let (stdout_buf, stderr_buf) = read_child_pipes(child.stdout.take(), child.stderr.take());
+    let status = loop {
+        if let Some(status) = token.try_wait_and_unregister(&mut child, program)? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    token.check()?;
+
+    Ok((
+        status.code().unwrap_or(-1),
+        status.code(),
+        String::from_utf8_lossy(&stdout_buf).into_owned(),
+        String::from_utf8_lossy(&stderr_buf).into_owned(),
+    ))
+}
+
+fn run_interactive_sudo_batch(script: &str, gui_alt: &str) -> Result<CommandOutput> {
+    let child = Command::new("sudo")
+        .args(["--", "sh", "-u", "-c", script])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CleanerError::PrivilegeEscalationFailed {
+                    backend: "sudo".to_string(),
+                    reason: "sudo is not installed".to_string(),
+                    hint: Some(format!("Install `sudo` or run with {gui_alt}.")),
+                }
+            } else {
+                CleanerError::io("sudo", e)
+            }
+        })?;
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| CleanerError::io("sudo", e))?;
+    let status_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    if !output.status.success() {
+        return Err(CleanerError::PrivilegeEscalationFailed {
+            backend: "sudo".to_string(),
+            reason: format!(
+                "sudo authentication cancelled or failed (exit {status_code}; see terminal output)"
+            ),
+            hint: Some(format!(
+                "Verify your password/sudoers permissions or run with {gui_alt}."
+            )),
+        });
+    }
+
+    Ok(CommandOutput {
+        status_code,
+        stdout,
+        stderr: String::new(),
+    })
+}
+
 /// Production [`CommandRunner`] executing real host binaries and privileged batches.
 #[derive(Debug, Clone)]
 pub struct SystemCommandRunner {
@@ -312,55 +434,16 @@ impl SystemCommandRunner {
         };
 
         if !self.non_interactive && stdin_is_tty() {
-            let child = Command::new("sudo")
-                .args(["--", "sh", "-u", "-c", script])
-                .env("LC_ALL", "C")
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .stdout(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        CleanerError::PrivilegeEscalationFailed {
-                            backend: "sudo".to_string(),
-                            reason: "sudo is not installed".to_string(),
-                            hint: Some(format!("Install `sudo` or run with {gui_alt}.")),
-                        }
-                    } else {
-                        CleanerError::io("sudo", e)
-                    }
-                })?;
-
-            let output = child
-                .wait_with_output()
-                .map_err(|e| CleanerError::io("sudo", e))?;
-            let status_code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-
-            if !output.status.success() {
-                return Err(CleanerError::PrivilegeEscalationFailed {
-                    backend: "sudo".to_string(),
-                    reason: format!(
-                        "sudo authentication cancelled or failed (exit {status_code}; see terminal output)"
-                    ),
-                    hint: Some(format!(
-                        "Verify your password/sudoers permissions or run with {gui_alt}."
-                    )),
-                });
-            }
-
-            return Ok(CommandOutput {
-                status_code,
-                stdout,
-                stderr: String::new(),
-            });
+            return run_interactive_sudo_batch(script, gui_alt);
         }
 
         self.run_capture(
             "sudo",
             &["-n", "--", "sh", "-u", "-c", script],
-            false,
-            false,
+            CaptureOptions {
+                allow_nonzero: false,
+                allow_cancel: false,
+            },
         )
         .map_err(|err| classify_sudo_failure(err, platform))
     }
@@ -369,8 +452,7 @@ impl SystemCommandRunner {
         &self,
         program: &str,
         args: &[&str],
-        allow_nonzero: bool,
-        allow_cancel: bool,
+        opts: CaptureOptions,
     ) -> Result<CommandOutput> {
         let mut cmd = Command::new(program);
         cmd.args(args).env("LC_ALL", "C").stdin(Stdio::null());
@@ -379,83 +461,11 @@ impl SystemCommandRunner {
             cmd.env("PATH", Self::augmented_macos_path());
         }
 
-        let cancel_token = if allow_cancel {
-            self.cancel.as_ref()
-        } else {
-            None
-        };
-
+        let cancel_token = opts.allow_cancel.then_some(self.cancel.as_ref()).flatten();
         let (status_code, status_opt, stdout, stderr) = if let Some(token) = cancel_token {
-            token.check()?;
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            #[cfg(unix)]
-            cmd.process_group(0);
-
-            let mut child = cmd.spawn().map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    CleanerError::CommandNotFound {
-                        program: program.to_string(),
-                    }
-                } else {
-                    CleanerError::io(program, e)
-                }
-            })?;
-
-            let pid = child.id();
-            if !token.register_pgid(pid) {
-                CancelToken::kill_process_group(pid);
-                let _ = child.wait();
-                return Err(CleanerError::Cancelled);
-            }
-
-            let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
-            let (stdout_buf, stderr_buf) = std::thread::scope(|scope| {
-                let out_handle = scope.spawn(|| {
-                    let mut buf = Vec::new();
-                    if let Some(mut pipe) = stdout_pipe {
-                        let _ = pipe.read_to_end(&mut buf);
-                    }
-                    buf
-                });
-                let err_handle = scope.spawn(|| {
-                    let mut buf = Vec::new();
-                    if let Some(mut pipe) = stderr_pipe {
-                        let _ = pipe.read_to_end(&mut buf);
-                    }
-                    buf
-                });
-                (
-                    out_handle.join().unwrap_or_default(),
-                    err_handle.join().unwrap_or_default(),
-                )
-            });
-
-            let status = loop {
-                if let Some(status) = token.try_wait_and_unregister(&mut child, program)? {
-                    break status;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-
-            token.check()?;
-
-            (
-                status.code().unwrap_or(-1),
-                status.code(),
-                String::from_utf8_lossy(&stdout_buf).into_owned(),
-                String::from_utf8_lossy(&stderr_buf).into_owned(),
-            )
+            run_cancellable_command(cmd, program, token)?
         } else {
-            let output = cmd.output().map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    CleanerError::CommandNotFound {
-                        program: program.to_string(),
-                    }
-                } else {
-                    CleanerError::io(program, e)
-                }
-            })?;
+            let output = cmd.output().map_err(|e| map_spawn_error(program, e))?;
             (
                 output.status.code().unwrap_or(-1),
                 output.status.code(),
@@ -464,7 +474,7 @@ impl SystemCommandRunner {
             )
         };
 
-        if !allow_nonzero && status_code != 0 {
+        if !opts.allow_nonzero && status_code != 0 {
             return Err(CleanerError::CommandFailed {
                 program: program.to_string(),
                 args: args.iter().map(|s| (*s).to_string()).collect(),
@@ -483,31 +493,36 @@ impl SystemCommandRunner {
             stderr,
         })
     }
-}
 
-impl CommandRunner for SystemCommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        self.run_capture(program, args, false, true)
-    }
-
-    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        self.run_capture(program, args, true, true)
-    }
-
-    fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
-        if tasks.is_empty() {
-            return Ok(Vec::new());
+    fn execute_escalated_batch(
+        &self,
+        escalator: EffectiveEscalator,
+        tasks: &[PrivilegedTask],
+        nonce: &str,
+    ) -> Result<CommandOutput> {
+        let no_cancel = CaptureOptions {
+            allow_nonzero: false,
+            allow_cancel: false,
+        };
+        if escalator == EffectiveEscalator::Osascript {
+            let applescript = build_osascript_resilient_script(tasks, nonce)?;
+            let bin = if Self::is_executable_file(Path::new("/usr/bin/osascript")) {
+                "/usr/bin/osascript"
+            } else {
+                "osascript"
+            };
+            return self
+                .run_capture(bin, &["-e", &applescript], no_cancel)
+                .map_err(classify_osascript_failure);
         }
 
-        let nonce = generate_batch_nonce();
-        let output = match self.effective_escalator()? {
+        let script = build_resilient_privileged_batch_script(tasks, nonce);
+        match escalator {
             EffectiveEscalator::DirectRoot => {
-                let script = build_resilient_privileged_batch_script(tasks, &nonce);
-                self.run_capture("sh", &["-u", "-c", &script], false, false)?
+                self.run_capture("sh", &["-u", "-c", &script], no_cancel)
             }
-            EffectiveEscalator::Run0 => {
-                let script = build_resilient_privileged_batch_script(tasks, &nonce);
-                self.run_capture(
+            EffectiveEscalator::Run0 => self
+                .run_capture(
                     "run0",
                     &[
                         "--background=",
@@ -518,35 +533,54 @@ impl CommandRunner for SystemCommandRunner {
                         "-c",
                         &script,
                     ],
-                    false,
-                    false,
+                    no_cancel,
                 )
-                .map_err(classify_run0_failure)?
-            }
+                .map_err(classify_run0_failure),
             EffectiveEscalator::Pkexec => {
-                let script = build_resilient_privileged_batch_script(tasks, &nonce);
                 let pkexec_bin = Self::resolve_pkexec_binary()
                     .1
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "pkexec".to_string());
-                self.run_capture(&pkexec_bin, &["sh", "-u", "-c", &script], false, false)
-                    .map_err(classify_pkexec_failure)?
+                self.run_capture(&pkexec_bin, &["sh", "-u", "-c", &script], no_cancel)
+                    .map_err(classify_pkexec_failure)
             }
-            EffectiveEscalator::Osascript => {
-                let applescript = build_osascript_resilient_script(tasks, &nonce)?;
-                let osascript_bin = if Self::is_executable_file(Path::new("/usr/bin/osascript")) {
-                    "/usr/bin/osascript"
-                } else {
-                    "osascript"
-                };
-                self.run_capture(osascript_bin, &["-e", &applescript], false, false)
-                    .map_err(classify_osascript_failure)?
-            }
-            EffectiveEscalator::Sudo => {
-                let script = build_resilient_privileged_batch_script(tasks, &nonce);
-                self.run_sudo_batch(&script)?
-            }
-        };
+            EffectiveEscalator::Sudo => self.run_sudo_batch(&script),
+            EffectiveEscalator::Osascript => unreachable!(),
+        }
+    }
+}
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.run_capture(
+            program,
+            args,
+            CaptureOptions {
+                allow_nonzero: false,
+                allow_cancel: true,
+            },
+        )
+    }
+
+    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.run_capture(
+            program,
+            args,
+            CaptureOptions {
+                allow_nonzero: true,
+                allow_cancel: true,
+            },
+        )
+    }
+
+    fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nonce = generate_batch_nonce();
+        let escalator = self.effective_escalator()?;
+        let output = self.execute_escalated_batch(escalator, tasks, &nonce)?;
 
         Ok(parse_resilient_privileged_batch_output(
             &output.stdout,
@@ -724,6 +758,38 @@ impl MockCommandRunner {
             .clone()
     }
 
+    fn resolve_mock_result(
+        program: &str,
+        owned_args: Vec<String>,
+        allow_nonzero: bool,
+        res: std::result::Result<CommandOutput, String>,
+    ) -> Result<CommandOutput> {
+        match res {
+            Ok(out) if !allow_nonzero && !out.success() => Err(CleanerError::CommandFailed {
+                program: program.to_string(),
+                args: owned_args,
+                status: Some(out.status_code),
+                stderr: if out.stderr.trim().is_empty() {
+                    out.stdout.trim().to_string()
+                } else {
+                    out.stderr.trim().to_string()
+                },
+            }),
+            Ok(out) => Ok(out),
+            Err(stderr) if allow_nonzero => Ok(CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr,
+            }),
+            Err(stderr) => Err(CleanerError::CommandFailed {
+                program: program.to_string(),
+                args: owned_args,
+                status: Some(1),
+                stderr,
+            }),
+        }
+    }
+
     fn run_internal(
         &self,
         program: &str,
@@ -736,59 +802,24 @@ impl MockCommandRunner {
             .expect("lock recorded")
             .push((program.to_string(), owned_args.clone()));
 
-        let resolve_result = |res: std::result::Result<CommandOutput, String>| match res {
-            Ok(out) => {
-                if !allow_nonzero && !out.success() {
-                    Err(CleanerError::CommandFailed {
-                        program: program.to_string(),
-                        args: owned_args.clone(),
-                        status: Some(out.status_code),
-                        stderr: if out.stderr.trim().is_empty() {
-                            out.stdout.trim().to_string()
-                        } else {
-                            out.stderr.trim().to_string()
-                        },
-                    })
-                } else {
-                    Ok(out)
-                }
-            }
-            Err(stderr) => {
-                if allow_nonzero {
-                    Ok(CommandOutput {
-                        status_code: 1,
-                        stdout: String::new(),
-                        stderr,
-                    })
-                } else {
-                    Err(CleanerError::CommandFailed {
-                        program: program.to_string(),
-                        args: owned_args.clone(),
-                        status: Some(1),
-                        stderr,
-                    })
-                }
-            }
-        };
-
-        if let Some(res) = self
+        let exact = self
             .exact_responses
             .lock()
             .expect("lock exact")
             .get(&(program.to_string(), owned_args.clone()))
-            .cloned()
-        {
-            return resolve_result(res);
+            .cloned();
+        if let Some(res) = exact {
+            return Self::resolve_mock_result(program, owned_args, allow_nonzero, res);
         }
 
-        if let Some(res) = self
+        let fallback = self
             .program_responses
             .lock()
             .expect("lock program")
             .get(program)
-            .cloned()
-        {
-            return resolve_result(res);
+            .cloned();
+        if let Some(res) = fallback {
+            return Self::resolve_mock_result(program, owned_args, allow_nonzero, res);
         }
 
         if self.command_exists(program) {
