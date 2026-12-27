@@ -1,6 +1,6 @@
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
-use crate::gui::app::{App, Message};
+use crate::gui::state::{App, Message};
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill};

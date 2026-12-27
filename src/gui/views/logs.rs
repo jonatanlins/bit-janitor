@@ -1,5 +1,5 @@
 use crate::core::format::format_bytes;
-use crate::gui::app::{App, LogCategory, LogFilter, Message};
+use crate::gui::state::{App, LogCategory, LogFilter, Message};
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill};

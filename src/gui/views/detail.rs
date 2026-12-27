@@ -1,8 +1,8 @@
 use crate::core::format::format_bytes;
 use crate::core::types::{RetentionMode, RetentionUnit};
-use crate::gui::app::{App, Message, NavPage};
 use crate::gui::copy::shorten_home_path;
-use crate::gui::views::overview::{category_badge, privilege_badge, risk_badge};
+use crate::gui::state::{App, Message, NavPage};
+use crate::gui::views::components::{category_badge, privilege_badge, risk_badge};
 use crate::gui::{icons, theme};
 use iced::widget::{button, checkbox, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill, FillPortion};

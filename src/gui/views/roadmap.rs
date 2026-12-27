@@ -1,4 +1,4 @@
-use crate::gui::app::Message;
+use crate::gui::state::Message;
 use crate::gui::{icons, theme};
 use iced::widget::{column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill, FillPortion};

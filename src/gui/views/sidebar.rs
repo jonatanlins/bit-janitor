@@ -1,6 +1,6 @@
 use crate::core::format::format_bytes;
 use crate::core::sys::primary_disk_label;
-use crate::gui::app::{App, Message, NavPage};
+use crate::gui::state::{App, Message, NavPage};
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, progress_bar, row, space, text};
 use iced::{Alignment, Element, Fill};
