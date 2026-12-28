@@ -10,7 +10,7 @@ use bit_janitor::core::Engine;
 use bit_janitor::core::cancel::CancelToken;
 use bit_janitor::core::command::{
     CommandRunner, CommandSpec, EffectiveEscalator, HostPlatform, MockCommandRunner, PkexecStatus,
-    PrivilegeEscalator, PrivilegedTaskOutcome,
+    PrivilegeEscalator,
 };
 use bit_janitor::core::error::CleanerError;
 use bit_janitor::core::format::{checked_cutoff_days, format_bytes, parse_human_size};
@@ -21,7 +21,7 @@ use bit_janitor::core::modules::{
 };
 use bit_janitor::core::platform::{HostCapabilities, HostPaths, LinuxDistro, OsReleaseInfo};
 use bit_janitor::core::privilege::{
-    EscalationEnvironment, build_osascript_resilient_script,
+    EscalationEnvironment, PrivilegedTaskOutcome, build_osascript_resilient_script,
     build_resilient_privileged_batch_script, classify_osascript_failure, classify_pkexec_failure,
     classify_run0_failure, classify_sudo_failure, escape_applescript_string,
     parse_resilient_privileged_batch_output, resolve_effective_escalator, shell_quote,
@@ -421,11 +421,18 @@ fn cli_clean_confirmation_dry_run_yes_json_and_error_exit_contract() {
         PrivilegeEscalator::Sudo
     );
 
-    // 6. When a clean action fails, JSON is still written AND run_with returns CommandFailed(status=1)
+    // 6. When a clean action fails, JSON is still written AND run_with returns CleanFailed
     let fail_file = dir.path().join(".cache/pip/wheel.whl");
     write_file(&fail_file, &[b'p'; 512]);
-    let fail_cmd =
-        Cli::try_parse_from(["bit-janitor", "clean", "--json", "-m", "dev_caches"]).expect("p");
+    let fail_cmd = Cli::try_parse_from([
+        "bit-janitor",
+        "clean",
+        "--yes",
+        "--json",
+        "-m",
+        "dev_caches",
+    ])
+    .expect("p");
     let failing_runner = Arc::new(MockCommandRunner::new().on_command(
         "pip",
         &["cache", "purge"],
@@ -447,14 +454,7 @@ fn cli_clean_confirmation_dry_run_yes_json_and_error_exit_contract() {
         &mut fail_out,
     )
     .expect_err("clean error must return Err");
-    assert!(matches!(
-        err,
-        CleanerError::CommandFailed {
-            ref program,
-            status: Some(1),
-            ..
-        } if program == "bit-janitor"
-    ));
+    assert!(matches!(err, CleanerError::CleanFailed));
     let json_val: serde_json::Value = serde_json::from_slice(&fail_out).expect("json emitted");
     assert_eq!(json_val["dry_run"], false);
     assert!(
@@ -788,7 +788,6 @@ fn privilege_resolution_matrix_and_classifiers_are_locked() {
     let tasks = vec![
         PrivilegedTask {
             module_id: "m1".into(),
-            item_id: "m1:a".into(),
             item_ids: vec!["m1:a".into()],
             description: "task 1".into(),
             estimated_bytes: 10,
@@ -796,7 +795,6 @@ fn privilege_resolution_matrix_and_classifiers_are_locked() {
         },
         PrivilegedTask {
             module_id: "m2".into(),
-            item_id: "m2:b".into(),
             item_ids: vec!["m2:b".into()],
             description: "task 2".into(),
             estimated_bytes: 20,
@@ -928,7 +926,10 @@ fn selection_and_standalone_session_contract() {
         warnings: vec![],
     };
 
-    let mut sel = CleanupSelection::from_reports(vec![report.clone()]);
+    let mut sel = CleanupSelection::from_reports_with_selection(
+        vec![report.clone()],
+        &ItemSelection::default(),
+    );
     assert_eq!(sel.summary().selected_bytes, 100);
     assert!(!sel.summary().has_caution);
     assert!(!sel.summary().requires_root);
@@ -1002,7 +1003,6 @@ fn selection_and_standalone_session_contract() {
     let ctx = CleanContext::new(ScanContext::for_home(runner, dir.path().to_path_buf()));
     let mut session = ModuleCleanSession::new(&StubMod, &ctx, false);
     session.submit_privileged(
-        "stub:1",
         "ok task",
         vec![CommandSpec::new("true", Vec::<String>::new(), true)],
         vec![PendingAction {
@@ -1014,7 +1014,6 @@ fn selection_and_standalone_session_contract() {
         None,
     );
     session.submit_privileged(
-        "stub:2",
         "bad task",
         vec![CommandSpec::new("false", Vec::<String>::new(), true)],
         vec![PendingAction {
@@ -1282,13 +1281,16 @@ fn gui_app_state_transitions_and_copy_contract() {
     assert_eq!(app.phase, AppPhase::Idle);
     assert_eq!(app.selection.summary().selected_bytes, 2048);
 
-    // Retention clamps [1, 50]
+    // Retention clamps [1, 50] and restarts scan immediately
     let _ = app.update(Message::AdjustKeepGenerations(-100));
     assert_eq!(app.keep_generations, 1);
+    assert_eq!(app.phase, AppPhase::Scanning);
     let _ = app.update(Message::AdjustKeepGenerations(100));
     assert_eq!(app.keep_generations, 50);
     let _ = app.update(Message::AdjustOlderThanDays(Some(30)));
     assert_eq!(app.older_than_days, Some(30));
+    app.phase = AppPhase::Idle;
+    app.active_scan_cancel = None;
 
     // Modals and Escape precedence
     let _ = app.update(Message::OpenCleanModal);

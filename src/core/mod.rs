@@ -32,12 +32,6 @@ pub struct Engine {
     modules: Vec<Box<dyn CleanerModule>>,
 }
 
-impl Default for Engine {
-    fn default() -> Self {
-        Self::default_modules()
-    }
-}
-
 impl Engine {
     /// Creates an [`Engine`] probing live host capabilities and registering relevant modules.
     pub fn default_modules() -> Self {
@@ -152,20 +146,21 @@ impl Engine {
         let selected = self.select_modules(filter_modules)?;
         let mut reports = Vec::with_capacity(selected.len());
         for module in selected {
-            ctx.check_cancelled()?;
+            ctx.cancel.check()?;
             match module.scan(ctx) {
                 Ok(report) => reports.push(report),
                 Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => {
                     let msg = err.to_string();
-                    reports.push(ScanReport::unavailable(
+                    reports.push(ScanReport::unavailable_on(
                         module,
+                        ctx.platform,
                         format!("Scan failed: {msg}"),
                         vec![msg],
                     ));
                 }
             }
-            ctx.check_cancelled()?;
+            ctx.cancel.check()?;
         }
         Ok(reports)
     }
@@ -193,7 +188,7 @@ impl Engine {
                 Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
                 Err(err) => reports.push(CleanReport {
                     module_id: module.id().to_string(),
-                    module_name: module.name().to_string(),
+                    module_name: module.name_for(ctx.scan.platform).to_string(),
                     dry_run,
                     actions: Vec::new(),
                     bytes_reclaimed: 0,

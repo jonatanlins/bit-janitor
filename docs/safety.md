@@ -16,9 +16,11 @@ Direct deletion helpers in `src/core/safety/` reject:
 
 - Nix internals: `/nix/store`, `/nix/var/nix/profiles`.
 - Package and system databases: `/var/lib/rpm`, `/var/lib/dnf`, `/var/lib/pacman`, `/var/cache/pacman/pkg`, `/var/lib/flatpak`.
-- Linux system roots: `/`, `/root`, `/etc`, `/var/cache`, `/var/cache/dnf`, `/var/cache/libdnf5`, `/var/cache/zypp`, `/var/lib/systemd`, `/tmp`.
+- Linux system roots: `/`, `/root`, `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/var/cache`, `/var/cache/dnf`, `/var/cache/libdnf5`, `/var/cache/zypp`, `/var/lib/systemd`, `/tmp`.
 - macOS system and SIP paths: `/System`, `/System/Library`, `/System/Applications`, `/Library`, `/Applications`, `/Users`, `/Volumes`, `/private/*`.
 - User roots (case-insensitive on macOS APFS): `$HOME`, `~/Library`, `~/Library/Caches`, `~/Library/Logs`, `~/Library/Developer`, `~/Library/Developer/Xcode`, `~/Documents`, `~/Desktop`, `~/Downloads`, and similar protected folders.
+
+Direct removals in temp, trash, and GC-root directories also enforce strict base-directory containment so paths cannot escape their target root.
 
 ## Single-Prompt, Task-Resilient Elevation
 

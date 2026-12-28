@@ -134,3 +134,32 @@ fn reports_unavailable_on_linux_and_when_absent_on_macos() {
         ScanContext::for_macos_home(Arc::new(MockCommandRunner::new()), dir.path().to_path_buf());
     assert!(!HomebrewModule::new().scan(&mac_ctx).unwrap().available);
 }
+
+#[test]
+fn brew_cleanup_reports_zero_when_nothing_is_freed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("Users/alice");
+    fs::create_dir_all(&home).unwrap();
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("brew")
+            .on_command(
+                "brew",
+                &["cleanup", "-s", "-n"],
+                Ok(CommandOutput::ok(
+                    "Would remove: /opt/homebrew/foo\n==> This operation would free approximately 500MB of disk space.\n",
+                )),
+            )
+            .on_command("brew", &["cleanup", "-s"], Ok(CommandOutput::ok(""))),
+    );
+    let ctx = ScanContext::for_macos_home(runner, home);
+    let module = HomebrewModule::new();
+    let scan = module.scan(&ctx).expect("scan");
+    assert_eq!(scan.items.len(), 1);
+    assert!(scan.items[0].size_bytes > 0);
+
+    let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+    assert!(clean.errors.is_empty());
+    assert_eq!(clean.bytes_reclaimed, 0);
+}

@@ -2,7 +2,7 @@ use super::CoredumpsModule;
 use super::parse::parse_coredumpctl_list_summary;
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
-use crate::core::types::{RiskLevel, ScanContext, ScanItem, ScanReport};
+use crate::core::types::{ScanContext, ScanItem, ScanReport};
 use std::fs;
 use std::io::ErrorKind;
 
@@ -49,18 +49,17 @@ pub(super) fn scan_coredumps(module: &CoredumpsModule, ctx: &ScanContext) -> Res
     };
 
     if counts.count > 0 {
-        items.push(ScanItem {
-            id: "coredumps:systemd".to_string(),
-            title: format!("Systemd coredumps ({} file(s))", counts.count),
-            description: format!("Crash dumps in {}", ctx.paths.coredump_dir.display()),
-            path: Some(ctx.paths.coredump_dir.clone()),
-            size_bytes: counts.total_bytes,
-            size_estimated: counts.size_estimated,
-            risk_level: RiskLevel::Safe,
-            selected_by_default: true,
-            opt_in: None,
-            requires_root: true,
-        });
+        items.push(
+            ScanItem::new(
+                "coredumps:systemd",
+                format!("Systemd coredumps ({} file(s))", counts.count),
+                format!("Crash dumps in {}", ctx.paths.coredump_dir.display()),
+                counts.total_bytes,
+            )
+            .with_path(ctx.paths.coredump_dir.clone())
+            .with_estimated(counts.size_estimated)
+            .with_requires_root(true),
+        );
     }
 
     Ok(ScanReport::for_module(module, true, None, items, warnings))
@@ -132,7 +131,7 @@ fn scan_coredump_entries(ctx: &ScanContext, entries: fs::ReadDir) -> Result<(usi
     let mut count = 0usize;
     let mut total_bytes = 0u64;
     for entry_res in entries {
-        ctx.check_cancelled()?;
+        ctx.cancel.check()?;
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -169,7 +168,7 @@ fn query_coredumpctl_fallback(
             (result.count, result.total_bytes) = parse_coredumpctl_list_summary(&out.stdout);
         }
         Ok(out) => {
-            let combined = format!("{}\n{}", out.stdout, out.stderr);
+            let combined = out.combined();
             if !combined.to_ascii_lowercase().contains("no coredumps")
                 && (!skip_empty_warning || !combined.trim().is_empty())
             {

@@ -1,8 +1,9 @@
 use super::TrashModule;
 use crate::core::cancel::CancelToken;
+use crate::core::command::HostPlatform;
 use crate::core::error::Result;
-use crate::core::safety::{measure_path_bytes_cancellable, safe_remove_dir_contents_filtered};
-use crate::core::types::{RiskLevel, ScanItem, ScanReport};
+use crate::core::safety::safe_remove_dir_contents_filtered;
+use crate::core::types::ScanReport;
 use std::fs::{self, ReadDir};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -28,8 +29,9 @@ pub(super) fn scan_macos_trash(
     let entries = match open_macos_trash_dir(trash_dir) {
         MacOsTrashDir::Entries(rd) => rd,
         MacOsTrashDir::Empty(warnings) => {
-            return Ok(ScanReport::for_module(
+            return Ok(ScanReport::for_module_on(
                 module,
+                HostPlatform::MacOs,
                 true,
                 None,
                 Vec::new(),
@@ -37,33 +39,26 @@ pub(super) fn scan_macos_trash(
             ));
         }
         MacOsTrashDir::PermissionDenied => {
-            return Ok(ScanReport::unavailable(
+            return Ok(ScanReport::unavailable_on(
                 module,
+                HostPlatform::MacOs,
                 macos_fda_reason(),
                 Vec::new(),
             ));
         }
     };
 
-    let (count, total_bytes) = measure_macos_trash_entries(entries, cancel)?;
+    let (count, total_bytes) = TrashModule::measure_dir_entries(entries, cancel, |name| {
+        MACOS_TRASH_IGNORED_NAMES.contains(&name.to_string_lossy().as_ref())
+    })?;
     let mut items = Vec::new();
     if count > 0 {
-        items.push(ScanItem {
-            id: "trash:user".to_string(),
-            title: "User Trash".to_string(),
-            description: TrashModule::format_item_description(count, trash_dir),
-            path: Some(trash_dir.to_path_buf()),
-            size_bytes: total_bytes,
-            size_estimated: false,
-            risk_level: RiskLevel::Moderate,
-            selected_by_default: true,
-            opt_in: None,
-            requires_root: false,
-        });
+        items.push(TrashModule::build_trash_item(count, trash_dir, total_bytes));
     }
 
-    Ok(ScanReport::for_module(
+    Ok(ScanReport::for_module_on(
         module,
+        HostPlatform::MacOs,
         true,
         None,
         items,
@@ -99,25 +94,6 @@ fn open_macos_trash_dir(trash_dir: &Path) -> MacOsTrashDir {
             MacOsTrashDir::Empty(vec![format!("Cannot read {}: {err}", trash_dir.display())])
         }
     }
-}
-
-fn measure_macos_trash_entries(entries: ReadDir, cancel: &CancelToken) -> Result<(usize, u64)> {
-    let mut count = 0usize;
-    let mut total_bytes = 0u64;
-    for entry_res in entries {
-        cancel.check()?;
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let name = entry.file_name();
-        if MACOS_TRASH_IGNORED_NAMES.contains(&name.to_string_lossy().as_ref()) {
-            continue;
-        }
-        count += 1;
-        total_bytes =
-            total_bytes.saturating_add(measure_path_bytes_cancellable(&entry.path(), cancel)?);
-    }
-    Ok((count, total_bytes))
 }
 
 pub(super) fn empty_macos_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> {

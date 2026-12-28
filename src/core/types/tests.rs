@@ -1,41 +1,39 @@
 use super::*;
+use crate::core::command::MockCommandRunner;
+use crate::core::error::CleanerError;
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[test]
 fn item_selection_handles_defaults_opt_ins_and_explicit_ids() {
-    let default_item = ScanItem {
-        id: "dev_caches:pip".to_string(),
-        title: "pip cache".to_string(),
-        description: String::new(),
-        path: None,
-        size_bytes: 10,
-        size_estimated: false,
-        risk_level: RiskLevel::Safe,
-        selected_by_default: true,
-        opt_in: None,
-        requires_root: false,
-    };
-    let opt_in_item = ScanItem {
-        id: "containers:docker:volumes".to_string(),
-        title: "Docker volumes".to_string(),
-        description: String::new(),
-        path: None,
-        size_bytes: 20,
-        size_estimated: true,
-        risk_level: RiskLevel::Caution,
-        selected_by_default: false,
-        opt_in: Some(OptInKind::ContainerVolumes),
-        requires_root: false,
-    };
+    let default_item = ScanItem::new("dev_caches:pip", "pip cache", "", 10);
+    let opt_in_item = ScanItem::new("containers:docker:volumes", "Docker volumes", "", 20)
+        .with_estimated(true)
+        .with_risk(RiskLevel::Caution)
+        .with_opt_in(OptInKind::ContainerVolumes);
 
     let mut default_sel = ItemSelection::default();
     assert!(default_sel.is_selected(&default_item));
     assert!(!default_sel.is_selected(&opt_in_item));
 
-    default_sel.enable_opt_in(OptInKind::ContainerVolumes);
+    default_sel
+        .enable_opt_in(OptInKind::ContainerVolumes)
+        .expect("enabling opt-in on Default selection should succeed");
     assert!(default_sel.is_selected(&opt_in_item));
 
-    let explicit = ItemSelection::Explicit(HashSet::from([opt_in_item.id.clone()]));
+    let mut explicit = ItemSelection::Explicit(HashSet::from([opt_in_item.id.clone()]));
     assert!(!explicit.is_selected(&default_item));
     assert!(explicit.is_selected(&opt_in_item));
+    assert!(matches!(
+        explicit.enable_opt_in(OptInKind::ContainerVolumes),
+        Err(CleanerError::InvalidConfig(_))
+    ));
+
+    let runner = Arc::new(MockCommandRunner::new());
+    let scan_ctx = ScanContext::for_home(runner, PathBuf::from("/tmp/fake-home"));
+    let res = CleanContext::new(scan_ctx)
+        .with_explicit_ids(HashSet::new())
+        .try_with_opt_in(OptInKind::ContainerVolumes);
+    assert!(matches!(res, Err(CleanerError::InvalidConfig(_))));
 }

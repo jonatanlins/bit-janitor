@@ -1,4 +1,5 @@
 use super::models::ScanItem;
+use crate::core::error::{CleanerError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -154,9 +155,17 @@ impl ItemSelection {
     }
 
     /// Enables an opt-in flag when in [`ItemSelection::Default`] mode.
-    pub fn enable_opt_in(&mut self, kind: OptInKind) {
-        if let Self::Default { opt_ins } = self {
-            opt_ins.insert(kind);
+    ///
+    /// Returns [`CleanerError::InvalidConfig`] when called on [`ItemSelection::Explicit`].
+    pub fn enable_opt_in(&mut self, kind: OptInKind) -> Result<()> {
+        match self {
+            Self::Default { opt_ins } => {
+                opt_ins.insert(kind);
+                Ok(())
+            }
+            Self::Explicit(_) => Err(CleanerError::InvalidConfig(
+                "cannot enable opt-in flag on explicit item selection".to_string(),
+            )),
         }
     }
 

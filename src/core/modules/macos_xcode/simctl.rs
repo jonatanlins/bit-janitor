@@ -1,10 +1,10 @@
-use crate::core::command::CommandSpec;
+use crate::core::command::{CommandOutput, CommandSpec};
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::{canonical_or_normalized, measure_path_bytes_cancellable};
 use crate::core::session::ModuleCleanSession;
-use crate::core::types::{CleanContext, RiskLevel, ScanContext, ScanItem};
+use crate::core::types::{CleanContext, ScanContext, ScanItem};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -25,7 +25,9 @@ struct SimctlDevice {
 pub(super) struct SimctlScan {
     pub(super) available: bool,
     pub(super) unavailable_count: usize,
+    pub(super) measured_dir_count: usize,
     pub(super) unavailable_bytes: u64,
+    pub(super) device_paths: Vec<PathBuf>,
 }
 
 impl SimctlScan {
@@ -33,23 +35,27 @@ impl SimctlScan {
         if !self.available || self.unavailable_count == 0 {
             return None;
         }
-        Some(ScanItem {
-            id: "xcode:simulators_unavailable".to_string(),
-            title: format!(
-                "Unavailable Xcode simulators ({} device(s))",
-                self.unavailable_count
-            ),
-            description:
-                "Removes unusable CoreSimulator devices via `xcrun simctl delete unavailable`"
-                    .to_string(),
-            path: None,
-            size_bytes: self.unavailable_bytes,
-            size_estimated: true,
-            risk_level: RiskLevel::Safe,
-            selected_by_default: true,
-            opt_in: None,
-            requires_root: false,
-        })
+        let desc = if self.measured_dir_count < self.unavailable_count {
+            format!(
+                "Removes unusable CoreSimulator devices via `xcrun simctl delete unavailable` ({} of {} with on-disk data measured)",
+                self.measured_dir_count, self.unavailable_count
+            )
+        } else {
+            "Removes unusable CoreSimulator devices via `xcrun simctl delete unavailable`"
+                .to_string()
+        };
+        Some(
+            ScanItem::new(
+                "xcode:simulators_unavailable",
+                format!(
+                    "Unavailable Xcode simulators ({} device(s))",
+                    self.unavailable_count
+                ),
+                desc,
+                self.unavailable_bytes,
+            )
+            .with_estimated(true),
+        )
     }
 }
 
@@ -79,7 +85,9 @@ pub(super) fn probe_unavailable_simulators(
     let mut scan = SimctlScan {
         available: false,
         unavailable_count: 0,
+        measured_dir_count: 0,
         unavailable_bytes: 0,
+        device_paths: Vec::new(),
     };
     if !ctx.runner.command_exists("xcrun") {
         return Ok(scan);
@@ -90,23 +98,28 @@ pub(super) fn probe_unavailable_simulators(
         .run_allow_nonzero("xcrun", &["simctl", "list", "devices", "unavailable", "-j"])
     {
         Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
-        Err(_) => {}
+        Err(err) => {
+            warnings.push(format!("Could not run `xcrun simctl`: {err}"));
+        }
         Ok(out) if out.success() => {
             scan.available = true;
             match parse_simctl_unavailable_json(&out.stdout) {
                 Ok(devices) => {
                     scan.unavailable_count = devices.len();
-                    scan.unavailable_bytes = measure_simulator_paths(ctx, &devices)?;
+                    let (paths, bytes) = collect_and_measure_simulator_paths(ctx, &devices)?;
+                    scan.measured_dir_count = paths.len();
+                    scan.device_paths = paths;
+                    scan.unavailable_bytes = bytes;
                 }
                 Err(err) => warnings.push(format!("Could not parse `xcrun simctl` output: {err}")),
             }
         }
         Ok(out) => {
-            let combined = format!("{}\n{}", out.stdout, out.stderr);
+            let combined = out.combined();
             if !is_clt_only_message(&combined) && !combined.trim().is_empty() {
                 warnings.push(format!(
                     "Could not inspect Xcode simulators: {}",
-                    combined.lines().next().unwrap_or("").trim()
+                    CommandOutput::first_line(&combined)
                 ));
             }
         }
@@ -115,26 +128,39 @@ pub(super) fn probe_unavailable_simulators(
     Ok(scan)
 }
 
-fn measure_simulator_paths(
+fn collect_and_measure_simulator_paths(
     ctx: &ScanContext,
     devices: &[(String, Option<PathBuf>)],
-) -> Result<u64> {
+) -> Result<(Vec<PathBuf>, u64)> {
     let mut total_bytes = 0u64;
-    let mut seen_paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut unique_paths = Vec::new();
     for (_, data_path) in devices {
-        ctx.check_cancelled()?;
+        ctx.cancel.check()?;
         if let Some(path) = data_path
             && fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
         {
             let canon = canonical_or_normalized(path);
-            if !seen_paths.contains(&canon) {
-                seen_paths.push(canon);
+            if seen_paths.insert(canon) {
                 total_bytes =
                     total_bytes.saturating_add(measure_path_bytes_cancellable(path, &ctx.cancel)?);
+                unique_paths.push(path.clone());
             }
         }
     }
-    Ok(total_bytes)
+    Ok((unique_paths, total_bytes))
+}
+
+fn measure_paths_remaining(ctx: &ScanContext, paths: &[PathBuf]) -> Result<u64> {
+    let mut remaining = 0u64;
+    for path in paths {
+        ctx.cancel.check()?;
+        if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+            remaining =
+                remaining.saturating_add(measure_path_bytes_cancellable(path, &ctx.cancel)?);
+        }
+    }
+    Ok(remaining)
 }
 
 fn is_clt_only_message(combined: &str) -> bool {
@@ -163,17 +189,25 @@ pub(super) fn clean_unavailable_simulators(
         return Ok(());
     }
 
+    let mut probe_warnings = Vec::new();
+    let pre_scan = probe_unavailable_simulators(&ctx.scan, &mut probe_warnings)?;
+    for w in probe_warnings {
+        session.log(w);
+    }
+
     match ctx
         .scan
         .runner
         .run("xcrun", &["simctl", "delete", "unavailable"])
     {
         Ok(out) => {
+            let remaining = measure_paths_remaining(&ctx.scan, &pre_scan.device_paths)?;
+            let freed = pre_scan.unavailable_bytes.saturating_sub(remaining);
             session.record_cleaned(
                 item.id.clone(),
                 item.title.clone(),
-                item.size_bytes,
-                true,
+                freed,
+                !pre_scan.device_paths.is_empty(),
                 Some(cmd_display.clone()),
                 format!("Executed: {cmd_display}"),
             );

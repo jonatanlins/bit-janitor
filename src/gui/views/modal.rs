@@ -140,7 +140,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-pub fn close_during_clean_view(_app: &App) -> Element<'_, Message> {
+pub fn close_during_clean_view<'a>() -> Element<'a, Message> {
     let notice = modal_notice_banner(
         icons::WARNING,
         "Active privileged or filesystem cleanup operations will not be cancelled and may finish in the background or leave caches partially cleared.",

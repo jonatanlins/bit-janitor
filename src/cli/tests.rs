@@ -32,9 +32,9 @@ fn parses_scan_and_clean_flags() {
     match scan.command {
         Some(Commands::Scan(s)) => {
             assert!(s.json);
-            assert_eq!(s.keep, 3);
-            assert_eq!(s.days, Some(14));
-            assert_eq!(s.modules, vec!["generations", "dev_caches"]);
+            assert_eq!(s.policy.keep, 3);
+            assert_eq!(s.policy.days, Some(14));
+            assert_eq!(s.policy.modules, vec!["generations", "dev_caches"]);
         }
         _ => panic!("expected Scan"),
     }
@@ -59,7 +59,7 @@ fn parses_scan_and_clean_flags() {
     match clean.command {
         Some(Commands::Clean(c)) => {
             assert!(c.dry_run);
-            assert_eq!(c.keep, 7);
+            assert_eq!(c.policy.keep, 7);
             assert!(c.include_volumes);
             assert!(c.optimise_store);
             assert!(c.include_autoremove);
@@ -125,143 +125,119 @@ fn test_runtime(
     }
 }
 
+struct CliTestHarness {
+    dir: tempfile::TempDir,
+    runner: Arc<crate::core::command::MockCommandRunner>,
+    caps: crate::core::platform::HostCapabilities,
+}
+
+impl CliTestHarness {
+    fn new(runner: Arc<crate::core::command::MockCommandRunner>) -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("tempdir"),
+            runner,
+            caps: crate::core::platform::HostCapabilities::linux(
+                crate::core::platform::LinuxDistro::Other,
+            ),
+        }
+    }
+
+    fn write_cargo_fixture(&self, size: usize) -> std::path::PathBuf {
+        let cargo_pkg = self.dir.path().join(".cargo/registry/cache/crate.crate");
+        std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
+        std::fs::write(&cargo_pkg, vec![0u8; size]).unwrap();
+        cargo_pkg
+    }
+
+    fn run(&self, args: &[&str], stdin_bytes: &[u8]) -> crate::core::error::Result<String> {
+        let cmd = Cli::try_parse_from(args)
+            .expect("parse")
+            .command
+            .expect("subcommand");
+        let mut out = Vec::new();
+        let mut input = io::Cursor::new(stdin_bytes.to_vec());
+        let runner = self.runner.clone();
+        let home = self.dir.path().to_path_buf();
+        let caps = self.caps.clone();
+        run_with(
+            cmd,
+            |_, _, policy| Ok(test_runtime(runner, home, caps, policy)),
+            &mut input,
+            &mut out,
+        )?;
+        Ok(String::from_utf8(out).expect("utf8"))
+    }
+}
+
 #[test]
 fn run_with_modules_json_and_human_filter_by_capabilities() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let runner = Arc::new(crate::core::command::MockCommandRunner::new());
-    let caps =
-        crate::core::platform::HostCapabilities::linux(crate::core::platform::LinuxDistro::Other);
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let out = harness
+        .run(&["bit-janitor", "modules", "--json"], b"")
+        .expect("modules --json");
 
-    let cmd = match Cli::try_parse_from(["bit-janitor", "modules", "--json"])
-        .expect("parse")
-        .command
-        .unwrap()
-    {
-        command @ Commands::Modules(_) => command,
-        _ => unreachable!(),
-    };
-    let mut out = Vec::new();
-    run_with(
-        cmd,
-        |_, _, policy| {
-            Ok(test_runtime(
-                runner.clone(),
-                dir.path().to_path_buf(),
-                caps.clone(),
-                policy,
-            ))
-        },
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut out,
-    )
-    .expect("modules --json");
-
-    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     let mods = parsed["modules"].as_array().expect("modules array");
     assert!(mods.iter().any(|m| m["id"] == "dev_caches"));
     assert!(!mods.iter().any(|m| m["id"] == "generations"));
 
-    let all_cmd = Cli::try_parse_from(["bit-janitor", "modules", "--all", "--json"])
-        .expect("parse --all")
-        .command
-        .unwrap();
-    let mut out_all = Vec::new();
-    run_with(
-        all_cmd,
-        |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut out_all,
-    )
-    .expect("modules --all --json");
+    let out_all = harness
+        .run(&["bit-janitor", "modules", "--all", "--json"], b"")
+        .expect("modules --all --json");
 
-    let parsed_all: serde_json::Value = serde_json::from_slice(&out_all).expect("valid json");
+    let parsed_all: serde_json::Value = serde_json::from_str(&out_all).expect("valid json");
     assert_eq!(parsed_all["modules"].as_array().unwrap().len(), 16);
 }
 
 #[test]
 fn run_with_scan_json_outputs_reports_and_reclaimable_bytes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
-    std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
-    std::fs::write(&cargo_pkg, vec![0u8; 2048]).unwrap();
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    harness.write_cargo_fixture(2048);
 
-    let runner = Arc::new(crate::core::command::MockCommandRunner::new());
-    let caps =
-        crate::core::platform::HostCapabilities::linux(crate::core::platform::LinuxDistro::Other);
-    let cmd = Cli::try_parse_from(["bit-janitor", "scan", "--json", "-m", "dev_caches"])
-        .expect("parse scan")
-        .command
-        .unwrap();
+    let out = harness
+        .run(&["bit-janitor", "scan", "--json", "-m", "dev_caches"], b"")
+        .expect("scan --json");
 
-    let mut out = Vec::new();
-    run_with(
-        cmd,
-        |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut out,
-    )
-    .expect("scan --json");
-
-    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     assert_eq!(parsed["total_reclaimable_bytes"].as_u64(), Some(2048));
     assert_eq!(parsed["reports"][0]["module_id"], "dev_caches");
 }
 
 #[test]
 fn run_with_clean_dry_run_does_not_delete_files() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
-    std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
-    std::fs::write(&cargo_pkg, vec![0u8; 1024]).unwrap();
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let cargo_pkg = harness.write_cargo_fixture(1024);
 
-    let runner = Arc::new(crate::core::command::MockCommandRunner::new());
-    let caps =
-        crate::core::platform::HostCapabilities::linux(crate::core::platform::LinuxDistro::Other);
-    let cmd = Cli::try_parse_from(["bit-janitor", "clean", "--dry-run", "-m", "dev_caches"])
-        .expect("parse clean")
-        .command
-        .unwrap();
-
-    let mut out = Vec::new();
-    run_with(
-        cmd,
-        |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut out,
-    )
-    .expect("clean --dry-run");
-
-    let stdout_text = String::from_utf8(out).expect("utf8");
+    let stdout_text = harness
+        .run(
+            &["bit-janitor", "clean", "--dry-run", "-m", "dev_caches"],
+            b"",
+        )
+        .expect("clean --dry-run");
     assert!(stdout_text.contains("Dry-Run Preview"));
     assert!(cargo_pkg.exists());
 }
 
 #[test]
+fn run_with_clean_json_without_yes_refuses_to_delete() {
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let cargo_pkg = harness.write_cargo_fixture(1024);
+
+    let err = harness
+        .run(&["bit-janitor", "clean", "--json", "-m", "dev_caches"], b"")
+        .unwrap_err();
+    assert!(matches!(err, CleanerError::InvalidConfig(_)));
+    assert!(cargo_pkg.exists());
+}
+
+#[test]
 fn run_with_clean_interactive_decline_aborts_without_cleaning() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
-    std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
-    std::fs::write(&cargo_pkg, vec![0u8; 1024]).unwrap();
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let cargo_pkg = harness.write_cargo_fixture(1024);
 
-    let runner = Arc::new(crate::core::command::MockCommandRunner::new());
-    let caps =
-        crate::core::platform::HostCapabilities::linux(crate::core::platform::LinuxDistro::Other);
-    let cmd = Cli::try_parse_from(["bit-janitor", "clean", "-m", "dev_caches"])
-        .expect("parse clean")
-        .command
-        .unwrap();
-
-    let mut out = Vec::new();
-    let mut input = io::Cursor::new(b"n\n".to_vec());
-    run_with(
-        cmd,
-        |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
-        &mut input,
-        &mut out,
-    )
-    .expect("clean decline");
-
-    let stdout_text = String::from_utf8(out).expect("utf8");
+    let stdout_text = harness
+        .run(&["bit-janitor", "clean", "-m", "dev_caches"], b"n\n")
+        .expect("clean decline");
     assert!(stdout_text.contains("Proceed? [y/N]:"));
     assert!(stdout_text.contains("Aborted."));
     assert!(cargo_pkg.exists());
@@ -269,38 +245,15 @@ fn run_with_clean_interactive_decline_aborts_without_cleaning() {
 
 #[test]
 fn run_with_clean_interactive_accept_cleans_and_reports_errors() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cargo_pkg = dir.path().join(".cargo/registry/cache/crate.crate");
-    std::fs::create_dir_all(cargo_pkg.parent().unwrap()).unwrap();
-    std::fs::write(&cargo_pkg, vec![0u8; 1024]).unwrap();
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let cargo_pkg = harness.write_cargo_fixture(1024);
 
-    let runner = Arc::new(crate::core::command::MockCommandRunner::new());
-    let caps =
-        crate::core::platform::HostCapabilities::linux(crate::core::platform::LinuxDistro::Other);
-    let cmd = Cli::try_parse_from(["bit-janitor", "clean", "-m", "dev_caches"])
-        .expect("parse clean")
-        .command
-        .unwrap();
-
-    let mut out = Vec::new();
-    let mut input = io::Cursor::new(b"y\n".to_vec());
-    run_with(
-        cmd,
-        |_, _, policy| {
-            Ok(test_runtime(
-                runner.clone(),
-                dir.path().to_path_buf(),
-                caps.clone(),
-                policy,
-            ))
-        },
-        &mut input,
-        &mut out,
-    )
-    .expect("clean accept");
+    harness
+        .run(&["bit-janitor", "clean", "-m", "dev_caches"], b"y\n")
+        .expect("clean accept");
     assert!(!cargo_pkg.exists());
 
-    // Verify error propagation returns exit status 1
+    // Verify error propagation returns CleanerError::CleanFailed
     let fail_runner = Arc::new(
         crate::core::command::MockCommandRunner::new()
             .with_available("docker")
@@ -317,83 +270,35 @@ fn run_with_clean_interactive_accept_cleans_and_reports_errors() {
                 Err("docker daemon error".to_string()),
             ),
     );
-    let fail_cmd = Cli::try_parse_from(["bit-janitor", "clean", "-y", "-m", "containers"])
-        .expect("parse clean fail")
-        .command
-        .unwrap();
-    let mut fail_out = Vec::new();
-    let err = run_with(
-        fail_cmd,
-        |_, _, policy| {
-            Ok(test_runtime(
-                fail_runner,
-                dir.path().to_path_buf(),
-                caps,
-                policy,
-            ))
-        },
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut fail_out,
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err,
-        CleanerError::CommandFailed {
-            status: Some(1),
-            ..
-        }
-    ));
+    let fail_harness = CliTestHarness::new(fail_runner);
+    let err = fail_harness
+        .run(&["bit-janitor", "clean", "-y", "-m", "containers"], b"")
+        .unwrap_err();
+    assert!(matches!(err, CleanerError::CleanFailed));
 }
 
 #[test]
 fn rejects_invalid_journal_size_and_skips_prompt_when_nothing_to_clean() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let runner = Arc::new(crate::core::command::MockCommandRunner::new());
-    let caps =
-        crate::core::platform::HostCapabilities::linux(crate::core::platform::LinuxDistro::Other);
-
-    let bad_cmd = Cli::try_parse_from([
-        "bit-janitor",
-        "scan",
-        "--journal-size",
-        "not-a-size",
-        "-m",
-        "dev_caches",
-    ])
-    .expect("parse")
-    .command
-    .unwrap();
-    let mut out = Vec::new();
-    let err = run_with(
-        bad_cmd,
-        |_, _, policy| {
-            Ok(test_runtime(
-                runner.clone(),
-                dir.path().to_path_buf(),
-                caps.clone(),
-                policy,
-            ))
-        },
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut out,
-    )
-    .unwrap_err();
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let err = harness
+        .run(
+            &[
+                "bit-janitor",
+                "scan",
+                "--journal-size",
+                "not-a-size",
+                "-m",
+                "dev_caches",
+            ],
+            b"",
+        )
+        .unwrap_err();
     assert!(matches!(err, CleanerError::InvalidConfig(_)));
 
     // Interactive clean on an empty home should print "Nothing to clean." and skip prompt.
-    let clean_cmd = Cli::try_parse_from(["bit-janitor", "clean", "-m", "dev_caches"])
-        .expect("parse clean")
-        .command
-        .unwrap();
-    let mut clean_out = Vec::new();
-    run_with(
-        clean_cmd,
-        |_, _, policy| Ok(test_runtime(runner, dir.path().to_path_buf(), caps, policy)),
-        &mut io::Cursor::new(Vec::<u8>::new()),
-        &mut clean_out,
-    )
-    .expect("empty interactive clean");
-    let text = String::from_utf8(clean_out).expect("utf8");
+    let text = harness
+        .run(&["bit-janitor", "clean", "-m", "dev_caches"], b"")
+        .expect("empty interactive clean");
     assert!(text.contains("Nothing to clean."));
     assert!(!text.contains("Proceed?"));
 }

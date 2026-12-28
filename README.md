@@ -62,7 +62,7 @@
 
 BitJanitor helps you inspect and reclaim disk space safely across **NixOS**, **Linux** (Fedora, Arch, openSUSE, Ubuntu, Debian), and **macOS**. One Rust binary provides both a native **Iced** desktop GUI and a scriptable **`clap`** CLI.
 
-- **16 capability-aware modules** — Detects your OS, distro, and installed tools so only relevant cleaners appear by default. See the [module catalog](docs/modules.md).
+- **Capability-aware modules** — Detects your OS, distro, and installed tools so only relevant cleaners appear by default. See the [module catalog](docs/modules.md).
 - **Dual mode & headless build** — Launches the GUI with no arguments, runs the CLI with subcommands, or compiles without GUI dependencies (`--no-default-features`).
 - **Delegate, don't hack** — Calls official tools (`nix-collect-garbage`, `paccache`, `dnf`, `zypper`, `snapper`, `flatpak`, `brew`, `tmutil`) instead of deleting protected store or package files directly.
 
@@ -86,7 +86,7 @@ Choose the option that matches your machine:
 
 - **Nix** (recommended on NixOS, `nix-darwin`, or Linux/macOS with flakes enabled)
 - **Prebuilt binaries** from [GitHub Releases](https://github.com/jonatanlins/bit-janitor/releases) (Linux `x86_64`/`aarch64`, macOS 13+)
-- **Rust 1.85+** if building from source
+- **Rust 1.90+** if building from source (GUI builds; headless CLI requires 1.85+)
 
 ### Installation
 

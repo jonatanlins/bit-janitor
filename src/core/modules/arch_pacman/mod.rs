@@ -12,6 +12,7 @@ use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RiskLevel,
     ScanContext, ScanItem, ScanReport,
 };
+use scan::{AUR_TARGETS, OrphanQueryOutcome};
 use std::path::Path;
 
 /// Cleaner module for Arch Linux Pacman (`paccache`, opt-in orphans) and AUR helper caches (`yay`, `paru`).
@@ -43,11 +44,12 @@ impl ArchPacmanModule {
     }
 
     fn clean_aur_item(ctx: &CleanContext, item: &ScanItem, session: &mut ModuleCleanSession) {
-        let (dir, preserved) = if item.id == "arch_pacman:aur_yay" {
-            (ctx.scan.paths.xdg_cache_home.join("yay"), "vcs.json")
-        } else {
-            (ctx.scan.paths.xdg_cache_home.join("paru"), "devel.toml")
+        let Some(&(_, _, subdir, preserved)) =
+            AUR_TARGETS.iter().find(|(id, _, _, _)| *id == item.id)
+        else {
+            return;
         };
+        let dir = ctx.scan.paths.xdg_cache_home.join(subdir);
         let cmd_note = format!("clear {} (preserving {preserved})", dir.display());
         if session.dry_run() {
             session.record_dry_run(
@@ -80,13 +82,60 @@ impl ArchPacmanModule {
         }
     }
 
-    fn resolve_privileged_spec(
+    fn build_orphans_spec(
         ctx: &ScanContext,
-        item_id: &str,
-        keep_str: &str,
+        item: &ScanItem,
+        scanned_orphans: Option<&[String]>,
         session: &mut ModuleCleanSession,
     ) -> Result<Option<CommandSpec>> {
-        match item_id {
+        let queried;
+        let orphans = if let Some(list) = scanned_orphans {
+            list
+        } else {
+            let mut orphan_warnings = Vec::new();
+            match scan::query_orphans(ctx, &mut orphan_warnings)? {
+                OrphanQueryOutcome::Ok(list) => {
+                    for w in orphan_warnings {
+                        session.log(w);
+                    }
+                    queried = list;
+                    &queried
+                }
+                OrphanQueryOutcome::Failed(err) => {
+                    session.record_failed(
+                        item.id.clone(),
+                        item.title.clone(),
+                        true,
+                        Some("pacman -Qtdq".to_string()),
+                        err,
+                    );
+                    return Ok(None);
+                }
+            }
+        };
+
+        let mut args = vec!["-Rns".to_string(), "--noconfirm".to_string()];
+        for pkg in orphans {
+            if Self::is_valid_arch_pkg_name(pkg) {
+                args.push(pkg.clone());
+            }
+        }
+        if args.len() == 2 {
+            session.log("Skipped orphan removal: no valid orphan packages remain");
+            session.record_skipped(item.id.clone(), item.title.clone(), true, None);
+            return Ok(None);
+        }
+        Ok(Some(CommandSpec::new("pacman", args, true)))
+    }
+
+    fn resolve_privileged_spec(
+        ctx: &ScanContext,
+        item: &ScanItem,
+        keep_str: &str,
+        scanned_orphans: Option<&[String]>,
+        session: &mut ModuleCleanSession,
+    ) -> Result<Option<CommandSpec>> {
+        match item.id.as_str() {
             "arch_pacman:paccache" => Ok(Some(CommandSpec::new(
                 "paccache",
                 ["-r", "-k", keep_str],
@@ -97,33 +146,9 @@ impl ArchPacmanModule {
                 ["-r", "-u", "-k", "0"],
                 true,
             ))),
-            "arch_pacman:orphans" => Self::build_orphans_spec(ctx, session),
+            "arch_pacman:orphans" => Self::build_orphans_spec(ctx, item, scanned_orphans, session),
             _ => Ok(None),
         }
-    }
-
-    fn build_orphans_spec(
-        ctx: &ScanContext,
-        session: &mut ModuleCleanSession,
-    ) -> Result<Option<CommandSpec>> {
-        let mut orphan_warnings = Vec::new();
-        let orphans = scan::query_orphans(ctx, &mut orphan_warnings)?;
-        for w in orphan_warnings {
-            session.log(w);
-        }
-        if orphans.is_empty() {
-            return Ok(None);
-        }
-        let mut args = vec!["-Rns".to_string(), "--noconfirm".to_string()];
-        for pkg in orphans {
-            if Self::is_valid_arch_pkg_name(&pkg) {
-                args.push(pkg);
-            }
-        }
-        if args.len() == 2 {
-            return Ok(None);
-        }
-        Ok(Some(CommandSpec::new("pacman", args, true)))
     }
 }
 
@@ -166,11 +191,20 @@ impl CleanerModule for ArchPacmanModule {
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
-        scan::scan_arch_pacman(self, ctx)
+        Ok(scan::scan_arch_pacman(self, ctx)?.report)
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
+        let (scan_report, scanned_orphans) = if ctx
+            .cached_scans
+            .as_ref()
+            .is_some_and(|m| m.contains_key(self.id()))
+        {
+            (ctx.scan_or_reuse(self)?, None)
+        } else {
+            let out = scan::scan_arch_pacman(self, &ctx.scan)?;
+            (out.report, out.orphans)
+        };
         let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {
@@ -181,7 +215,7 @@ impl CleanerModule for ArchPacmanModule {
         let backend = session.privilege_backend();
 
         for item in &scan_report.items {
-            ctx.scan.check_cancelled()?;
+            ctx.scan.cancel.check()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -189,10 +223,14 @@ impl CleanerModule for ArchPacmanModule {
                 "arch_pacman:aur_yay" | "arch_pacman:aur_paru" => {
                     Self::clean_aur_item(ctx, item, &mut session);
                 }
-                id => {
-                    if let Some(spec) =
-                        Self::resolve_privileged_spec(&ctx.scan, id, &keep_str, &mut session)?
-                    {
+                _ => {
+                    if let Some(spec) = Self::resolve_privileged_spec(
+                        &ctx.scan,
+                        item,
+                        &keep_str,
+                        scanned_orphans.as_deref(),
+                        &mut session,
+                    )? {
                         let cmd_display = spec.display_command();
                         session.submit_privileged_item(
                             item,

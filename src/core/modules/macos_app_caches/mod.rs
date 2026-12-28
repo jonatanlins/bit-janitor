@@ -51,7 +51,7 @@ impl MacOsAppCachesModule {
         let mut freed = 0u64;
         let mut failed_msgs = Vec::new();
         for dir in dirs {
-            ctx.scan.check_cancelled()?;
+            ctx.scan.cancel.check()?;
             match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
                 Ok(n) => freed = freed.saturating_add(n),
                 Err(err) => failed_msgs.push(format!("{}: {err}", dir.display())),
@@ -126,7 +126,7 @@ impl CleanerModule for MacOsAppCachesModule {
         let mut warnings = Vec::new();
 
         for target in ALLOWLISTED_TARGETS {
-            ctx.check_cancelled()?;
+            ctx.cancel.check()?;
             let dirs = resolve_target_dirs(ctx, target, &mut warnings);
             if dirs.is_empty() {
                 continue;
@@ -139,33 +139,34 @@ impl CleanerModule for MacOsAppCachesModule {
             if total_bytes == 0 {
                 continue;
             }
-            items.push(ScanItem {
-                id: format!("macos_caches:{}", target.id_suffix),
-                title: target.title.to_string(),
-                description: target.description.to_string(),
-                path: dirs.first().cloned(),
-                size_bytes: total_bytes,
-                size_estimated: false,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: false,
-            });
+            let description = if dirs.len() > 1 {
+                format!("{} (+{} more dir(s))", target.description, dirs.len() - 1)
+            } else {
+                target.description.to_string()
+            };
+            items.push(
+                ScanItem::new(
+                    format!("macos_caches:{}", target.id_suffix),
+                    target.title,
+                    description,
+                    total_bytes,
+                )
+                .with_optional_path(dirs.first().cloned()),
+            );
         }
 
         Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());
         }
 
         for item in &scan_report.items {
-            ctx.scan.check_cancelled()?;
+            ctx.scan.cancel.check()?;
             if !ctx.is_selected(item) {
                 continue;
             }
@@ -176,10 +177,11 @@ impl CleanerModule for MacOsAppCachesModule {
                 continue;
             };
 
-            // TODO(audit): `resolve_warnings` collected during `clean()` are silently discarded
-            // instead of logged to `session`.
             let mut resolve_warnings = Vec::new();
             let dirs = resolve_target_dirs(&ctx.scan, target, &mut resolve_warnings);
+            for w in resolve_warnings {
+                session.log(w);
+            }
             if dirs.is_empty() {
                 continue;
             }

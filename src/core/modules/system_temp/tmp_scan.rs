@@ -1,9 +1,11 @@
 use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
-use crate::core::safety::{canonical_or_normalized, safe_remove_dir_all, safe_remove_file};
+use crate::core::safety::{
+    canonical_or_normalized, safe_remove_dir_all_under, safe_remove_file_under,
+};
 use crate::core::session::ModuleCleanSession;
 use crate::core::sys::current_uid;
-use crate::core::types::{CleanContext, RiskLevel, ScanItem};
+use crate::core::types::{CleanContext, ScanItem};
 use chrono::{DateTime, Utc};
 use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
@@ -58,20 +60,21 @@ fn inspect_stale_tmp_dir(
             return Ok(None);
         };
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
+            return Ok(None);
         };
         let ft = meta.file_type();
         if ft.is_socket() || ft.is_fifo() || meta.uid() != cfg.uid {
             return Ok(None);
         }
-        if let Ok(modified) = meta.modified() {
-            let mtime = DateTime::<Utc>::from(modified);
-            if mtime >= cfg.cutoff {
-                return Ok(None);
-            }
-            if mtime > newest_mtime {
-                newest_mtime = mtime;
-            }
+        let Ok(modified) = meta.modified() else {
+            return Ok(None);
+        };
+        let mtime = DateTime::<Utc>::from(modified);
+        if mtime >= cfg.cutoff {
+            return Ok(None);
+        }
+        if mtime > newest_mtime {
+            newest_mtime = mtime;
         }
         if !ft.is_dir() {
             total_bytes = total_bytes.saturating_add(meta.len());
@@ -144,22 +147,19 @@ fn inspect_tmp_entry(entry: &DirEntry, cfg: &TmpScanConfig<'_>) -> Result<Option
     };
 
     let age_days = (cfg.now - effective_mtime).num_days().max(0);
-    Ok(Some(ScanItem {
-        id: format!("system_temp:tmp:{}", path.display()),
-        title: format!("Stale temp item: {}", path.display()),
-        description: format!(
-            "Modified {} ({} days old)",
-            effective_mtime.format("%Y-%m-%d"),
-            age_days
-        ),
-        path: Some(path),
-        size_bytes: size,
-        size_estimated: false,
-        risk_level: RiskLevel::Safe,
-        selected_by_default: true,
-        opt_in: None,
-        requires_root: false,
-    }))
+    Ok(Some(
+        ScanItem::new(
+            format!("system_temp:tmp:{}", path.display()),
+            format!("Stale temp item: {}", path.display()),
+            format!(
+                "Modified {} ({} days old)",
+                effective_mtime.format("%Y-%m-%d"),
+                age_days
+            ),
+            size,
+        )
+        .with_path(path),
+    ))
 }
 
 pub(super) fn clean_tmp_item(
@@ -168,7 +168,7 @@ pub(super) fn clean_tmp_item(
     path: &Path,
     session: &mut ModuleCleanSession,
 ) {
-    if !is_tmp_parent_allowed(path, &ctx.scan.paths.tmp_dirs) {
+    let Some(allowed_dir) = find_allowed_tmp_parent(path, &ctx.scan.paths.tmp_dirs) else {
         session.record_failed(
             item.id.clone(),
             item.title.clone(),
@@ -180,7 +180,7 @@ pub(super) fn clean_tmp_item(
             ),
         );
         return;
-    }
+    };
 
     let cmd = format!("rm -rf {}", path.display());
     if session.dry_run() {
@@ -195,19 +195,28 @@ pub(super) fn clean_tmp_item(
         return;
     }
 
-    remove_tmp_item_live(item, path, &cmd, session);
+    remove_tmp_item_live(item, path, allowed_dir, &cmd, session);
 }
 
-fn is_tmp_parent_allowed(path: &Path, tmp_dirs: &[std::path::PathBuf]) -> bool {
-    path.parent().is_some_and(|p| {
-        let canon_p = canonical_or_normalized(p);
-        tmp_dirs
-            .iter()
-            .any(|allowed| allowed == p || canonical_or_normalized(allowed) == canon_p)
-    })
+fn find_allowed_tmp_parent<'a>(
+    path: &Path,
+    tmp_dirs: &'a [std::path::PathBuf],
+) -> Option<&'a Path> {
+    let parent = path.parent()?;
+    let canon_p = canonical_or_normalized(parent);
+    tmp_dirs
+        .iter()
+        .find(|allowed| allowed.as_path() == parent || canonical_or_normalized(allowed) == canon_p)
+        .map(std::path::PathBuf::as_path)
 }
 
-fn remove_tmp_item_live(item: &ScanItem, path: &Path, cmd: &str, session: &mut ModuleCleanSession) {
+fn remove_tmp_item_live(
+    item: &ScanItem,
+    path: &Path,
+    allowed_dir: &Path,
+    cmd: &str,
+    session: &mut ModuleCleanSession,
+) {
     let uid = current_uid();
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -246,9 +255,9 @@ fn remove_tmp_item_live(item: &ScanItem, path: &Path, cmd: &str, session: &mut M
     }
 
     let res = if meta.is_dir() && !meta.file_type().is_symlink() {
-        safe_remove_dir_all(path)
+        safe_remove_dir_all_under(path, allowed_dir)
     } else {
-        safe_remove_file(path)
+        safe_remove_file_under(path, allowed_dir)
     };
     record_tmp_remove_result(item, path, res, session);
 }

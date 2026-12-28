@@ -40,23 +40,6 @@ impl NixStoreModule {
         gc_roots::find_result_symlinks_cancellable(root, max_depth, platform, cancel)
     }
 
-    /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`
-    /// using platform-aware directory pruning (e.g., avoiding macOS TCC prompts under `$HOME`).
-    ///
-    /// Returns `(discovered_symlinks, permission_denied_count)`.
-    pub fn find_result_symlinks_for_platform(
-        root: &Path,
-        max_depth: usize,
-        platform: HostPlatform,
-    ) -> (Vec<ResultSymlinkEntry>, usize) {
-        gc_roots::find_result_symlinks_for_platform(root, max_depth, platform)
-    }
-
-    /// Walks `root` up to `max_depth` looking for symlinks named `result*` pointing to `/nix/store/*`.
-    pub fn find_result_symlinks(root: &Path, max_depth: usize) -> Vec<(PathBuf, PathBuf, bool)> {
-        gc_roots::find_result_symlinks(root, max_depth)
-    }
-
     /// Attempts to extract freed bytes from `nix-collect-garbage` or `nix store optimise` output.
     pub fn parse_nix_freed_bytes(output: &str) -> u64 {
         gc_roots::parse_nix_freed_bytes(output)
@@ -119,52 +102,42 @@ impl NixStoreModule {
                 } else {
                     format!("-> {} (dangling symlink)", target.display())
                 };
-                ScanItem {
-                    id: format!("nix_store:gc_root:{}", path.display()),
-                    title: format!("Orphan GC root {}", path.display()),
-                    description: state_note,
-                    path: Some(path),
+                ScanItem::new(
+                    format!("nix_store:gc_root:{}", path.display()),
+                    format!("Orphan GC root {}", path.display()),
+                    state_note,
                     size_bytes,
-                    size_estimated: exists,
-                    risk_level: RiskLevel::Moderate,
-                    selected_by_default: true,
-                    opt_in: None,
-                    requires_root: false,
-                }
+                )
+                .with_path(path)
+                .with_estimated(exists)
+                .with_risk(RiskLevel::Moderate)
             })
             .collect()
     }
 
     fn append_maintenance_items(has_gc: bool, has_nix: bool, items: &mut Vec<ScanItem>) {
         if has_gc {
-            items.push(ScanItem {
-                id: "nix_store:gc".to_string(),
-                title: "Run Nix garbage collector (nix-collect-garbage)".to_string(),
-                description: "Reclaims unreferenced store paths without touching live GC roots"
-                    .to_string(),
-                path: None,
-                size_bytes: 0,
-                size_estimated: true,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: false,
-            });
+            items.push(
+                ScanItem::new(
+                    "nix_store:gc",
+                    "Run Nix garbage collector (nix-collect-garbage)",
+                    "Reclaims unreferenced store paths without touching live GC roots",
+                    0,
+                )
+                .with_estimated(true),
+            );
         }
         if has_nix {
-            items.push(ScanItem {
-                id: "nix_store:optimise".to_string(),
-                title: "Optimise Nix store (nix store optimise)".to_string(),
-                description: "Deduplicates identical files in /nix/store using hard links"
-                    .to_string(),
-                path: None,
-                size_bytes: 0,
-                size_estimated: true,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: false,
-                opt_in: Some(OptInKind::NixStoreOptimise),
-                requires_root: false,
-            });
+            items.push(
+                ScanItem::new(
+                    "nix_store:optimise",
+                    "Optimise Nix store (nix store optimise)",
+                    "Deduplicates identical files in /nix/store using hard links",
+                    0,
+                )
+                .with_estimated(true)
+                .with_opt_in(OptInKind::NixStoreOptimise),
+            );
         }
     }
 }

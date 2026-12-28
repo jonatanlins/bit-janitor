@@ -1,0 +1,25 @@
+name: Install Linux GUI build dependencies
+description: Installs Wayland, X11, OpenGL, Vulkan, fontconfig, freetype, expat, and desktop-file-utils packages needed to build and validate BitJanitor's Iced GUI on Debian/Ubuntu runners.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Iced Linux build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          pkg-config \
+          desktop-file-utils \
+          libwayland-dev \
+          libxkbcommon-dev \
+          libx11-dev \
+          libxcursor-dev \
+          libxrandr-dev \
+          libxi-dev \
+          libxcb1-dev \
+          libgl1-mesa-dev \
+          libvulkan-dev \
+          libfontconfig1-dev \
+          libfreetype-dev \
+          libexpat1-dev

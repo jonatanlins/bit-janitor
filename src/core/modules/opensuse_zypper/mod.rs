@@ -2,7 +2,7 @@ mod parse;
 #[cfg(test)]
 mod tests;
 
-use crate::core::command::{CommandSpec, HostPlatform};
+use crate::core::command::{CommandOutput, CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::safety::measure_cache_dir_cancellable;
@@ -40,21 +40,19 @@ impl OpenSuseZypperModule {
         let cache_bytes =
             measure_cache_dir_cancellable(&ctx.paths.zypper_cache_dir, warnings, &ctx.cancel)?;
         if cache_bytes > 0 {
-            items.push(ScanItem {
-                id: "opensuse_zypper:cache".to_string(),
-                title: "Zypper package & repository cache".to_string(),
-                description: format!(
-                    "Cached metadata and RPMs in {} (`zypper clean --all`)",
-                    ctx.paths.zypper_cache_dir.display()
-                ),
-                path: Some(ctx.paths.zypper_cache_dir.clone()),
-                size_bytes: cache_bytes,
-                size_estimated: false,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: true,
-            });
+            items.push(
+                ScanItem::new(
+                    "opensuse_zypper:cache",
+                    "Zypper package & repository cache",
+                    format!(
+                        "Cached metadata and RPMs in {} (`zypper clean --all`)",
+                        ctx.paths.zypper_cache_dir.display()
+                    ),
+                    cache_bytes,
+                )
+                .with_path(ctx.paths.zypper_cache_dir.clone())
+                .with_requires_root(true),
+            );
         }
         Ok(())
     }
@@ -81,7 +79,7 @@ impl OpenSuseZypperModule {
             }
         };
 
-        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        let combined = out.combined();
         if let Some((count, freed_bytes)) = Self::parse_zypper_purge_kernels_dry_run(&combined) {
             if count > 0 {
                 items.push(parse::make_purge_kernels_item(
@@ -97,7 +95,7 @@ impl OpenSuseZypperModule {
         } else if !combined.trim().is_empty() {
             warnings.push(format!(
                 "Could not check `zypper purge-kernels --dry-run`: {}",
-                combined.lines().next().unwrap_or("").trim()
+                CommandOutput::first_line(&combined)
             ));
         }
         Ok(())
@@ -114,10 +112,7 @@ impl OpenSuseZypperModule {
                 "-qa",
                 "--qf",
                 "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{SIZE}\\n",
-                "kernel-default",
-                "kernel-longterm",
-                "kernel-vanilla",
-                "kernel-rt",
+                "kernel-*",
             ],
         ) {
             Ok(rpm_out) if rpm_out.success() => {
@@ -204,8 +199,7 @@ impl CleanerModule for OpenSuseZypperModule {
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());

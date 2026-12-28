@@ -12,8 +12,8 @@ use iced::{Size, window};
 /// Launches the native Iced GUI application.
 pub fn run() -> iced::Result {
     let mut app = iced::application(App::boot, App::update, App::view)
-        .title(App::title)
-        .theme(App::theme)
+        .title("BitJanitor")
+        .theme(|_: &App| iced::Theme::Dark)
         .subscription(App::subscription)
         .default_font(theme::FONT_SANS_REGULAR)
         .exit_on_close_request(false)

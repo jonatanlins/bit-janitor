@@ -29,7 +29,7 @@ pub const EVENT_REPEAT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vie
 
 pub const NOTIFICATIONS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>"##;
 
-// Module-specific icons (16 modules + fallback)
+// Module-specific icons (+ fallback)
 pub const LAYERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L3 8l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 16l9 5 9-5"/></svg>"##;
 
 pub const ACCOUNT_TREE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="6" height="5" rx="1"/><rect x="15" y="4" width="6" height="5" rx="1"/><rect x="15" y="15" width="6" height="5" rx="1"/><path d="M9 6.5h6"/><path d="M12 6.5V17.5h3"/></svg>"##;
@@ -64,11 +64,11 @@ pub fn module_icon(module_id: &str) -> &'static [u8] {
         "system_temp" => DESCRIPTION,
         "trash" => DELETE,
         "coredumps" => BUG_REPORT,
-        "flatpak" | "fedora_dnf" | "arch_pacman" | "opensuse_zypper" | "homebrew" => PACKAGE,
         "snapper" => SNAPSHOT,
         "xcode" => WRENCH,
         "apfs_snapshots" => HISTORY,
         "macos_caches" => FOLDER,
+        // Package-manager modules (`flatpak`, `fedora_dnf`, `arch_pacman`, `opensuse_zypper`, `homebrew`) share PACKAGE
         _ => PACKAGE,
     }
 }

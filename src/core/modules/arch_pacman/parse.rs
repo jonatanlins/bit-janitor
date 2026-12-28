@@ -79,8 +79,7 @@ pub(super) fn parse_orphan_lines(stdout: &str) -> (Vec<String>, usize) {
 }
 
 pub(super) fn effective_keep(ctx: &ScanContext, warnings: &mut Option<&mut Vec<String>>) -> usize {
-    // TODO(audit): Defaults `keep_generations: None` to 3 here, whereas
-    // `RetentionPolicy::default()` and `snapper` default to 5.
+    // Pacman's `paccache` default retains 3 package versions when unset.
     let raw = ctx.policy.retention.keep_generations.unwrap_or(3);
     if raw == 0 {
         if let Some(w) = warnings.as_deref_mut() {

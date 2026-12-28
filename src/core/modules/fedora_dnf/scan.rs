@@ -82,14 +82,16 @@ fn probe_rpm_ostree(ctx: &ScanContext, warnings: &mut Vec<String>) -> Result<Ost
         deployments: Vec::new(),
     };
 
+    if !is_ostree_host {
+        return Ok(probe);
+    }
+
     if !has_bin {
-        if is_ostree_host {
-            probe.active = true;
-            warnings.push(
-                "Detected OSTree-booted host, but `rpm-ostree` binary was not found in PATH"
-                    .to_string(),
-            );
-        }
+        probe.active = true;
+        warnings.push(
+            "Detected OSTree-booted host, but `rpm-ostree` binary was not found in PATH"
+                .to_string(),
+        );
         return Ok(probe);
     }
 
@@ -104,20 +106,18 @@ fn probe_rpm_ostree(ctx: &ScanContext, warnings: &mut Vec<String>) -> Result<Ost
                 Err(err) => warnings.push(err.to_string()),
             }
         }
-        Ok(out) if is_ostree_host => {
+        Ok(out) => {
             probe.active = true;
             let msg = out.stderr.trim();
             if !msg.is_empty() {
                 warnings.push(format!("Could not query rpm-ostree status: {msg}"));
             }
         }
-        Ok(_) => {}
         Err(CleanerError::Cancelled) => return Err(CleanerError::Cancelled),
-        Err(err) if is_ostree_host => {
+        Err(err) => {
             probe.active = true;
             warnings.push(format!("Could not run rpm-ostree status: {err}"));
         }
-        Err(_) => {}
     }
 
     Ok(probe)
@@ -140,6 +140,10 @@ fn scan_dnf_caches(
                 bytes,
             ));
         }
+    }
+
+    if dnf_bins.dnf4.is_none() && dnf_bins.dnf5.is_none() {
+        return Ok(());
     }
 
     let dnf4_bytes =
@@ -186,24 +190,24 @@ fn scan_dnf_unneeded(
                 let total_bytes: u64 = unneeded
                     .iter()
                     .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
-                items.push(ScanItem {
-                    id: "fedora_dnf:autoremove".to_string(),
-                    title: format!(
-                        "Unneeded DNF packages (autoremove, {} pkg(s))",
-                        unneeded.len()
-                    ),
-                    description: format!(
-                        "Opt-in removal via `{primary_dnf} autoremove`: {}",
-                        format_pkg_sample(&unneeded)
-                    ),
-                    path: None,
-                    size_bytes: total_bytes,
-                    size_estimated: true,
-                    risk_level: RiskLevel::Caution,
-                    selected_by_default: false,
-                    opt_in: Some(OptInKind::DnfAutoremove),
-                    requires_root: true,
-                });
+                items.push(
+                    ScanItem::new(
+                        "fedora_dnf:autoremove",
+                        format!(
+                            "Unneeded DNF packages (autoremove, {} pkg(s))",
+                            unneeded.len()
+                        ),
+                        format!(
+                            "Opt-in removal via `{primary_dnf} autoremove`: {}",
+                            format_pkg_sample(&unneeded)
+                        ),
+                        total_bytes,
+                    )
+                    .with_estimated(true)
+                    .with_risk(RiskLevel::Caution)
+                    .with_opt_in(OptInKind::DnfAutoremove)
+                    .with_requires_root(true),
+                );
             }
         }
         Ok(out) => {
@@ -229,40 +233,39 @@ fn scan_ostree_items(
     let meta_bytes =
         measure_cache_dir_cancellable(&ctx.paths.rpm_ostree_cache_dir, warnings, &ctx.cancel)?;
     if meta_bytes > 0 {
-        items.push(ScanItem {
-            id: "fedora_dnf:ostree_metadata".to_string(),
-            title: "rpm-ostree base & repomd cache".to_string(),
-            description: format!(
-                "Clears OSTree repo metadata and base cache in {} (`rpm-ostree cleanup --base --repomd`)",
-                ctx.paths.rpm_ostree_cache_dir.display()
-            ),
-            path: Some(ctx.paths.rpm_ostree_cache_dir.clone()),
-            size_bytes: meta_bytes,
-            size_estimated: true,
-            risk_level: RiskLevel::Safe,
-            selected_by_default: true,
-            opt_in: None,
-            requires_root: true,
-        });
+        items.push(
+            ScanItem::new(
+                "fedora_dnf:ostree_metadata",
+                "rpm-ostree base & repomd cache",
+                format!(
+                    "Clears OSTree repo metadata and base cache in {} (`rpm-ostree cleanup --base --repomd`)",
+                    ctx.paths.rpm_ostree_cache_dir.display()
+                ),
+                meta_bytes,
+            )
+            .with_path(ctx.paths.rpm_ostree_cache_dir.clone())
+            .with_estimated(true)
+            .with_requires_root(true),
+        );
     }
 
     let versions = removable_ostree_versions(deployments);
     if !versions.is_empty() {
-        items.push(ScanItem {
-            id: "fedora_dnf:ostree_rollback".to_string(),
-            title: format!("rpm-ostree rollback deployment(s) ({})", versions.len()),
-            description: format!(
-                "Opt-in removal via `rpm-ostree cleanup --rollback` (booted/pinned/staged protected): {}",
-                versions.join(", ")
-            ),
-            path: None,
-            size_bytes: 0,
-            size_estimated: true,
-            risk_level: RiskLevel::Caution,
-            selected_by_default: false,
-            opt_in: Some(OptInKind::OstreeRollback),
-            requires_root: true,
-        });
+        items.push(
+            ScanItem::new(
+                "fedora_dnf:ostree_rollback",
+                "rpm-ostree rollback deployment",
+                format!(
+                    "Opt-in removal via `rpm-ostree cleanup --rollback` (booted/pinned/staged protected; candidates: {})",
+                    versions.join(", ")
+                ),
+                0,
+            )
+            .with_estimated(true)
+            .with_risk(RiskLevel::Caution)
+            .with_opt_in(OptInKind::OstreeRollback)
+            .with_requires_root(true),
+        );
     }
     Ok(())
 }

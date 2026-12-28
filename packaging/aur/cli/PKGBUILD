@@ -38,7 +38,7 @@ check() {
   cd "bit-janitor-${pkgver}"
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR=target
-  cargo test --frozen --no-default-features
+  cargo test --frozen --release --no-default-features
 }
 
 package() {

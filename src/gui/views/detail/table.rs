@@ -20,15 +20,14 @@ fn table_header<'a>(
     all_selected: bool,
     busy: bool,
 ) -> Element<'a, Message> {
-    let mod_id_all = report.module_id.clone();
-    let mod_id_clear = report.module_id.clone();
     let mut master_cb = checkbox(all_selected).style(theme::checkbox_style);
     if !busy {
+        let mod_id = report.module_id.clone();
         master_cb = master_cb.on_toggle(move |checked| {
             if checked {
-                Message::SelectAllCategory(mod_id_all.clone())
+                Message::SelectAllCategory(mod_id.clone())
             } else {
-                Message::ClearCategory(mod_id_clear.clone())
+                Message::ClearCategory(mod_id.clone())
             }
         });
     }
@@ -206,6 +205,6 @@ pub(super) fn table_section<'a>(
     )
     .width(Fill)
     .height(Fill)
-    .style(theme::table_container_style)
+    .style(theme::card_style)
     .into()
 }

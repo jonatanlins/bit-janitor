@@ -1,7 +1,6 @@
-use super::components::{clean_summary_tone, primary_pill, top_bar};
-use crate::core::format::format_bytes;
-use crate::gui::state::{App, CleanSummary, LogCategory, LogEntry, LogFilter, Message};
-use crate::gui::{icons, theme};
+use super::components::{clean_summary_banner, primary_pill, top_bar};
+use crate::gui::state::{App, LogCategory, LogEntry, LogFilter, Message};
+use crate::gui::theme;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Fill};
 
@@ -48,28 +47,6 @@ fn logs_top_bar(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .width(Fill),
     )
-}
-
-fn clean_summary_banner(summary: &CleanSummary) -> Element<'_, Message> {
-    let (tone, svg_bytes) = clean_summary_tone(summary.errors);
-    container(
-        row![
-            icons::icon(svg_bytes, 18.0, tone.fg),
-            text(format!(
-                "Last Clean: ~{} reclaimed ({} error(s))",
-                format_bytes(summary.bytes_reclaimed),
-                summary.errors
-            ))
-            .size(13)
-            .color(tone.fg),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 14])
-    .width(Fill)
-    .style(tone.style())
-    .into()
 }
 
 fn log_entry_row(entry: &LogEntry) -> Element<'_, Message> {
@@ -135,7 +112,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut body = column![].spacing(16).width(Fill).height(Fill);
 
     if let Some(summary) = &app.last_clean_summary {
-        body = body.push(clean_summary_banner(summary));
+        body = body.push(clean_summary_banner(summary, false));
     }
 
     let terminal_panel = container(log_content(app))

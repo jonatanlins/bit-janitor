@@ -2,7 +2,7 @@ use super::parse::{SnapperSnapshot, SnapshotType};
 use crate::core::format::{checked_cutoff_days, format_bytes};
 use crate::core::types::{RetentionPolicy, RiskLevel, ScanItem};
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 
 /// Logical retention unit: either an atomic `Pre`+`Post` pair or an unpaired `Single` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +94,7 @@ fn group_snapshot_units(snapshots: &[SnapperSnapshot]) -> Vec<SnapshotUnit> {
     }
 
     // Map pre_number -> lowest matching post snapshot number
-    let mut pre_to_post: HashMap<u64, u64> = HashMap::new();
+    let mut pre_to_post: BTreeMap<u64, u64> = BTreeMap::new();
     for snap in by_num.values() {
         if snap.snap_type == SnapshotType::Post
             && let Some(pre_num) = snap.pre_number
@@ -106,22 +106,24 @@ fn group_snapshot_units(snapshots: &[SnapperSnapshot]) -> Vec<SnapshotUnit> {
         }
     }
 
-    let mut consumed: HashMap<u64, bool> = HashMap::new();
-    let mut units = Vec::new();
-    for (pre_num, post_num) in &pre_to_post {
-        if let (Some(pre), Some(post)) = (by_num.get(pre_num), by_num.get(post_num)) {
-            consumed.insert(*pre_num, true);
-            consumed.insert(*post_num, true);
-            units.push(SnapshotUnit::Pair {
-                pre: pre.clone(),
-                post: post.clone(),
-            });
+    let mut paired_nums: HashSet<u64> = HashSet::new();
+    let mut pairs: Vec<(u64, u64)> = Vec::new();
+    for (pre_num, post_num) in pre_to_post {
+        if !paired_nums.contains(&pre_num) && !paired_nums.contains(&post_num) {
+            paired_nums.insert(pre_num);
+            paired_nums.insert(post_num);
+            pairs.push((pre_num, post_num));
         }
     }
-    for (num, snap) in &by_num {
-        if !consumed.contains_key(num) {
-            units.push(SnapshotUnit::Single(snap.clone()));
+
+    let mut units = Vec::with_capacity(by_num.len().saturating_sub(pairs.len()));
+    for (pre_num, post_num) in pairs {
+        if let (Some(pre), Some(post)) = (by_num.remove(&pre_num), by_num.remove(&post_num)) {
+            units.push(SnapshotUnit::Pair { pre, post });
         }
+    }
+    for (_, snap) in by_num {
+        units.push(SnapshotUnit::Single(snap));
     }
     units
 }
@@ -141,73 +143,63 @@ fn is_unit_removable(
     true
 }
 
-pub(super) fn unit_to_scan_item(config: &str, unit: &SnapshotUnit) -> ScanItem {
-    match unit {
-        SnapshotUnit::Pair { pre, post } => pair_to_scan_item(config, pre, post, unit.used_bytes()),
-        SnapshotUnit::Single(snap) => single_to_scan_item(config, snap),
-    }
-}
-
-fn pair_to_scan_item(
-    config: &str,
-    pre: &SnapperSnapshot,
-    post: &SnapperSnapshot,
+fn build_snapshot_item(
+    id: String,
+    title: String,
+    date: Option<DateTime<Utc>>,
+    raw_desc: &str,
+    fallback_desc: &str,
     bytes: u64,
 ) -> ScanItem {
-    // TODO(audit): Pair display date uses `post.date.or(pre.date)` while retention
-    // `newest_date()` uses `pre.date?.max(post.date?)`.
-    let date_str = post
-        .date
-        .or(pre.date)
+    let date_str = date
         .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_else(|| "unknown date".to_string());
-    let desc = if !pre.description.is_empty() {
-        pre.description.as_str()
+    let label = if raw_desc.is_empty() {
+        fallback_desc
     } else {
-        post.description.as_str()
+        raw_desc
     };
-    ScanItem {
-        id: format!("snapper:{config}:pair:{}:{}", pre.number, post.number),
-        title: format!("Snapper [{config}] pair #{} + #{}", pre.number, post.number),
-        description: format!(
-            "{date_str} — {} (used {})",
-            if desc.is_empty() { "pre/post" } else { desc },
-            format_bytes(bytes)
-        ),
-        path: None,
-        size_bytes: bytes,
-        size_estimated: true,
-        risk_level: RiskLevel::Moderate,
-        selected_by_default: true,
-        opt_in: None,
-        requires_root: true,
-    }
+    ScanItem::new(
+        id,
+        title,
+        format!("{date_str} — {label} (used {})", format_bytes(bytes)),
+        bytes,
+    )
+    .with_estimated(true)
+    .with_risk(RiskLevel::Moderate)
+    .with_requires_root(true)
 }
 
-fn single_to_scan_item(config: &str, snap: &SnapperSnapshot) -> ScanItem {
-    let date_str = snap
-        .date
-        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "unknown date".to_string());
-    let bytes = snap.used_bytes;
-    ScanItem {
-        id: format!("snapper:{config}:single:{}", snap.number),
-        title: format!("Snapper [{config}] snapshot #{}", snap.number),
-        description: format!(
-            "{date_str} — {} (used {})",
-            if snap.description.is_empty() {
-                "single"
+pub(super) fn unit_to_scan_item(config: &str, unit: &SnapshotUnit) -> ScanItem {
+    match unit {
+        SnapshotUnit::Pair { pre, post } => {
+            let date = pre
+                .date
+                .zip(post.date)
+                .map(|(a, b)| a.max(b))
+                .or(post.date)
+                .or(pre.date);
+            let desc = if !pre.description.is_empty() {
+                pre.description.as_str()
             } else {
-                &snap.description
-            },
-            format_bytes(bytes)
+                post.description.as_str()
+            };
+            build_snapshot_item(
+                format!("snapper:{config}:pair:{}:{}", pre.number, post.number),
+                format!("Snapper [{config}] pair #{} + #{}", pre.number, post.number),
+                date,
+                desc,
+                "pre/post",
+                unit.used_bytes(),
+            )
+        }
+        SnapshotUnit::Single(snap) => build_snapshot_item(
+            format!("snapper:{config}:single:{}", snap.number),
+            format!("Snapper [{config}] snapshot #{}", snap.number),
+            snap.date,
+            &snap.description,
+            "single",
+            snap.used_bytes,
         ),
-        path: None,
-        size_bytes: bytes,
-        size_estimated: true,
-        risk_level: RiskLevel::Moderate,
-        selected_by_default: true,
-        opt_in: None,
-        requires_root: true,
     }
 }

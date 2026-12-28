@@ -461,3 +461,67 @@ fn failed_kept_closure_query_does_not_overestimate_exclusive_bytes() {
     assert_eq!(scan.items[0].size_bytes, 0);
     assert!(!scan.warnings.is_empty());
 }
+
+#[test]
+fn hm_exclusive_size_subtracts_store_paths_kept_by_system_generations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys_dir = dir.path().join("sys_profiles");
+    let hm_dir = dir.path().join("hm_profiles");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::create_dir_all(&hm_dir).unwrap();
+
+    let s_keep = sys_dir.join("system-2-link");
+    let h_old = hm_dir.join("home-manager-1-link");
+    let h_keep = hm_dir.join("home-manager-2-link");
+    symlink("/nix/store/sys-keep", &s_keep).unwrap();
+    symlink("system-2-link", sys_dir.join("system")).unwrap();
+    symlink("/nix/store/hm-old", &h_old).unwrap();
+    symlink("/nix/store/hm-keep", &h_keep).unwrap();
+    symlink("home-manager-2-link", hm_dir.join("home-manager")).unwrap();
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("nix")
+            .on_command(
+                "nix",
+                &[
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "path-info",
+                    "-r",
+                    "-s",
+                    &h_old.to_string_lossy(),
+                ],
+                Ok(CommandOutput::ok(
+                    "/nix/store/shared-with-sys\t5000\n/nix/store/hm-only\t1200\n",
+                )),
+            )
+            .on_command(
+                "nix",
+                &[
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "path-info",
+                    "-r",
+                    "-s",
+                    &s_keep.to_string_lossy(),
+                    &h_keep.to_string_lossy(),
+                ],
+                Ok(CommandOutput::ok(
+                    "/nix/store/shared-with-sys\t5000\n/nix/store/hm-keep\t3000\n",
+                )),
+            ),
+    );
+    let mut ctx = ScanContext::for_home(runner, dir.path().to_path_buf());
+    ctx.paths.system_profiles_dir = sys_dir;
+    ctx.paths.hm_profiles_dir = hm_dir;
+    ctx.policy.retention = RetentionPolicy {
+        keep_generations: Some(1),
+        older_than_days: None,
+    };
+
+    let scan = GenerationsModule::new().scan(&ctx).expect("scan");
+    assert_eq!(scan.items.len(), 1);
+    assert_eq!(scan.items[0].id, "generations:hm:1");
+    assert_eq!(scan.items[0].size_bytes, 1200);
+}

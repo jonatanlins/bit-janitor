@@ -18,6 +18,7 @@ use crate::core::sys::{is_running_as_root, stdin_is_tty};
 use crate::core::types::PrivilegedTask;
 use std::env;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// Production [`CommandRunner`] executing real host binaries and privileged batches.
 #[derive(Debug, Clone)]
@@ -25,6 +26,7 @@ pub struct SystemCommandRunner {
     escalator: PrivilegeEscalator,
     non_interactive: bool,
     cancel: Option<CancelToken>,
+    resolved_escalator: Arc<OnceLock<EffectiveEscalator>>,
 }
 
 impl Default for SystemCommandRunner {
@@ -40,6 +42,7 @@ impl SystemCommandRunner {
             escalator: PrivilegeEscalator::platform_gui(),
             non_interactive: false,
             cancel: None,
+            resolved_escalator: Arc::new(OnceLock::new()),
         }
     }
 
@@ -49,6 +52,7 @@ impl SystemCommandRunner {
             escalator,
             non_interactive,
             cancel: None,
+            resolved_escalator: Arc::new(OnceLock::new()),
         }
     }
 
@@ -76,8 +80,11 @@ impl SystemCommandRunner {
         is_executable_file(Path::new("/usr/bin/osascript")) || self.command_exists("osascript")
     }
 
-    /// Resolves the concrete elevation backend for the current host environment.
+    /// Resolves and caches the concrete elevation backend for the current host environment.
     pub fn effective_escalator(&self) -> Result<EffectiveEscalator> {
+        if let Some(&cached) = self.resolved_escalator.get() {
+            return Ok(cached);
+        }
         let env = EscalationEnvironment {
             platform: HostPlatform::current(),
             policy: self.escalator,
@@ -88,7 +95,9 @@ impl SystemCommandRunner {
             has_osascript: self.has_osascript(),
             has_sudo: self.command_exists("sudo"),
         };
-        resolve_effective_escalator(&env)
+        let resolved = resolve_effective_escalator(&env)?;
+        let _ = self.resolved_escalator.set(resolved);
+        Ok(resolved)
     }
 
     fn has_usable_run0(&self) -> bool {

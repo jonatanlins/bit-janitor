@@ -27,8 +27,11 @@ Source0:        %{url}/archive/refs/tags/v%{version}/bit-janitor-%{version}.tar.
 Source1:        bit-janitor-%{version}-vendor.tar.xz
 %endif
 
+%global cargo_lock_flag %{?with_vendor:--frozen}%{!?with_vendor:--locked}
+%global cargo_feature_flags %{!?with_gui:--no-default-features}
+
 BuildRequires:  cargo
-BuildRequires:  rust >= 1.85
+BuildRequires:  rust >= 1.90
 %if %{with gui}
 BuildRequires:  desktop-file-utils
 BuildRequires:  pkgconfig(expat)
@@ -87,34 +90,12 @@ EOF
 %endif
 
 %build
-%if %{with gui}
-%if %{with vendor}
-cargo build --frozen --release
-%else
-cargo build --locked --release
-%endif
-%else
-%if %{with vendor}
-cargo build --frozen --release --no-default-features
-%else
-cargo build --locked --release --no-default-features
-%endif
-%endif
+cargo build --release %{cargo_lock_flag} %{cargo_feature_flags}
 
 %check
+cargo test --release %{cargo_lock_flag} %{cargo_feature_flags}
 %if %{with gui}
-%if %{with vendor}
-cargo test --frozen
-%else
-cargo test --locked
-%endif
 desktop-file-validate assets/bit-janitor.desktop
-%else
-%if %{with vendor}
-cargo test --frozen --no-default-features
-%else
-cargo test --locked --no-default-features
-%endif
 %endif
 
 %install
@@ -137,5 +118,8 @@ install -Dm644 assets/bit-janitor.svg %{buildroot}%{_datadir}/icons/hicolor/scal
 %endif
 
 %changelog
+* Sun Dec 27 2026 Jonatan Lins <https://github.com/jonatanlins> - 0.4.0-1
+- Sync RPM spec with 0.4.0, raise minimum Rust version to 1.90, and streamline cargo flags
+
 * Wed Dec 09 2026 Jonatan Lins <https://github.com/jonatanlins> - 0.1.0-1
 - Initial cross-distro RPM packaging for GUI and headless CLI builds

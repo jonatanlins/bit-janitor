@@ -48,9 +48,27 @@ struct DfRow {
     total_count: Option<serde_json::Value>,
 }
 
-fn parse_df_size_value(val: Option<&serde_json::Value>) -> u64 {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedDfEntry {
+    pub(super) kind: String,
+    pub(super) reclaimable_bytes: u64,
+    pub(super) detail: String,
+}
+
+fn parse_df_size_value(val: Option<&serde_json::Value>, warnings: &mut Vec<String>) -> u64 {
     match val {
-        Some(serde_json::Value::String(s)) => parse_human_size(s).unwrap_or(0),
+        Some(serde_json::Value::String(s)) => {
+            if s.trim().is_empty() {
+                return 0;
+            }
+            match parse_human_size(s) {
+                Some(bytes) => bytes,
+                None => {
+                    warnings.push(format!("Could not parse container df size value `{s}`"));
+                    0
+                }
+            }
+        }
         Some(serde_json::Value::Number(n)) => n
             .as_u64()
             .or_else(|| {
@@ -75,10 +93,10 @@ fn format_df_size_value(val: Option<&serde_json::Value>) -> String {
 }
 
 /// Parses `docker system df --format '{{json .}}'` (NDJSON) or Podman JSON arrays.
-pub(super) fn parse_system_df(raw: &str) -> Result<Vec<(String, u64, String)>> {
+pub(super) fn parse_system_df(raw: &str) -> Result<(Vec<ParsedDfEntry>, Vec<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let rows: Vec<DfRow> = if trimmed.starts_with('[') {
@@ -101,17 +119,22 @@ pub(super) fn parse_system_df(raw: &str) -> Result<Vec<(String, u64, String)>> {
     };
 
     let mut out = Vec::new();
+    let mut warnings = Vec::new();
     for row in rows {
-        let reclaimable = parse_df_size_value(row.reclaimable.as_ref());
+        let reclaimable_bytes = parse_df_size_value(row.reclaimable.as_ref(), &mut warnings);
         let size_label = format_df_size_value(row.size.as_ref());
-        let count_note = match row.total_count {
+        let detail = match row.total_count {
             Some(serde_json::Value::String(s)) => format!("total {s}, size {size_label}"),
             Some(serde_json::Value::Number(n)) => format!("total {n}, size {size_label}"),
             _ => format!("size {size_label}"),
         };
-        out.push((row.kind, reclaimable, count_note));
+        out.push(ParsedDfEntry {
+            kind: row.kind,
+            reclaimable_bytes,
+            detail,
+        });
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
 pub(super) fn map_kind_to_meta(kind: &str) -> Option<DfKindMeta> {

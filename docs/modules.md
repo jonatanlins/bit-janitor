@@ -1,8 +1,8 @@
 # Cleaner Modules
 
-BitJanitor ships 16 cleaner modules. At startup, it inspects your OS, `/etc/os-release`, and installed tools (`Engine::for_capabilities`) so only relevant modules appear by default.
+BitJanitor ships capability-aware cleaner modules. At startup, it inspects your OS, `/etc/os-release`, and installed tools (`Engine::for_capabilities`) so only relevant modules appear by default.
 
-Run `bit-janitor modules` to list active modules, or `bit-janitor modules --all` to inspect all 16.
+Run `bit-janitor modules` to list active modules, or `bit-janitor modules --all` to inspect all built-in modules.
 
 ## Nix
 
@@ -30,7 +30,7 @@ Shown on NixOS or whenever Nix or Nix profiles are detected.
 | :--- | :--- | :--- |
 | `homebrew` | Homebrew caches and stale downloads | Runs unprivileged `brew cleanup -s` (with `~/Library/Caches/Homebrew` fallback). |
 | `xcode` | `DerivedData` and unavailable simulators (`xcrun simctl delete unavailable`) | Handles Command Line Tools-only Macs gracefully. Opt-in `--include-xcode-archives` (`Caution`). |
-| `apfs_snapshots` | Local Time Machine snapshots (`com.apple.TimeMachine.<timestamp>`) | Opt-in only via `--include-apfs-snapshots` (`Moderate`). Ignores `com.apple.os.update-*` system snapshots. |
+| `apfs_snapshots` | Local Time Machine snapshots (`com.apple.TimeMachine.<timestamp>`) | Opt-in only via `--include-apfs-snapshots` (`Moderate`). Reports `0 B` because `tmutil listlocalsnapshots` does not expose per-snapshot byte sizes. Ignores `com.apple.os.update-*` system snapshots. |
 | `macos_caches` | Allowlisted browser, IDE, app, and log caches | Static compile-time allowlist only. Never blanket-deletes `~/Library/Caches/*` or `~/Library/Logs/*`, skips Safari TCC data, and refuses symlinks. |
 
 ## Cross-Platform Core

@@ -10,17 +10,25 @@ on:
         description: "Existing release tag to build and upload assets for (e.g. v0.3.1)"
         required: true
         type: string
+      overwrite_assets:
+        description: "Allow overwriting assets that already exist on the release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       tag_name: ${{ steps.resolve.outputs.tag_name }}
+      overwrite_assets: ${{ steps.resolve.outputs.overwrite_assets }}
     steps:
       - name: Run release-please
         if: github.event_name == 'push'
@@ -35,6 +43,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_TAG: ${{ inputs.tag_name }}
+          OVERWRITE_ASSETS: ${{ inputs.overwrite_assets }}
           RP_CREATED: ${{ steps.release.outputs.release_created }}
           RP_TAG: ${{ steps.release.outputs.tag_name }}
           GH_TOKEN: ${{ github.token }}
@@ -45,15 +54,22 @@ jobs:
               echo "Error: tag_name input is required for workflow_dispatch" >&2
               exit 1
             fi
-            gh release view "$DISPATCH_TAG" >/dev/null
+            asset_count="$(gh release view "$DISPATCH_TAG" --json assets --jq '.assets | length')"
+            if [ "${asset_count:-0}" -gt 0 ] && [ "$OVERWRITE_ASSETS" != "true" ]; then
+              echo "Error: release ${DISPATCH_TAG} already has ${asset_count} asset(s); re-run with overwrite_assets=true to replace them" >&2
+              exit 1
+            fi
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "tag_name=$DISPATCH_TAG" >> "$GITHUB_OUTPUT"
+            echo "overwrite_assets=${OVERWRITE_ASSETS:-false}" >> "$GITHUB_OUTPUT"
           elif [ "$RP_CREATED" = "true" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "tag_name=$RP_TAG" >> "$GITHUB_OUTPUT"
+            echo "overwrite_assets=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             echo "tag_name=" >> "$GITHUB_OUTPUT"
+            echo "overwrite_assets=false" >> "$GITHUB_OUTPUT"
           fi
 
   build-gui:
@@ -73,24 +89,7 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.tag_name }}
 
-      - name: Install Iced Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            desktop-file-utils \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxrandr-dev \
-            libxi-dev \
-            libxcb1-dev \
-            libgl1-mesa-dev \
-            libvulkan-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libexpat1-dev
+      - uses: ./.github/actions/install-linux-gui-deps
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -118,9 +117,10 @@ jobs:
           fi
 
       - name: Package GUI + CLI artifact
+        env:
+          TAG: ${{ needs.release.outputs.tag_name }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          TAG="${{ needs.release.outputs.tag_name }}"
-          ARCH="${{ matrix.arch }}"
           NAME="bit-janitor-${TAG}-${ARCH}-linux"
           STAGE="dist/${NAME}"
           mkdir -p "$STAGE"
@@ -166,22 +166,28 @@ jobs:
           key: cli-${{ matrix.target }}
 
       - name: Build static headless CLI release binary
-        run: cargo build --release --locked --no-default-features --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --no-default-features --target "$TARGET"
 
       - name: Verify static musl linkage
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          BIN="target/${{ matrix.target }}/release/bit-janitor"
+          BIN="target/${TARGET}/release/bit-janitor"
           file "$BIN"
           file "$BIN" | grep -qiE 'static|statically linked'
 
       - name: Package headless CLI artifact
+        env:
+          TAG: ${{ needs.release.outputs.tag_name }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ needs.release.outputs.tag_name }}"
-          ARCH="${{ matrix.arch }}"
           NAME="bit-janitor-cli-${TAG}-${ARCH}-linux-musl"
           STAGE="dist/${NAME}"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/bit-janitor" "$STAGE/bit-janitor"
+          cp "target/${TARGET}/release/bit-janitor" "$STAGE/bit-janitor"
           cp LICENSE README.md "$STAGE/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
 
@@ -190,12 +196,13 @@ jobs:
           name: release-cli-${{ matrix.arch }}
           path: dist/*.tar.gz
 
-  build-macos-gui:
+  build-macos:
     needs: release
     if: ${{ needs.release.outputs.should_build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
+        variant: [gui, cli]
         include:
           - arch: aarch64
             target: aarch64-apple-darwin
@@ -212,6 +219,7 @@ jobs:
           ref: ${{ needs.release.outputs.tag_name }}
 
       - name: Install SVG renderer for .icns generation
+        if: matrix.variant == 'gui'
         run: brew install librsvg
 
       - uses: dtolnay/rust-toolchain@stable
@@ -220,132 +228,70 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-gui-${{ matrix.target }}
+          key: macos-${{ matrix.variant }}-${{ matrix.target }}
 
-      - name: Build macOS GUI + CLI release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build macOS release binary
+        env:
+          VARIANT: ${{ matrix.variant }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$VARIANT" = "gui" ]; then
+            cargo build --release --locked --target "$TARGET"
+          else
+            cargo build --release --locked --no-default-features --target "$TARGET"
+          fi
 
       - name: Verify Mach-O target architecture
+        env:
+          TARGET: ${{ matrix.target }}
+          FILE_ARCH: ${{ matrix.file_arch }}
         run: |
-          BIN="target/${{ matrix.target }}/release/bit-janitor"
+          BIN="target/${TARGET}/release/bit-janitor"
           file "$BIN"
-          file "$BIN" | grep -q "${{ matrix.file_arch }}"
+          file "$BIN" | grep -q "$FILE_ARCH"
 
       - name: Assemble, sign, and package BitJanitor.app
+        if: matrix.variant == 'gui'
         env:
+          TAG: ${{ needs.release.outputs.tag_name }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
           APPLE_SIGNING_CERTIFICATE_P12: ${{ secrets.APPLE_SIGNING_CERTIFICATE_P12 }}
           APPLE_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_NOTARY_API_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: |
-          TAG="${{ needs.release.outputs.tag_name }}"
-          ARCH="${{ matrix.arch }}"
-          APP="dist/stage/BitJanitor.app"
-          CONTENTS="$APP/Contents"
-          mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
-
-          cp "target/${{ matrix.target }}/release/bit-janitor" "$CONTENTS/MacOS/bit-janitor"
-          cp packaging/macos/Info.plist "$CONTENTS/Info.plist"
-          sh packaging/macos/make-icns.sh assets/bit-janitor.svg "$CONTENTS/Resources/BitJanitor.icns"
-
-          if [ -n "${APPLE_SIGNING_CERTIFICATE_P12:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
-            KEYCHAIN_PASS="ci-temp-keychain"
-            CERT_P12="$RUNNER_TEMP/cert.p12"
-            printf '%s' "$APPLE_SIGNING_CERTIFICATE_P12" | base64 --decode > "$CERT_P12"
-            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security import "$CERT_P12" -P "${APPLE_SIGNING_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-            security list-keychain -d user -s "$KEYCHAIN_PATH"
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-
-            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
-
-            if [ -n "${APPLE_NOTARY_API_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
-              KEY_P8="$RUNNER_TEMP/AuthKey.p8"
-              printf '%s' "$APPLE_NOTARY_API_KEY" | base64 --decode > "$KEY_P8"
-              ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/notarize.zip"
-              xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
-                --key "$KEY_P8" \
-                --key-id "$APPLE_NOTARY_KEY_ID" \
-                --issuer "$APPLE_NOTARY_ISSUER_ID" \
-                --wait
-              xcrun stapler staple "$APP"
-            fi
-          else
-            codesign --force --deep --sign - "$APP"
-          fi
-
-          codesign --verify --deep --strict "$APP"
-          ditto -c -k --keepParent "$APP" "dist/bit-janitor-${TAG}-${ARCH}-macos.zip"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-gui-${{ matrix.arch }}
-          path: dist/*.zip
-
-  build-macos-cli:
-    needs: release
-    if: ${{ needs.release.outputs.should_build == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-            file_arch: arm64
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            file_arch: x86_64
-    runs-on: macos-15
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release.outputs.tag_name }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-cli-${{ matrix.target }}
-
-      - name: Build macOS headless CLI release binary
-        run: cargo build --release --locked --no-default-features --target ${{ matrix.target }}
-
-      - name: Verify Mach-O target architecture
-        run: |
-          BIN="target/${{ matrix.target }}/release/bit-janitor"
-          file "$BIN"
-          file "$BIN" | grep -q "${{ matrix.file_arch }}"
+        run: bash packaging/macos/package-app.sh
 
       - name: Sign and package macOS headless CLI artifact
+        if: matrix.variant == 'cli'
+        env:
+          TAG: ${{ needs.release.outputs.tag_name }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ needs.release.outputs.tag_name }}"
-          ARCH="${{ matrix.arch }}"
           NAME="bit-janitor-cli-${TAG}-${ARCH}-macos"
           STAGE="dist/${NAME}"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/bit-janitor" "$STAGE/bit-janitor"
+          cp "target/${TARGET}/release/bit-janitor" "$STAGE/bit-janitor"
           codesign --force --sign - "$STAGE/bit-janitor"
           cp LICENSE README.md "$STAGE/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-cli-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          name: release-macos-${{ matrix.variant }}-${{ matrix.arch }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
 
   publish-release:
-    needs: [release, build-gui, build-cli-musl, build-macos-gui, build-macos-cli]
+    needs: [release, build-gui, build-cli-musl, build-macos]
     if: ${{ needs.release.outputs.should_build == 'true' }}
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -354,13 +300,20 @@ jobs:
 
       - name: Generate SHA256 checksums
         run: |
+          shopt -s nullglob
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          archives=(*.tar.gz *.zip)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "Error: no release archives found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
 
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release.outputs.tag_name }}
+          overwrite_files: ${{ needs.release.outputs.overwrite_assets == 'true' }}
           files: |
             dist/*.tar.gz
             dist/*.zip

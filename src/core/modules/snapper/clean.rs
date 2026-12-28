@@ -3,7 +3,7 @@ use super::parse::is_valid_snapper_config;
 use crate::core::command::CommandSpec;
 use crate::core::error::Result;
 use crate::core::session::{ModuleCleanSession, PendingAction};
-use crate::core::types::{CleanContext, CleanReport, CleanerModule, ScanItem};
+use crate::core::types::{CleanContext, CleanReport, ScanItem};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -17,8 +17,7 @@ pub(super) fn clean_snapper(
     ctx: &CleanContext,
     dry_run: bool,
 ) -> Result<CleanReport> {
-    let scan_report = module.scan(&ctx.scan)?;
-    let mut session = ModuleCleanSession::new(module, ctx, dry_run);
+    let (scan_report, mut session) = ModuleCleanSession::start(module, ctx, dry_run)?;
 
     if !scan_report.available {
         return Ok(session.finish());
@@ -39,7 +38,7 @@ fn collect_config_deletions(
 ) -> Result<BTreeMap<String, ConfigDeletionBatch>> {
     let mut per_config: BTreeMap<String, ConfigDeletionBatch> = BTreeMap::new();
     for item in items {
-        ctx.scan.check_cancelled()?;
+        ctx.scan.cancel.check()?;
         if !ctx.is_selected(item) {
             continue;
         }
@@ -98,7 +97,6 @@ fn submit_config_batch(
         .collect();
 
     session.submit_privileged(
-        format!("snapper:{config}:batch"),
         format!(
             "Delete {} snapshot(s) from Snapper config `{config}`",
             batch.nums.len()

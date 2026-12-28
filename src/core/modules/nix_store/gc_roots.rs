@@ -140,19 +140,6 @@ fn inspect_result_symlink(entry: &DirEntry) -> Option<ResultSymlinkEntry> {
     Some((path, target, target_exists))
 }
 
-pub(super) fn find_result_symlinks_for_platform(
-    root: &Path,
-    max_depth: usize,
-    platform: HostPlatform,
-) -> (Vec<ResultSymlinkEntry>, usize) {
-    let cancel = CancelToken::new();
-    find_result_symlinks_cancellable(root, max_depth, platform, &cancel).unwrap_or_default()
-}
-
-pub(super) fn find_result_symlinks(root: &Path, max_depth: usize) -> Vec<(PathBuf, PathBuf, bool)> {
-    find_result_symlinks_for_platform(root, max_depth, HostPlatform::Linux).0
-}
-
 pub(super) fn query_closure_sizes(
     ctx: &ScanContext,
     targets: &[PathBuf],
@@ -213,7 +200,7 @@ fn query_closure_sizes_individually(
 ) -> Result<usize> {
     let mut failed_targets = 0usize;
     for target in targets {
-        ctx.check_cancelled()?;
+        ctx.cancel.check()?;
         let t_str = target.to_string_lossy();
         match ctx.runner.run(
             nix_bin,

@@ -6,14 +6,19 @@ use crate::core::error::Result;
 
 const MACOS_ELEVATOR_HINT: &str = "Use `--elevator sudo` in a terminal or `--elevator osascript` for a graphical macOS administrator prompt.";
 
-fn resolve_polkit(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+fn ensure_linux(env: &EscalationEnvironment, backend: &str, label: &str) -> Result<()> {
     if env.platform == HostPlatform::MacOs {
         return Err(escalation_error(
-            "polkit",
-            "Polkit (run0/pkexec) is only available on Linux",
+            backend,
+            format!("{label} is only available on Linux"),
             Some(MACOS_ELEVATOR_HINT),
         ));
     }
+    Ok(())
+}
+
+fn resolve_polkit(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
+    ensure_linux(env, "polkit", "Polkit (run0/pkexec)")?;
     if env.has_run0 {
         return Ok(EffectiveEscalator::Run0);
     }
@@ -37,13 +42,7 @@ fn resolve_polkit(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
 }
 
 fn resolve_run0(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
-    if env.platform == HostPlatform::MacOs {
-        return Err(escalation_error(
-            "run0",
-            "run0 (systemd/Polkit) is only available on Linux",
-            Some(MACOS_ELEVATOR_HINT),
-        ));
-    }
+    ensure_linux(env, "run0", "run0 (systemd/Polkit)")?;
     if env.has_run0 {
         return Ok(EffectiveEscalator::Run0);
     }
@@ -57,13 +56,7 @@ fn resolve_run0(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
 }
 
 fn resolve_pkexec(env: &EscalationEnvironment) -> Result<EffectiveEscalator> {
-    if env.platform == HostPlatform::MacOs {
-        return Err(escalation_error(
-            "pkexec",
-            "pkexec (Polkit) is only available on Linux",
-            Some(MACOS_ELEVATOR_HINT),
-        ));
-    }
+    ensure_linux(env, "pkexec", "pkexec (Polkit)")?;
     match env.pkexec_status {
         PkexecStatus::Usable => Ok(EffectiveEscalator::Pkexec),
         PkexecStatus::NotSetuidRoot => Err(escalation_error(

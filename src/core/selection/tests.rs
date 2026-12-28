@@ -67,7 +67,7 @@ fn from_reports_selects_defaults_and_skips_opt_ins_and_caution() {
         ],
     );
 
-    let sel = CleanupSelection::from_reports(vec![rep]);
+    let sel = CleanupSelection::from_reports_with_selection(vec![rep], &ItemSelection::default());
     assert!(sel.is_item_selected("containers", "containers:cache"));
     assert!(!sel.is_item_selected("containers", "containers:volumes"));
 
@@ -149,7 +149,8 @@ fn category_toggles_exclude_caution_until_select_all_and_clear_empties() {
         ],
     );
 
-    let mut sel = CleanupSelection::from_reports(vec![rep]);
+    let mut sel =
+        CleanupSelection::from_reports_with_selection(vec![rep], &ItemSelection::default());
     sel.toggle_category("fedora_dnf", true);
     assert!(sel.is_item_selected("fedora_dnf", "fedora_dnf:cache"));
     assert!(!sel.is_item_selected("fedora_dnf", "fedora_dnf:autoremove"));
@@ -200,7 +201,8 @@ fn item_toggles_summaries_and_item_selection_round_trip() {
         )],
     );
 
-    let mut sel = CleanupSelection::from_reports(vec![r1, r2]);
+    let mut sel =
+        CleanupSelection::from_reports_with_selection(vec![r1, r2], &ItemSelection::default());
     assert_eq!(sel.selected_module_summaries().len(), 1);
     assert_eq!(sel.selected_module_summaries()[0].module_id, "dev_caches");
 

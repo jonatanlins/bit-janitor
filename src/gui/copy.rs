@@ -52,7 +52,7 @@ pub const fn root_gui_refusal_message(platform: HostPlatform) -> &'static str {
     }
 }
 
-/// Dynamic sidebar subtitle shown in the Iced GUI.
+/// Dynamic OS badge label rendered in the overview top bar.
 pub fn sidebar_subtitle(caps: &HostCapabilities) -> String {
     let base = match (caps.platform, caps.distro) {
         (HostPlatform::MacOs, _) => {

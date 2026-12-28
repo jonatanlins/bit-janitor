@@ -20,25 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Iced Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            desktop-file-utils \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxrandr-dev \
-            libxi-dev \
-            libxcb1-dev \
-            libgl1-mesa-dev \
-            libvulkan-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libexpat1-dev
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/install-linux-gui-deps
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -72,6 +55,25 @@ jobs:
           cargo check --all-targets --all-features --target x86_64-apple-darwin
           cargo check --all-targets --no-default-features --target x86_64-apple-darwin
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/install-linux-gui-deps
+
+      - uses: dtolnay/rust-toolchain@1.90
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.90
+
+      - name: Check MSRV (default/GUI features)
+        run: cargo check --locked --all-features
+
+      - name: Check MSRV (headless CLI only)
+        run: cargo check --locked --no-default-features
+
   nix-flake-check:
     strategy:
       fail-fast: false
@@ -85,5 +87,10 @@ jobs:
 
       - uses: DeterminateSystems/magic-nix-cache-action@v15
 
-      - name: Run Nix flake checks
+      - name: Run Nix flake checks (Linux)
+        if: runner.os == 'Linux'
         run: nix flake check --print-build-logs
+
+      - name: Build Nix packages and verify Darwin module outputs (macOS)
+        if: runner.os == 'macOS'
+        run: nix build --no-link --print-build-logs .#default .#cli .#checks.aarch64-darwin.flake-outputs

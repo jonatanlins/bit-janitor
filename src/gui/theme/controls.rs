@@ -189,15 +189,6 @@ pub fn hero_ring_button(_theme: &Theme, status: button::Status) -> button::Style
     }
 }
 
-pub fn link_text_button(_theme: &Theme, _status: button::Status) -> button::Style {
-    button::Style {
-        background: None,
-        text_color: ON_SURFACE,
-        border: Border::default(),
-        ..button::Style::default()
-    }
-}
-
 pub fn disk_bar_style(_theme: &Theme) -> progress_bar::Style {
     progress_bar::Style {
         background: SURFACE_CONTAINER_LOW.into(),

@@ -2,12 +2,10 @@ mod parse;
 #[cfg(test)]
 mod tests;
 
-use crate::core::command::{CommandSpec, HostPlatform};
+use crate::core::command::{CommandOutput, CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostCapabilities;
-use crate::core::safety::{
-    DirInspectOutcome, inspect_user_clean_dir_cancellable, safe_remove_user_dir_contents,
-};
+use crate::core::safety::{inspect_user_clean_dir_opt, safe_remove_user_dir_contents};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -29,20 +27,15 @@ impl HomebrewModule {
     }
 
     fn inspect_cache_dir(ctx: &ScanContext, warnings: &mut Vec<String>) -> Result<(bool, u64)> {
-        match inspect_user_clean_dir_cancellable(
+        Ok(inspect_user_clean_dir_opt(
             &ctx.paths.homebrew_cache_dir,
             &ctx.paths.home_dir,
             "Homebrew cache",
             |_| false,
             &ctx.cancel,
-        )? {
-            DirInspectOutcome::Safe(info) => Ok((true, info.bytes)),
-            DirInspectOutcome::Warning(w) => {
-                warnings.push(w);
-                Ok((false, 0))
-            }
-            DirInspectOutcome::Missing => Ok((false, 0)),
-        }
+            warnings,
+        )?
+        .map_or((false, 0), |info| (true, info.bytes)))
     }
 
     fn query_brew_dry_run(ctx: &ScanContext, warnings: &mut Vec<String>) -> Result<(usize, u64)> {
@@ -51,7 +44,7 @@ impl HomebrewModule {
             .run_allow_nonzero("brew", &["cleanup", "-s", "-n"])
         {
             Ok(out) => {
-                let combined = format!("{}\n{}", out.stdout, out.stderr);
+                let combined = out.combined();
                 if out.success() {
                     Ok(Self::parse_brew_cleanup_dry_run(&combined))
                 } else {
@@ -59,7 +52,7 @@ impl HomebrewModule {
                         warnings.push(format!(
                             "Homebrew dry-run check returned status {}: {}",
                             out.status_code,
-                            combined.lines().next().unwrap_or("").trim()
+                            CommandOutput::first_line(&combined)
                         ));
                     }
                     Ok((0, 0))
@@ -92,22 +85,36 @@ impl HomebrewModule {
             return Ok(());
         }
 
+        let mut before_warnings = Vec::new();
+        let (before_valid, before_bytes) =
+            Self::inspect_cache_dir(&ctx.scan, &mut before_warnings)?;
+        for w in before_warnings {
+            session.log(w);
+        }
+
         match ctx.scan.runner.run("brew", &["cleanup", "-s"]) {
             Ok(out) => {
-                let mut check_warnings = Vec::new();
-                let (_, remaining) =
-                    Self::inspect_cache_dir(&ctx.scan, &mut check_warnings).unwrap_or((false, 0));
-                let freed = item.size_bytes.saturating_sub(remaining);
-                let reported = if item.size_estimated && freed == 0 {
-                    item.size_bytes
+                let mut after_warnings = Vec::new();
+                let (after_valid, remaining) =
+                    Self::inspect_cache_dir(&ctx.scan, &mut after_warnings)?;
+                for w in after_warnings {
+                    session.log(w);
+                }
+
+                let combined = out.combined();
+                let (reported, estimated) = if let Some(parsed) = parse::parse_freed_line(&combined)
+                {
+                    (parsed, true)
+                } else if before_valid && after_valid {
+                    (before_bytes.saturating_sub(remaining), false)
                 } else {
-                    freed
+                    (0, true)
                 };
                 session.record_cleaned(
                     item.id.clone(),
                     item.title.clone(),
                     reported,
-                    item.size_estimated,
+                    estimated,
                     Some(cmd_display.clone()),
                     format!("Executed: {cmd_display}"),
                 );
@@ -230,36 +237,32 @@ impl CleanerModule for HomebrewModule {
                 items.push(item);
             }
         } else if cache_valid && cache_bytes > 0 {
-            items.push(ScanItem {
-                id: "homebrew:cache_dir".to_string(),
-                title: "Homebrew download cache directory".to_string(),
-                description: format!(
-                    "Cached bottles and downloads in {} (preserves installed formulae/casks)",
-                    ctx.paths.homebrew_cache_dir.display()
-                ),
-                path: Some(ctx.paths.homebrew_cache_dir.clone()),
-                size_bytes: cache_bytes,
-                size_estimated: false,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: false,
-            });
+            items.push(
+                ScanItem::new(
+                    "homebrew:cache_dir",
+                    "Homebrew download cache directory",
+                    format!(
+                        "Cached bottles and downloads in {} (preserves installed formulae/casks)",
+                        ctx.paths.homebrew_cache_dir.display()
+                    ),
+                    cache_bytes,
+                )
+                .with_path(ctx.paths.homebrew_cache_dir.clone()),
+            );
         }
 
         Ok(ScanReport::for_module(self, true, None, items, warnings))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());
         }
 
         for item in &scan_report.items {
-            ctx.scan.check_cancelled()?;
+            ctx.scan.cancel.check()?;
             if !ctx.is_selected(item) {
                 continue;
             }

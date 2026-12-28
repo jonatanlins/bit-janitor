@@ -109,10 +109,11 @@ fn cleans_derived_data_and_unavailable_simulators_while_keeping_archives_opt_in(
             .any(|(prog, args)| prog == "xcrun" && args == &["simctl", "delete", "unavailable"])
     );
 
-    // Opt-in clean removes Archives
+    // Opt-in clean removes Archives; mock `simctl delete unavailable` leaves sim_dir on disk,
+    // so re-measurement accurately credits only the 8192 bytes actually deleted.
     let opt_ctx = CleanContext::new(ctx).with_opt_in(OptInKind::XcodeArchives);
     let opt_clean = module.clean(&opt_ctx, false).expect("opt clean");
-    assert_eq!(opt_clean.bytes_reclaimed, 8192 + 2048);
+    assert_eq!(opt_clean.bytes_reclaimed, 8192);
     assert!(!archive_file.exists());
 }
 
@@ -165,4 +166,40 @@ fn respects_custom_xcode_dir_from_host_paths() {
     assert!(clean.errors.is_empty());
     assert_eq!(clean.bytes_reclaimed, 3072);
     assert!(!derived_file.exists());
+}
+
+#[test]
+fn simulator_cleanup_reports_zero_when_device_dir_remains_on_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("Users/alice");
+    let sim_dir = dir.path().join("SimData/dev1");
+    fs::create_dir_all(&sim_dir).unwrap();
+    fs::write(sim_dir.join("disk.img"), vec![0u8; 4096]).unwrap();
+
+    let json = format!(
+        r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-17-0":[{{"name":"iPhone","dataPath":"{}"}}]}}}}"#,
+        sim_dir.display()
+    );
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("xcrun")
+            .on_command(
+                "xcrun",
+                &["simctl", "list", "devices", "unavailable", "-j"],
+                Ok(CommandOutput::ok(json)),
+            )
+            .on_command(
+                "xcrun",
+                &["simctl", "delete", "unavailable"],
+                Ok(CommandOutput::ok("")),
+            ),
+    );
+    let ctx = ScanContext::for_macos_home(runner, home);
+    let module = XcodeModule::new();
+    let scan = module.scan(&ctx).expect("scan");
+    assert_eq!(scan.items[0].size_bytes, 4096);
+
+    let clean = module.clean(&CleanContext::new(ctx), false).expect("clean");
+    assert!(clean.errors.is_empty());
+    assert_eq!(clean.bytes_reclaimed, 0);
 }

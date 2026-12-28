@@ -5,9 +5,7 @@ mod tests;
 use crate::core::command::HostPlatform;
 use crate::core::error::Result;
 use crate::core::platform::HostCapabilities;
-use crate::core::safety::{
-    DirInspectOutcome, inspect_user_clean_dir_cancellable, safe_remove_user_dir_contents,
-};
+use crate::core::safety::{inspect_user_clean_dir_opt, safe_remove_user_dir_contents};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
@@ -37,20 +35,15 @@ impl XcodeModule {
         warnings: &mut Vec<String>,
     ) -> Result<Option<u64>> {
         let full_label = format!("Xcode {label}");
-        match inspect_user_clean_dir_cancellable(
+        Ok(inspect_user_clean_dir_opt(
             dir,
             &ctx.paths.home_dir,
             &full_label,
             |_| false,
             &ctx.cancel,
-        )? {
-            DirInspectOutcome::Safe(info) => Ok(Some(info.bytes)),
-            DirInspectOutcome::Warning(w) => {
-                warnings.push(w);
-                Ok(None)
-            }
-            DirInspectOutcome::Missing => Ok(None),
-        }
+            warnings,
+        )?
+        .map(|info| info.bytes))
     }
 
     fn check_xcode_root(xcode_root: &Path, warnings: &mut Vec<String>) -> bool {
@@ -77,42 +70,38 @@ impl XcodeModule {
         if let Some(bytes) = Self::inspect_xcode_subdir(ctx, &derived, "DerivedData", warnings)?
             && bytes > 0
         {
-            items.push(ScanItem {
-                id: "xcode:derived_data".to_string(),
-                title: "Xcode DerivedData build caches".to_string(),
-                description: format!(
-                    "Intermediate build products and index stores in {} (safe to rebuild)",
-                    derived.display()
-                ),
-                path: Some(derived),
-                size_bytes: bytes,
-                size_estimated: false,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: false,
-            });
+            items.push(
+                ScanItem::new(
+                    "xcode:derived_data",
+                    "Xcode DerivedData build caches",
+                    format!(
+                        "Intermediate build products and index stores in {} (safe to rebuild)",
+                        derived.display()
+                    ),
+                    bytes,
+                )
+                .with_path(derived),
+            );
         }
 
         let archives = xcode_root.join("Archives");
         if let Some(bytes) = Self::inspect_xcode_subdir(ctx, &archives, "Archives", warnings)?
             && bytes > 0
         {
-            items.push(ScanItem {
-                id: "xcode:archives".to_string(),
-                title: "Xcode signed app Archives (.xcarchive)".to_string(),
-                description: format!(
-                    "Release build archives and dSYM symbolication bundles in {} (opt-in via --include-xcode-archives)",
-                    archives.display()
-                ),
-                path: Some(archives),
-                size_bytes: bytes,
-                size_estimated: false,
-                risk_level: RiskLevel::Caution,
-                selected_by_default: false,
-                opt_in: Some(OptInKind::XcodeArchives),
-                requires_root: false,
-            });
+            items.push(
+                ScanItem::new(
+                    "xcode:archives",
+                    "Xcode signed app Archives (.xcarchive)",
+                    format!(
+                        "Release build archives and dSYM symbolication bundles in {} (opt-in via --include-xcode-archives)",
+                        archives.display()
+                    ),
+                    bytes,
+                )
+                .with_path(archives)
+                .with_risk(RiskLevel::Caution)
+                .with_opt_in(OptInKind::XcodeArchives),
+            );
         }
         Ok(())
     }
@@ -221,15 +210,14 @@ impl CleanerModule for XcodeModule {
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());
         }
 
         for item in &scan_report.items {
-            ctx.scan.check_cancelled()?;
+            ctx.scan.cancel.check()?;
             if !ctx.is_selected(item) {
                 continue;
             }

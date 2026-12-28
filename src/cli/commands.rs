@@ -7,8 +7,9 @@ use crate::core::format::format_bytes;
 use crate::core::platform::HostCapabilities;
 use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, primary_disk_usage};
-use crate::core::types::{CleanContext, CleanReport, ItemSelection, ScanContext, ScanPolicy};
-use std::collections::HashSet;
+use crate::core::types::{
+    CleanContext, CleanReport, ItemSelection, ScanContext, ScanPolicy, ScanReport,
+};
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
@@ -58,16 +59,11 @@ fn collect_module_descriptors(
     caps: &HostCapabilities,
     include_all: bool,
 ) -> Vec<output::ModuleDescriptor> {
-    let active_ids: HashSet<String> = Engine::for_capabilities(caps)
-        .modules()
-        .iter()
-        .map(|m| m.id().to_string())
-        .collect();
     Engine::all_modules()
         .modules()
         .iter()
         .filter_map(|m| {
-            let active = active_ids.contains(m.id());
+            let active = m.is_relevant(caps);
             if !include_all && !active {
                 return None;
             }
@@ -97,7 +93,7 @@ where
 
     if args.json {
         let json = output::render_modules_json(caps, &descriptors)
-            .map_err(|e| CleanerError::ParseError(e.to_string()))?;
+            .map_err(|e| CleanerError::SerializationError(e.to_string()))?;
         writeln!(stdout, "{json}").map_err(|e| CleanerError::io("stdout", e))?;
     } else {
         output::write_modules_human(stdout, caps, &descriptors, args.all)
@@ -111,7 +107,7 @@ where
     W: Write,
     F: FnOnce(ElevatorArg, bool, ScanPolicy) -> Result<CliRuntime>,
 {
-    let policy = args.build_scan_policy()?;
+    let policy = args.policy.build_scan_policy()?;
     let runtime = build_runtime(ElevatorArg::Auto, args.json, policy)?;
     let ctx = runtime.scan_ctx;
     let engine = if args.all_modules {
@@ -119,7 +115,7 @@ where
     } else {
         Engine::for_capabilities(&ctx.capabilities)
     };
-    let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
+    let filter = (!args.policy.modules.is_empty()).then_some(args.policy.modules.as_slice());
     engine.validate_module_filter(filter)?;
 
     let du = runtime.disk_usage;
@@ -127,7 +123,7 @@ where
 
     if args.json {
         let json = output::render_scan_json(du, &reports)
-            .map_err(|e| CleanerError::ParseError(e.to_string()))?;
+            .map_err(|e| CleanerError::SerializationError(e.to_string()))?;
         writeln!(stdout, "{json}").map_err(|e| CleanerError::io("stdout", e))?;
     } else {
         output::write_scan_human(stdout, du, &reports)
@@ -140,24 +136,25 @@ fn confirm_interactive_clean<R: BufRead, W: Write>(
     preview_req: &InteractivePreview<'_>,
     stdin: &mut R,
     stdout: &mut W,
-) -> Result<bool> {
+) -> Result<Option<Vec<ScanReport>>> {
     let preview = preview_req
         .engine
         .scan_all(preview_req.scan_ctx, preview_req.filter)?;
     let summary =
-        CleanupSelection::from_reports_with_selection(preview, preview_req.selection).summary();
+        CleanupSelection::from_reports_with_selection(preview.clone(), preview_req.selection)
+            .summary();
     if summary.selected_item_count == 0 {
         writeln!(stdout, "Nothing to clean.").map_err(|e| CleanerError::io("stdout", e))?;
-        return Ok(false);
+        return Ok(None);
     }
     let privilege_backend = summary
         .requires_root
         .then(|| preview_req.scan_ctx.runner.privilege_backend_label());
     if !confirm_prompt(stdin, stdout, summary.selected_bytes, privilege_backend)? {
         writeln!(stdout, "Aborted.").map_err(|e| CleanerError::io("stdout", e))?;
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(preview))
 }
 
 fn write_clean_output<W: Write>(
@@ -168,7 +165,7 @@ fn write_clean_output<W: Write>(
 ) -> Result<()> {
     if json {
         let rendered = output::render_clean_json(dry_run, reports)
-            .map_err(|e| CleanerError::ParseError(e.to_string()))?;
+            .map_err(|e| CleanerError::SerializationError(e.to_string()))?;
         writeln!(stdout, "{rendered}").map_err(|e| CleanerError::io("stdout", e))?;
     } else {
         output::write_clean_human(stdout, dry_run, reports)
@@ -188,39 +185,41 @@ where
     W: Write,
     F: FnOnce(ElevatorArg, bool, ScanPolicy) -> Result<CliRuntime>,
 {
+    if !args.dry_run && !args.yes && args.json {
+        return Err(CleanerError::InvalidConfig(
+            "non-interactive `--json` clean requires `--yes` (or `--dry-run`)".to_string(),
+        ));
+    }
+
     let opt_ins = args.opt_ins();
-    let policy = args.build_scan_policy()?;
+    let policy = args.policy.build_scan_policy()?;
     let runtime = build_runtime(args.elevator, args.json, policy)?;
     let scan_ctx = runtime.scan_ctx;
     let engine = Engine::for_capabilities(&scan_ctx.capabilities);
-    let filter = (!args.modules.is_empty()).then_some(args.modules.as_slice());
+    let filter = (!args.policy.modules.is_empty()).then_some(args.policy.modules.as_slice());
     engine.validate_module_filter(filter)?;
 
     let selection = ItemSelection::Default { opt_ins };
-    let clean_ctx = CleanContext::new(scan_ctx.clone()).with_selection(selection.clone());
+    let mut clean_ctx = CleanContext::new(scan_ctx.clone()).with_selection(selection.clone());
 
-    if !args.dry_run && !args.yes && !args.json {
+    if !args.dry_run && !args.yes {
         let preview_req = InteractivePreview {
             engine: &engine,
             scan_ctx: &scan_ctx,
             filter,
             selection: &selection,
         };
-        if !confirm_interactive_clean(&preview_req, stdin, stdout)? {
+        let Some(preview) = confirm_interactive_clean(&preview_req, stdin, stdout)? else {
             return Ok(());
-        }
+        };
+        clean_ctx = clean_ctx.with_cached_scans(preview);
     }
 
     let reports = engine.clean_all(&clean_ctx, filter, args.dry_run)?;
     write_clean_output(stdout, args.dry_run, args.json, &reports)?;
 
     if reports.iter().any(|r| !r.errors.is_empty()) {
-        return Err(CleanerError::CommandFailed {
-            program: "bit-janitor".to_string(),
-            args: vec!["clean".to_string()],
-            status: Some(1),
-            stderr: "one or more clean actions failed".to_string(),
-        });
+        return Err(CleanerError::CleanFailed);
     }
     Ok(())
 }
@@ -248,6 +247,7 @@ where
 pub fn run(command: Commands) -> Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
+    let needs_disk_usage = matches!(command, Commands::Scan(_));
     run_with(
         command,
         |elevator, json, policy| {
@@ -255,7 +255,9 @@ pub fn run(command: Commands) -> Result<()> {
             let mut scan_ctx = ScanContext::from_host(runner)?;
             scan_ctx.policy = policy;
             Ok(CliRuntime {
-                disk_usage: primary_disk_usage().ok(),
+                disk_usage: needs_disk_usage
+                    .then(|| primary_disk_usage().ok())
+                    .flatten(),
                 scan_ctx,
             })
         },

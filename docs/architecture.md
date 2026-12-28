@@ -4,64 +4,54 @@
 
 ## Overview
 
-`bit-janitor` is a single-crate Rust application ([ADR-0001](./adr/0001-initial-architecture.md)–[ADR-0005](./adr/0005-systemd-run0-privilege-escalation.md)) providing an Iced desktop GUI and a `clap` CLI for NixOS, Fedora, Arch Linux, openSUSE Tumbleweed, general Linux, and macOS (`aarch64-darwin`, `x86_64-darwin`).
+`bit-janitor` is a single-crate Rust application (MSRV `1.90` for GUI builds; headless CLI dependencies require `1.85+`) providing both an Iced desktop GUI and a `clap` CLI for Nix-first multi-OS disk cleaning and maintenance across NixOS, Fedora, Arch Linux, openSUSE Tumbleweed, general Linux distributions, and macOS (`aarch64-darwin` and `x86_64-darwin`).
+
+See the ADRs for core design decisions:
+[ADR-0001](./adr/0001-initial-architecture.md) (initial architecture),
+[ADR-0002](./adr/0002-cross-distro-linux-and-privilege-escalation.md) (cross-distro Linux),
+[ADR-0003](./adr/0003-macos-support-and-cross-platform-privileges.md) (macOS),
+[ADR-0004](./adr/0004-multi-os-module-registry-and-resilient-batching.md) (capability-aware registry & resilient batching), and
+[ADR-0005](./adr/0005-systemd-run0-privilege-escalation.md) (systemd `run0` & setuid `pkexec`).
 
 ## Module Boundaries
 
-### `src/core/` (`bit_janitor::core`)
+- **`src/core/` (`bit_janitor::core`)** — Pure domain engine decoupled from `clap`, `iced`, and `tokio`:
+  - `cancel.rs` — Cooperative cancellation token with process-group termination for read-only scans.
+  - `platform/` — Mockable host capability detection (`/etc/os-release` with `/usr/lib/os-release` fallback, validated `HostPaths`, Nix binary resolution).
+  - `types/` & `error.rs` — `CleanerModule`, `ScanPolicy`, `ScanContext` (supports pre-detected capability reuse), `CleanContext` (supports cached scan reuse and fallible opt-in checks), `ScanItem` builders, `ScanReport`, `CleanReport`, and `CleanerError` (including `Cancelled`, `CleanFailed`, and `SerializationError`).
+  - `privilege/` — Escalator resolution (`Polkit`/`Run0`/`Pkexec`/`Osascript`/`Sudo`/`Auto`), nonce-delimited batch framing/parsing, and conservative escalation failure classification.
+  - `session/` — `ModuleCleanSession` unifying dry-run, unprivileged, cached-scan reuse, and privileged batch reconciliation across modules.
+  - `selection/` — Shared category/item selection state and summaries for GUI and CLI.
+  - `command/` — `CommandRunner` trait, `SystemCommandRunner` (caching its resolved escalator), process capture with cancellation, and `MockCommandRunner`.
+  - `safety/`, `sys.rs`, `format.rs` — Direct-delete path guards, strict base-directory containment (`assert_safe_direct_delete_under`, `safe_remove_*_under`), symlink refusal, `libc` system queries, and byte/sample formatting.
+  - `modules/` — Independent `CleanerModule` implementations organized as `<module>/` directories separating parsers, policy/target tables, and I/O shells (see [modules.md](./modules.md)):
+    - Nix: `generations/`, `nix_store/`.
+    - Cross-platform core: `containers/`, `dev_caches/`, `system_temp/`, `trash/`.
+    - Linux distros: `fedora_dnf/`, `arch_pacman/`, `opensuse_zypper/`, `snapper/`, `flatpak/`, `coredumps/`.
+    - macOS: `macos_homebrew/`, `macos_xcode/`, `macos_apfs_snapshots/`, `macos_app_caches/`.
+  - `Engine` (`src/core/mod.rs`) — Capability-filtered registry (`for_capabilities`, `all_modules`, `default_modules`). `scan_all` and `clean_all` isolate unexpected per-module errors (propagating only `Cancelled`) and reconcile privileged tasks from a single elevated batch.
+- **`src/cli/` (`bit_janitor::cli`)** — `clap` frontend (`args.rs` with flattened `PolicyArgs`, `commands.rs` with injectable runtime seam and cached preview reuse, and `output/` human/JSON renderers; flags in [cli.md](./cli.md)).
+- **`src/gui/` (`bit_janitor::gui`, feature `gui`)** — Iced 0.14 dark-mode UI with acyclic boundaries (`gui::app` → `gui::views` → `gui::state` & `gui::views::components`):
+  - `state.rs` & `app/` — Pure state, message handlers (cancel-and-restart scan flow), and background OS-thread workers with panic-payload reporting and cached capability/scan reuse.
+  - `theme/`, `copy.rs`, `icons.rs`, `widgets/ring.rs` — Palette, bundled static IBM Plex fonts (`assets/fonts/`, SIL OFL-1.1), platform copy, inline SVGs, and canvas gauge rings.
+  - `views/` — Shared banners/badges/top bars (`components.rs`), sidebar with volume telemetry, overview grid, detail table with retention controls, caution/close confirmation modals, logs view, and roadmap placeholders.
+- **`src/main.rs`** — Dispatches to CLI when arguments are given, or launches the Iced GUI when invoked with no arguments (refusing to run GUI as root).
+- **`tests/` & `clippy.toml`** — `tests/integration.rs` (end-to-end platform workflows), `tests/characterization.rs` (behavior-locking regression suite), and `clippy.toml` production complexity thresholds (`too-many-lines-threshold = 50`, `cognitive-complexity-threshold = 10`).
 
-Pure domain engine, free of `clap`, `iced`, and `tokio`, separating pure logic from I/O shells:
+## Safety & Privilege Escalation
 
-- `cancel.rs` — `CancelToken` cooperative cancellation (`std::sync` + `libc::kill`) for read-only scans and their process groups.
-- `platform/` (`mod.rs`, `os_release.rs`, `paths.rs`, `capabilities.rs`) — Mockable capability detector (`LinuxDistro`, `OsReleaseInfo` with `/usr/lib/os-release` fallback, `HostPaths` validating `$HOME`/`$USER`, `/run/booted-system` tracking, `resolve_nix_bin`, `HostCapabilities::detect`).
-- `types/` (`mod.rs`, `policy.rs`, `models.rs`, `context.rs`), `error.rs` — `CleanerModule` trait (`short_name()`, `ModuleCategory`, `RetentionMode`, `is_relevant`), `ScanPolicy`, `ScanContext`, `CleanContext`, `OptInKind`, `ItemSelection`, `ScanReport`, `CleanReport`, `PrivilegedTask`, and `CleanerError` (including `Cancelled`).
-- `privilege/` (`mod.rs`, `resolve.rs`, `classify.rs`, `batch.rs`) — `PrivilegeEscalator` (`Polkit`/`Run0`/`Pkexec`/`Osascript`/`Sudo`/`Auto`), `EffectiveEscalator`, `PkexecStatus`, `EscalationEnvironment`, nonce-delimited batch framing/parsing, and actionable failure classifiers.
-- `session/` (`mod.rs`, `batch.rs`, `reconcile.rs`) — `ModuleCleanSession` (including `submit_privileged_item`), `PendingAction`, `SharedPrivilegedBatch`, and `execute_shared_privileged_batch`.
-- `selection/` (`mod.rs`, `tests.rs`) — `CleanupSelection`, `SelectionSummary`, and `ModuleSelectionSummary` shared by GUI and CLI.
-- `command/` (`mod.rs`, `process.rs`, `system.rs`, `mock.rs`) — `HostPlatform`, `CommandRunner` (`run_allow_nonzero`, `run_privileged_tasks`), `SystemCommandRunner` (`LC_ALL=C`, `Stdio::null()`, optional process-group cancel), and `MockCommandRunner`.
-- `safety/` (`mod.rs`, `policy.rs`, `validate.rs`, `remove.rs`, `inspect.rs`), `sys.rs`, `format.rs` — Direct-delete path guards, cancellable inspection/removal helpers, `libc` `geteuid`/`isatty`/`statvfs`/`statfs`, and byte/sample-list formatting and parsing.
-- `modules/` — `nix_common` (re-exporting `resolve_nix_bin` from `core::platform` plus `append_daemon_hint_if_needed`) and 16 module directories (`generations/`, `nix_store/`, `containers/`, `dev_caches/`, `system_temp/`, `trash/`, `fedora_dnf/`, `arch_pacman/`, `opensuse_zypper/`, `snapper/`, `flatpak/`, `coredumps/`, `macos_homebrew/`, `macos_xcode/`, `macos_apfs_snapshots/`, `macos_app_caches/`). See [modules.md](./modules.md).
-- `Engine` (`src/core/mod.rs`, tests in `src/core/tests.rs`) — `default_modules()` filters `all_modules()` via `HostCapabilities::from_host_env` and `CleanerModule::is_relevant`. `scan_all` and `clean_all` isolate unexpected per-module errors (while propagating `CleanerError::Cancelled`), run user actions first, and reconcile queued `PrivilegedTask`s from one elevated batch (with dependency-aware `nix-collect-garbage` deduplication).
-
-### `src/cli/` (`bit_janitor::cli`)
-
-- `args.rs` — `clap` definitions (`modules`, `scan`, `clean`), `OptInKind` collection, and policy validation (flags in [cli.md](./cli.md)).
-- `commands.rs` — Subcommand handlers, interactive confirmation, and injectable `cli::run_with` (`CliRuntime`) seam.
-- `output/` (`json.rs`, `human.rs`) — Machine-readable JSON and human-readable renderers.
-
-### `src/gui/` (`bit_janitor::gui`, feature `gui`)
-
-Iced 0.14 dark-mode UI ("Midnight Utility System") with acyclic boundaries (`gui::app` → `gui::views` → `gui::state` & `gui::views::components`):
-
-- `state.rs` — Pure `App` state, `Message`, `NavPage`, `AppPhase`, `LogEntry`/`LogFilter`, and log/summary accounting.
-- `app/` (`mod.rs`, `update.rs`, `workers.rs`) — `App::boot`/`view`/subscriptions, message handlers, and dedicated OS-thread scan/clean workers (`std::thread::Builder` + `oneshot`) with close-request interception (`exit_on_close_request(false)` + `window::close_requests()`).
-- `theme/` (`palette.rs`, `fonts.rs`, `containers.rs`, `controls.rs`), `copy.rs`, `icons.rs`, `widgets/ring.rs` — Palette, bundled static `IBM Plex Sans` and `IBM Plex Mono` OpenType fonts (SIL OFL-1.1 in `assets/fonts/`), platform copy helpers, inline SVGs, and `canvas`-drawn `HeroScanRing` / `ModuleGaugeRing`.
-- `views/` (`components.rs`, `sidebar.rs`, `overview/`, `detail/`, `logs.rs`, `modal.rs`, `roadmap/`) — Top bar/badges/banners, 224px sidebar with `VolumeInfo` telemetry, Smart Scan hero and card grid, Module Detail table with `RetentionMode` controls, Caution modal, Execution Logs, and roadmap previews.
-
-### `src/main.rs` & Tests
-
-- `src/main.rs` — Dispatches to CLI when arguments are present, or launches the Iced GUI with no arguments (refusing UID `0`).
-- `tests/` — `integration.rs` (end-to-end platform workflows) and `characterization.rs` (behavior-locking regression suite).
-- `clippy.toml` — Production readability thresholds (`too-many-lines-threshold = 50`, `cognitive-complexity-threshold = 10`).
-
-## Safety & Privilege Flow
-
-1. **Non-root execution:** GUI and unprivileged scans/cleans run under a non-root UID (`geteuid() != 0`).
-2. **Path guards & tool delegation:** `src/core/safety/` blocks protected system/store/user roots; package DBs and snapshots delegate to official tools.
-3. **Single-prompt resilient batching ([ADR-0001](./adr/0001-initial-architecture.md)–[ADR-0005](./adr/0005-systemd-run0-privilege-escalation.md)):** Queued `PrivilegedTask`s run in one elevated invocation (skipped on `dry_run = true`) with a restricted root-owned Nix `PATH` and nonce-delimited per-task isolation:
-   - **GUI:** Linux uses `PrivilegeEscalator::Polkit` (`run0` when systemd PID 1 is running, else setuid-root `pkexec`); macOS uses `PrivilegeEscalator::Osascript`.
-   - **CLI:** Defaults to `--elevator auto`; interactive `sudo` inherits TTY stdin/stderr while non-TTY/`--json` uses `sudo -n`. `pkexec` must be setuid root (`uid == 0 && mode & 0o4000 != 0`) when non-root.
+1. **Non-root GUI:** The GUI and unprivileged scans/cleans always execute as the invoking user (`geteuid() != 0`).
+2. **Path Protection & Tool Delegation:** Safety guards forbid direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/private/etc`, package DBs/caches (`/var/lib/{rpm,dnf,pacman,flatpak}`, `/var/cache/pacman/pkg`), SIP roots (`/System/Library`, `/System/Applications`), system roots, `$HOME`, and protected user folders (case-insensitive on macOS APFS). Direct removals in temp/trash/GC-root paths use strict base-directory containment. Package DB and snapshot mutations always delegate to official platform tools.
+3. **Single-Prompt, Task-Resilient Batching:** Root-required tasks across all modules run in at most one elevated invocation per clean run (`run0` / `pkexec` / `osascript` / `sudo` / direct `sh`). Nonce-delimited markers isolate failures per task while preserving fail-fast ordering inside a single task.
+   - **GUI:** `Polkit` on Linux (preferring SUID-free `run0` when systemd is running, else setuid-root `pkexec`) and `Osascript` on macOS.
+   - **CLI:** `--elevator auto` by default (direct `sh` as UID 0; graphical Linux: `run0` → setuid `pkexec` → `sudo`; headless Linux: `sudo` → `run0` → setuid `pkexec`; macOS: `sudo` → `osascript`). Non-interactive `clean --json` requires `--yes` or `--dry-run`.
 
 See [safety.md](./safety.md) for the user-facing summary.
 
-## Packaging & Releases
+## Packaging & CI
 
-- **`flake.nix`** — Supports `x86_64-linux`, `aarch64-linux`, `aarch64-darwin` on `nixos-unstable` (plus `x86_64-darwin` via overlay or `nixpkgs-26.05-darwin`). Exposes:
-  - `packages.{default, bit-janitor}` (GUI + CLI, dual-licensed MIT + OFL-1.1; `.desktop`/SVG/`LD_LIBRARY_PATH` wrapper on Linux, `BitJanitor.app` + symlink on macOS)
-  - `packages.{cli, bit-janitor-cli}` (`--no-default-features`, MIT)
-  - `overlays.{default, bit-janitor}`
-  - `nixosModules.default` (defaults `security.polkit.enable = true` for GUI) and `darwinModules.default`
-  - `devShells.default` and `checks.{fmt, clippy, flake-outputs, default, cli}`
-- **`.github/workflows/release.yml`** — Builds Linux `x86_64`/`aarch64` GUI (`glibc <= 2.35`) and static `*-linux-musl` CLI tarballs, plus macOS `aarch64`/`x86_64` `BitJanitor.app` `.zip` archives and CLI tarballs.
-- **`assets/` & `packaging/`** — `assets/bit-janitor.{desktop,svg}`, `assets/fonts/` (`IBM Plex` + `OFL-IBM-Plex.txt`), `packaging/macos/{Info.plist,make-icns.sh}`, `packaging/homebrew/`, `packaging/aur/`, and `packaging/rpm/bit-janitor.spec`.
-- **No Flatpak:** Direct host access and privilege escalation requirements are incompatible with Flatpak sandboxing.
+- **Nix Flake (`flake.nix`, `nix/`):** Reads `version` and `edition` directly from `Cargo.toml`. Provides `packages.{default,cli}`, `apps`, `overlays.default`, `nixosModules.default`, `darwinModules.default`, `devShells.default`, and `checks.{fmt,clippy,flake-outputs,default,cli}`.
+  - `supportedSystems` covers `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on `nixos-unstable` (`x86_64-darwin` via overlay or `nixpkgs-26.05-darwin`).
+- **Releases & Distro Packaging:** `packaging/macos/` (`Info.plist`, `make-icns.sh`, `package-app.sh`), `packaging/homebrew/`, `packaging/aur/`, `packaging/rpm/bit-janitor.spec`, and `.github/workflows/release.yml` (scoped permissions, env-bound inputs, `overwrite_assets` dispatch guard).
+- **Shared CI Action:** `.github/actions/install-linux-gui-deps/` installs Linux GUI build dependencies for both `ci.yml` and `release.yml`. `ci.yml` enforces MSRV (`1.90`).
+- **No Flatpak:** Intentionally avoided due to direct host path, socket, and privilege escalation requirements incompatible with sandboxing.

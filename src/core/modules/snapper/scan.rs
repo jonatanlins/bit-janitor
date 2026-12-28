@@ -103,7 +103,7 @@ fn list_configs(
         }
     };
 
-    let cfg_combined = format!("{}\n{}", cfg_out.stdout, cfg_out.stderr);
+    let cfg_combined = cfg_out.combined();
     if !cfg_out.success() && is_permission_denied_msg(&cfg_combined) {
         return Ok(Err(ScanReport::unavailable(
             module,
@@ -155,7 +155,7 @@ fn query_config_snapshots(
         }
     };
 
-    let combined = format!("{}\n{}", list_out.stdout, list_out.stderr);
+    let combined = list_out.combined();
     if !list_out.success() {
         if is_permission_denied_msg(&combined) {
             state.permission_blocked_configs += 1;
@@ -188,7 +188,7 @@ fn scan_config(
     subvolume: &str,
     state: &mut SnapperScanState,
 ) -> Result<()> {
-    ctx.check_cancelled()?;
+    ctx.cancel.check()?;
     let Some(mut snapshots) = query_config_snapshots(ctx, config, state)? else {
         return Ok(());
     };

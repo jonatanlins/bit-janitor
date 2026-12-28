@@ -3,7 +3,7 @@ use crate::core::format::checked_cutoff_days;
 use crate::core::modules::nix_common::resolve_nix_bin;
 use crate::core::types::{RetentionPolicy, ScanContext};
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -210,7 +210,7 @@ fn query_closure_nar_sizes(
     paths: &[PathBuf],
     warnings: &mut Vec<String>,
 ) -> Result<Option<HashMap<String, u64>>> {
-    ctx.check_cancelled()?;
+    ctx.cancel.check()?;
     if paths.is_empty() {
         return Ok(Some(HashMap::new()));
     }
@@ -246,7 +246,7 @@ fn query_closure_nar_sizes(
 
 pub(super) fn estimate_exclusive_bytes(
     ctx: &ScanContext,
-    all_gens: &[Generation],
+    kept_paths: &[PathBuf],
     removable: &[Generation],
     warnings: &mut Vec<String>,
 ) -> Result<HashMap<u64, u64>> {
@@ -255,12 +255,6 @@ pub(super) fn estimate_exclusive_bytes(
         return Ok(result);
     }
 
-    let removable_nums: HashSet<u64> = removable.iter().map(|g| g.number).collect();
-    let kept_paths: Vec<PathBuf> = all_gens
-        .iter()
-        .filter(|g| !removable_nums.contains(&g.number))
-        .map(|g| g.path.clone())
-        .collect();
     let removable_paths: Vec<PathBuf> = removable.iter().map(|g| g.path.clone()).collect();
 
     let Some(removable_map) = query_closure_nar_sizes(ctx, &removable_paths, warnings)? else {
@@ -269,7 +263,7 @@ pub(super) fn estimate_exclusive_bytes(
     let kept_map = if kept_paths.is_empty() {
         HashMap::new()
     } else {
-        let Some(map) = query_closure_nar_sizes(ctx, &kept_paths, warnings)? else {
+        let Some(map) = query_closure_nar_sizes(ctx, kept_paths, warnings)? else {
             // Do not treat a failed kept-closure query as empty; doing so would count shared
             // system packages as exclusively reclaimable.
             return Ok(result);

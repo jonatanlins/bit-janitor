@@ -14,7 +14,6 @@ fn shell_quoting_and_batch_script_escape_special_chars() {
 
     let tasks = vec![PrivilegedTask {
         module_id: "generations".to_string(),
-        item_id: "generations:system:batch".to_string(),
         item_ids: vec!["generations:system:180".to_string()],
         description: "Delete generation".to_string(),
         estimated_bytes: 0,
@@ -555,7 +554,6 @@ fn escapes_applescript_strings_and_builds_safe_osascript_batch() {
 
     let tasks = vec![PrivilegedTask {
         module_id: "generations".to_string(),
-        item_id: "generations:system:12".to_string(),
         item_ids: vec!["generations:system:12".to_string()],
         description: "Delete generation".to_string(),
         estimated_bytes: 0,
@@ -802,7 +800,6 @@ fn resilient_batch_script_and_parser_isolate_task_failures_and_fail_loudly_on_mi
     let tasks = vec![
         PrivilegedTask {
             module_id: "mod_a".to_string(),
-            item_id: "a".to_string(),
             item_ids: vec!["a".to_string()],
             description: "task a".to_string(),
             estimated_bytes: 100,
@@ -813,7 +810,6 @@ fn resilient_batch_script_and_parser_isolate_task_failures_and_fail_loudly_on_mi
         },
         PrivilegedTask {
             module_id: "mod_b".to_string(),
-            item_id: "b".to_string(),
             item_ids: vec!["b".to_string()],
             description: "task b".to_string(),
             estimated_bytes: 200,
@@ -824,7 +820,6 @@ fn resilient_batch_script_and_parser_isolate_task_failures_and_fail_loudly_on_mi
         },
         PrivilegedTask {
             module_id: "mod_c".to_string(),
-            item_id: "c".to_string(),
             item_ids: vec!["c".to_string()],
             description: "task c".to_string(),
             estimated_bytes: 300,
@@ -869,7 +864,6 @@ fn subshell_isolation_prevents_shell_builtin_exit_from_aborting_subsequent_tasks
     let tasks = vec![
         PrivilegedTask {
             module_id: "mod_a".to_string(),
-            item_id: "a".to_string(),
             item_ids: vec!["a".to_string()],
             description: "task calling exit builtin".to_string(),
             estimated_bytes: 0,
@@ -877,7 +871,6 @@ fn subshell_isolation_prevents_shell_builtin_exit_from_aborting_subsequent_tasks
         },
         PrivilegedTask {
             module_id: "mod_b".to_string(),
-            item_id: "b".to_string(),
             item_ids: vec!["b".to_string()],
             description: "subsequent task".to_string(),
             estimated_bytes: 0,
@@ -933,5 +926,38 @@ fn classifies_sudo_failures_with_actionable_diagnostics() {
             hint: Some(ref h),
             ..
         } if backend == "sudo" && h.contains("--elevator osascript")
+    ));
+}
+
+#[test]
+fn classify_does_not_mislabel_unrelated_exit_127_or_polkit_mentions() {
+    let unrelated_127 = classify_pkexec_failure(CleanerError::CommandFailed {
+        program: "pkexec".to_string(),
+        args: vec![],
+        status: Some(127),
+        stderr: "sh: 1: missing-cmd: not found".to_string(),
+    });
+    assert!(matches!(unrelated_127, CleanerError::CommandFailed { .. }));
+
+    let unrelated_polkit_word = classify_run0_failure(CleanerError::CommandFailed {
+        program: "run0".to_string(),
+        args: vec![],
+        status: Some(1),
+        stderr: "package polkit-qt failed to remove".to_string(),
+    });
+    assert!(matches!(
+        unrelated_polkit_word,
+        CleanerError::CommandFailed { .. }
+    ));
+
+    let unrelated_auth_word = classify_osascript_failure(CleanerError::CommandFailed {
+        program: "osascript".to_string(),
+        args: vec![],
+        status: Some(1),
+        stderr: "curl: failed to send authorization header".to_string(),
+    });
+    assert!(matches!(
+        unrelated_auth_word,
+        CleanerError::CommandFailed { .. }
     ));
 }
