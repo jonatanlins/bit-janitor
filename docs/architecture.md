@@ -36,7 +36,7 @@ See the ADRs for core design decisions:
   - `theme/`, `copy.rs`, `icons.rs`, `widgets/ring.rs` — Palette, bundled static IBM Plex fonts (`assets/fonts/`, SIL OFL-1.1), platform copy, inline SVGs, and canvas gauge rings.
   - `views/` — Shared banners/badges/top bars (`components.rs`), sidebar with volume telemetry, overview grid, detail table with retention controls, caution/close confirmation modals, logs view, and roadmap placeholders.
 - **`src/main.rs`** — Dispatches to CLI when arguments are given, or launches the Iced GUI when invoked with no arguments (refusing to run GUI as root).
-- **`tests/` & `clippy.toml`** — `tests/integration.rs` (end-to-end platform workflows), `tests/characterization.rs` (behavior-locking regression suite), and `clippy.toml` production complexity thresholds (`too-many-lines-threshold = 50`, `cognitive-complexity-threshold = 10`).
+- **`tests/` & `clippy.toml`** — `tests/integration/` (end-to-end platform workflows), `tests/characterization/` (behavior-locking regression suite), and `clippy.toml` production complexity thresholds (`too-many-lines-threshold = 50`, `cognitive-complexity-threshold = 10`).
 
 ## Safety & Privilege Escalation
 

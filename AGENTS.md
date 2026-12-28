@@ -10,7 +10,7 @@
   - `src/gui/` — Iced 0.14 GUI frontend gated behind the `gui` Cargo feature (`default = ["gui"]`).
   - `nix/` — Flake module-evaluation check helpers imported by `flake.nix`.
   - `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
-  - `tests/` — End-to-end integration tests using `tempfile` and `MockCommandRunner`.
+  - `tests/` — Single-binary test suites using `tempfile` and `MockCommandRunner`: `tests/integration/` (end-to-end platform workflows) and `tests/characterization/` (behavior-locking regression suite).
 - **Architecture:** Read [docs/architecture.md](./docs/architecture.md) and [docs/adr/](./docs/adr/) before making structural changes.
 
 ## Commands
