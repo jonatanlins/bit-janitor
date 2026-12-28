@@ -4,6 +4,7 @@ use super::reconcile::{
 use crate::core::command::{CommandRunner, CommandSpec};
 use crate::core::privilege::PrivilegedTaskOutcome;
 use crate::core::types::{CleanReport, PrivilegedTask};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -88,7 +89,7 @@ fn reconcile_shared_outcomes(
             task,
             action_indices: &meta.action_indices,
         };
-        reconcile_task_outcome(report, binding, effective_outcome.as_ref(), opts);
+        reconcile_task_outcome(report, binding, effective_outcome.as_deref(), opts);
     }
 }
 
@@ -157,26 +158,26 @@ fn is_nix_collect_garbage(cmd: &CommandSpec) -> bool {
     Path::new(&cmd.program).file_name().and_then(|n| n.to_str()) == Some("nix-collect-garbage")
 }
 
-fn resolve_effective_outcome(
-    outcomes: &[PrivilegedTaskOutcome],
+fn resolve_effective_outcome<'a>(
+    outcomes: &'a [PrivilegedTaskOutcome],
     idx: usize,
     deps: &[usize],
-) -> Option<PrivilegedTaskOutcome> {
+) -> Option<Cow<'a, PrivilegedTaskOutcome>> {
     let failed_dep = deps
         .iter()
         .find_map(|&dep_idx| match outcomes.get(dep_idx) {
             Some(dep_out) if dep_out.success() => None,
-            Some(dep_out) => Some(dep_out.clone()),
-            None => Some(PrivilegedTaskOutcome {
+            Some(dep_out) => Some(Cow::Borrowed(dep_out)),
+            None => Some(Cow::Owned(PrivilegedTaskOutcome {
                 task_index: dep_idx,
                 exit_code: -1,
                 output: "shared nix-collect-garbage task produced no outcome record".to_string(),
-            }),
+            })),
         });
 
     match (outcomes.get(idx), failed_dep) {
         (Some(out), Some(dep_err)) if out.success() => Some(dep_err),
-        (Some(out), _) => Some(out.clone()),
+        (Some(out), _) => Some(Cow::Borrowed(out)),
         (None, Some(dep_err)) => Some(dep_err),
         (None, None) => None,
     }
