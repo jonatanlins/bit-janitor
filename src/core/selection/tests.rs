@@ -234,3 +234,59 @@ fn item_toggles_summaries_and_item_selection_round_trip() {
         ItemSelection::Default { .. } => panic!("expected Explicit selection"),
     }
 }
+
+#[test]
+fn summarize_reports_matches_cleanup_selection_summary() {
+    let reports = vec![
+        make_report(
+            "containers",
+            "Containers",
+            vec![
+                make_item(
+                    "containers:cache",
+                    "Build cache",
+                    200,
+                    RiskLevel::Safe,
+                    true,
+                    None,
+                    false,
+                ),
+                make_item(
+                    "containers:volumes",
+                    "Unused volumes",
+                    500,
+                    RiskLevel::Caution,
+                    false,
+                    Some(OptInKind::ContainerVolumes),
+                    true,
+                ),
+            ],
+        ),
+        make_report(
+            "coredumps",
+            "Coredumps",
+            vec![make_item(
+                "coredumps:systemd",
+                "Dumps",
+                300,
+                RiskLevel::Moderate,
+                true,
+                None,
+                true,
+            )],
+        ),
+    ];
+
+    let mut with_opt_in = ItemSelection::default();
+    with_opt_in
+        .enable_opt_in(OptInKind::ContainerVolumes)
+        .expect("enable opt-in");
+    let explicit = ItemSelection::Explicit(HashSet::from(["containers:volumes".to_string()]));
+
+    for sel in [ItemSelection::default(), with_opt_in, explicit] {
+        assert_eq!(
+            CleanupSelection::summarize_reports(&reports, &sel),
+            CleanupSelection::from_reports_with_selection(reports.clone(), &sel).summary()
+        );
+    }
+}
