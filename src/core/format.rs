@@ -88,6 +88,20 @@ pub fn format_sample_list<S: AsRef<str>>(items: &[S], max_shown: usize) -> Strin
     }
 }
 
+/// Joins displayed paths with `", "` without allocating an intermediate `Vec<String>`.
+pub(crate) fn join_display_paths(paths: &[std::path::PathBuf]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for (idx, path) in paths.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}", path.display());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

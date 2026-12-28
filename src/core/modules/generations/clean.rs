@@ -6,7 +6,7 @@ use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix
 use crate::core::session::{ModuleCleanSession, PendingAction};
 use crate::core::types::{CleanContext, CleanReport, ScanContext, ScanItem};
 
-type SelectedGen = (u64, ScanItem);
+type SelectedGen<'a> = (u64, &'a ScanItem);
 
 pub(super) fn clean_generations(
     module: &GenerationsModule,
@@ -25,16 +25,16 @@ pub(super) fn clean_generations(
         clean_hm_generations(&ctx.scan, &selected_hm, &mut session);
     }
     if !selected_sys.is_empty() {
-        submit_system_generations(&ctx.scan, selected_sys, &mut session);
+        submit_system_generations(&ctx.scan, &selected_sys, &mut session);
     }
 
     Ok(session.finish())
 }
 
-fn partition_selected_generations(
+fn partition_selected_generations<'a>(
     ctx: &CleanContext,
-    items: &[ScanItem],
-) -> (Vec<SelectedGen>, Vec<SelectedGen>) {
+    items: &'a [ScanItem],
+) -> (Vec<SelectedGen<'a>>, Vec<SelectedGen<'a>>) {
     let mut selected_sys = Vec::new();
     let mut selected_hm = Vec::new();
 
@@ -44,12 +44,12 @@ fn partition_selected_generations(
         }
         if let Some(num_str) = item.id.strip_prefix("generations:system:") {
             if let Ok(num) = num_str.parse::<u64>() {
-                selected_sys.push((num, item.clone()));
+                selected_sys.push((num, item));
             }
         } else if let Some(num_str) = item.id.strip_prefix("generations:hm:")
             && let Ok(num) = num_str.parse::<u64>()
         {
-            selected_hm.push((num, item.clone()));
+            selected_hm.push((num, item));
         }
     }
 
@@ -58,7 +58,7 @@ fn partition_selected_generations(
 
 fn clean_hm_generations(
     ctx: &ScanContext,
-    selected_hm: &[SelectedGen],
+    selected_hm: &[SelectedGen<'_>],
     session: &mut ModuleCleanSession,
 ) {
     let hm_dir = resolve_hm_dir(ctx).unwrap_or_else(|| ctx.paths.hm_profiles_dir.clone());
@@ -98,7 +98,7 @@ fn clean_hm_generations(
 
 fn run_hm_live_cleanup(
     ctx: &ScanContext,
-    selected_hm: &[SelectedGen],
+    selected_hm: &[SelectedGen<'_>],
     cmds: (&CommandSpec, &CommandSpec),
     session: &mut ModuleCleanSession,
 ) {
@@ -145,7 +145,7 @@ fn run_hm_live_cleanup(
 }
 
 fn fail_hm_items(
-    selected_hm: &[SelectedGen],
+    selected_hm: &[SelectedGen<'_>],
     cmd_summary: &str,
     msg: &str,
     session: &mut ModuleCleanSession,
@@ -163,7 +163,7 @@ fn fail_hm_items(
 
 fn submit_system_generations(
     ctx: &ScanContext,
-    selected_sys: Vec<SelectedGen>,
+    selected_sys: &[SelectedGen<'_>],
     session: &mut ModuleCleanSession,
 ) {
     let mut sys_nums: Vec<u64> = selected_sys.iter().map(|(n, _)| *n).collect();
@@ -190,10 +190,10 @@ fn submit_system_generations(
         selected_sys.len()
     );
     let pending: Vec<PendingAction> = selected_sys
-        .into_iter()
+        .iter()
         .map(|(_, item)| PendingAction {
-            item_id: item.id,
-            description: item.title,
+            item_id: item.id.clone(),
+            description: item.title.clone(),
             bytes_reclaimed: item.size_bytes,
             bytes_estimated: true,
         })

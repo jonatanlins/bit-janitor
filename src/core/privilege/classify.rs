@@ -16,7 +16,7 @@ fn classify_backend_error(
     expected_program: &str,
     not_found_reason: &str,
     not_found_hint: &str,
-    classify_failed: impl FnOnce(CleanerError, Option<i32>, &str) -> CleanerError,
+    classify_failed: impl FnOnce(Option<i32>, &str) -> Option<CleanerError>,
 ) -> CleanerError {
     match &err {
         CleanerError::CommandNotFound { program } if is_program_name(program, expected_program) => {
@@ -28,27 +28,29 @@ fn classify_backend_error(
             stderr,
             ..
         } if is_program_name(program, expected_program) => {
-            let status = *status;
-            let stderr = stderr.clone();
-            classify_failed(err, status, &stderr)
+            classify_failed(*status, stderr).unwrap_or(err)
         }
         _ => err,
     }
 }
 
-fn classify_pkexec_failed(err: CleanerError, status: Option<i32>, stderr: &str) -> CleanerError {
+fn classify_pkexec_failed(status: Option<i32>, stderr: &str) -> Option<CleanerError> {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(&lower, &["setuid root", "must be setuid"]) {
-        return escalation_error(
+        return Some(escalation_error(
             "pkexec",
             "pkexec must be setuid root",
             Some(
                 "On NixOS, set `security.polkit.enablePkexecWrapper = true`, or use `--elevator run0` / `bit-janitor clean --elevator sudo`.",
             ),
-        );
+        ));
     }
     if status == Some(126) || lower.contains("request dismissed") || lower.contains("dismissed") {
-        return escalation_error("pkexec", "authentication was cancelled by the user", None);
+        return Some(escalation_error(
+            "pkexec",
+            "authentication was cancelled by the user",
+            None,
+        ));
     }
     let polkit_agent_err = (status == Some(127) && stderr.trim().is_empty())
         || contains_any(
@@ -70,15 +72,15 @@ fn classify_pkexec_failed(err: CleanerError, status: Option<i32>, stderr: &str) 
         } else {
             stderr.trim().to_string()
         };
-        return escalation_error(
+        return Some(escalation_error(
             "pkexec",
             reason,
             Some(
                 "On tiling WMs (Hyprland, Sway, i3), start a Polkit agent (e.g. hyprpolkitagent, polkit-gnome, lxpolkit), or run from a terminal with `bit-janitor clean --elevator sudo`.",
             ),
-        );
+        ));
     }
-    err
+    None
 }
 
 /// Converts Polkit / `pkexec` elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
@@ -92,7 +94,7 @@ pub fn classify_pkexec_failure(err: CleanerError) -> CleanerError {
     )
 }
 
-fn classify_run0_failed(err: CleanerError, _status: Option<i32>, stderr: &str) -> CleanerError {
+fn classify_run0_failed(_status: Option<i32>, stderr: &str) -> Option<CleanerError> {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(
         &lower,
@@ -104,7 +106,11 @@ fn classify_run0_failed(err: CleanerError, _status: Option<i32>, stderr: &str) -
             "canceled by user",
         ],
     ) {
-        return escalation_error("run0", "authentication was cancelled by the user", None);
+        return Some(escalation_error(
+            "run0",
+            "authentication was cancelled by the user",
+            None,
+        ));
     }
     if contains_any(
         &lower,
@@ -130,15 +136,15 @@ fn classify_run0_failed(err: CleanerError, _status: Option<i32>, stderr: &str) -
         } else {
             stderr.trim().to_string()
         };
-        return escalation_error(
+        return Some(escalation_error(
             "run0",
             reason,
             Some(
                 "Ensure Polkit (`security.polkit.enable = true` on NixOS) and a Polkit authentication agent (e.g. polkit-kde-authentication-agent-1, hyprpolkitagent, polkit-gnome) are running, or run from a terminal with `bit-janitor clean --elevator sudo`.",
             ),
-        );
+        ));
     }
-    err
+    None
 }
 
 /// Converts systemd `run0` (Polkit) elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
@@ -152,7 +158,7 @@ pub fn classify_run0_failure(err: CleanerError) -> CleanerError {
     )
 }
 
-fn classify_sudo_failed(err: CleanerError, stderr: &str, gui_alt: &str) -> CleanerError {
+fn classify_sudo_failed(stderr: &str, gui_alt: &str) -> Option<CleanerError> {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(
         &lower,
@@ -166,7 +172,7 @@ fn classify_sudo_failed(err: CleanerError, stderr: &str, gui_alt: &str) -> Clean
         let hint = format!(
             "Run interactively in a terminal without `--json`, configure NOPASSWD sudoers, or use {gui_alt}."
         );
-        return escalation_error("sudo", stderr.trim(), Some(&hint));
+        return Some(escalation_error("sudo", stderr.trim(), Some(&hint)));
     }
     if contains_any(
         &lower,
@@ -177,7 +183,7 @@ fn classify_sudo_failed(err: CleanerError, stderr: &str, gui_alt: &str) -> Clean
         ],
     ) {
         let hint = format!("Grant sudo privileges to your user account or run with {gui_alt}.");
-        return escalation_error("sudo", stderr.trim(), Some(&hint));
+        return Some(escalation_error("sudo", stderr.trim(), Some(&hint)));
     }
     if contains_any(
         &lower,
@@ -187,13 +193,13 @@ fn classify_sudo_failed(err: CleanerError, stderr: &str, gui_alt: &str) -> Clean
             "sorry, try again",
         ],
     ) {
-        return escalation_error(
+        return Some(escalation_error(
             "sudo",
             "sudo authentication failed",
             Some("Verify your password and try again."),
-        );
+        ));
     }
-    err
+    None
 }
 
 /// Converts `sudo` elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
@@ -208,22 +214,18 @@ pub fn classify_sudo_failure(err: CleanerError, platform: HostPlatform) -> Clean
         "sudo",
         "sudo is not installed",
         &not_found_hint,
-        |inner, _status, stderr| classify_sudo_failed(inner, stderr, gui_alt),
+        |_status, stderr| classify_sudo_failed(stderr, gui_alt),
     )
 }
 
-fn classify_osascript_failed(
-    err: CleanerError,
-    _status: Option<i32>,
-    stderr: &str,
-) -> CleanerError {
+fn classify_osascript_failed(_status: Option<i32>, stderr: &str) -> Option<CleanerError> {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(&lower, &["(-128)", "user canceled", "user cancelled"]) {
-        return escalation_error(
+        return Some(escalation_error(
             "osascript",
             "authentication was cancelled by the user",
             None,
-        );
+        ));
     }
     if contains_any(
         &lower,
@@ -239,13 +241,13 @@ fn classify_osascript_failed(
             "failed to obtain authorization",
         ],
     ) {
-        return escalation_error(
+        return Some(escalation_error(
             "osascript",
             "macOS administrator authentication failed or no interactive GUI session is available",
             Some("Run from a terminal with `bit-janitor clean --elevator sudo`."),
-        );
+        ));
     }
-    err
+    None
 }
 
 /// Converts macOS `osascript` SecurityAgent failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.

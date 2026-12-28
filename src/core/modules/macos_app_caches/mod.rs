@@ -4,6 +4,7 @@ mod tests;
 
 use crate::core::command::HostPlatform;
 use crate::core::error::Result;
+use crate::core::format::join_display_paths;
 use crate::core::platform::HostCapabilities;
 use crate::core::safety::{measure_path_bytes_cancellable, safe_remove_user_dir_contents};
 use crate::core::session::ModuleCleanSession;
@@ -29,11 +30,7 @@ impl MacOsAppCachesModule {
         dirs: &[PathBuf],
         session: &mut ModuleCleanSession,
     ) -> Result<()> {
-        let dir_list = dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let dir_list = join_display_paths(dirs);
         let note = format!("clear allowlisted cache contents of {dir_list}");
 
         if session.dry_run() {
