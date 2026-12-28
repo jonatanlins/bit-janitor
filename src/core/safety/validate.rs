@@ -84,8 +84,9 @@ pub fn canonical_or_normalized(path: &Path) -> PathBuf {
 /// Validates that `path` is safe for direct filesystem removal.
 ///
 /// Rejects relative paths, `..` traversal, anything inside `/nix/store`,
-/// `/nix/var/nix/profiles`, `/System/Library`, or `/System/Applications`, and
-/// critical root/system directories such as `/`, `/tmp`, `/System`, or `/private/tmp`.
+/// `/nix/var/nix/profiles`, `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`,
+/// `/System/Library`, or `/System/Applications`, and critical root/system directories
+/// such as `/`, `/tmp`, `/System`, or `/private/tmp`.
 /// For non-symlinks, also verifies the canonical target does not resolve inside
 /// protected directories.
 pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
@@ -100,6 +101,45 @@ pub fn assert_safe_direct_delete(path: &Path) -> Result<()> {
         && let Ok(canonical) = fs::canonicalize(&normalized)
     {
         check_normalized_forbidden(&canonical, path)?;
+    }
+
+    Ok(())
+}
+
+/// Validates that `path` passes [`assert_safe_direct_delete`] AND is strictly contained within
+/// `allowed_base` (rejecting `allowed_base` itself, parents, siblings, and symlink escapes).
+pub fn assert_safe_direct_delete_under(path: &Path, allowed_base: &Path) -> Result<()> {
+    assert_safe_direct_delete(path)?;
+
+    let case_insensitive = cfg!(target_os = "macos");
+    let norm_path = normalize_lexical(path)?;
+    let norm_base = normalize_lexical(allowed_base)?;
+
+    let lexically_under = path_is_same_or_ancestor(&norm_base, &norm_path, case_insensitive)
+        && !paths_equal(&norm_base, &norm_path, case_insensitive);
+    if !lexically_under {
+        return Err(CleanerError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: format!(
+                "path must be strictly inside allowed directory `{}`",
+                allowed_base.display()
+            ),
+        });
+    }
+
+    let resolved_path = resolve_with_canonical_ancestors(&norm_path, path)?;
+    let resolved_base = canonical_or_resolved_ancestors(&norm_base, allowed_base)
+        .unwrap_or_else(|| norm_base.clone());
+    let resolved_under = path_is_same_or_ancestor(&resolved_base, &resolved_path, case_insensitive)
+        && !paths_equal(&resolved_base, &resolved_path, case_insensitive);
+    if !resolved_under {
+        return Err(CleanerError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: format!(
+                "resolved path escapes allowed directory `{}`",
+                allowed_base.display()
+            ),
+        });
     }
 
     Ok(())

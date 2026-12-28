@@ -16,7 +16,6 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/IBMPlexSans-Bold.otf"),
     include_bytes!("../../../assets/fonts/IBMPlexMono-Regular.otf"),
     include_bytes!("../../../assets/fonts/IBMPlexMono-Medium.otf"),
-    include_bytes!("../../../assets/fonts/IBMPlexMono-SemiBold.otf"),
 ];
 
 pub const FONT_SANS_REGULAR: Font = Font {
@@ -45,9 +44,5 @@ pub const FONT_MONO: Font = Font {
 };
 pub const FONT_MONO_MEDIUM: Font = Font {
     weight: Weight::Medium,
-    ..FONT_MONO
-};
-pub const FONT_MONO_SEMIBOLD: Font = Font {
-    weight: Weight::Semibold,
     ..FONT_MONO
 };

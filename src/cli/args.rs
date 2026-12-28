@@ -68,17 +68,9 @@ pub struct ModulesArgs {
     pub all: bool,
 }
 
-/// Arguments for `bit-janitor scan`.
+/// Shared scan and retention policy flags flattened into `scan` and `clean`.
 #[derive(Debug, Args, Clone)]
-pub struct ScanArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-
-    /// Include all built-in cleaner modules regardless of detected OS/distro.
-    #[arg(long)]
-    pub all_modules: bool,
-
+pub struct PolicyArgs {
     /// Keep the newest N generations, snapshots, or cached package versions (default: 5).
     #[arg(long, default_value_t = 5)]
     pub keep: usize,
@@ -104,16 +96,44 @@ pub struct ScanArgs {
     pub tmp_days: u64,
 }
 
-impl ScanArgs {
+impl PolicyArgs {
     pub(super) fn build_scan_policy(&self) -> Result<ScanPolicy> {
-        build_scan_policy(PolicyInputs {
-            keep: self.keep,
-            days: self.days,
-            depth: self.depth,
-            journal_size: &self.journal_size,
-            tmp_days: self.tmp_days,
+        let trimmed = self.journal_size.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(char::is_whitespace)
+            || parse_human_size(trimmed).is_none_or(|bytes| bytes == 0)
+        {
+            return Err(CleanerError::InvalidConfig(format!(
+                "invalid --journal-size `{}` (expected a positive size like 200M, 512K, or 1G)",
+                self.journal_size
+            )));
+        }
+        Ok(ScanPolicy {
+            retention: RetentionPolicy {
+                keep_generations: Some(self.keep),
+                older_than_days: self.days,
+            },
+            gc_root_max_depth: self.depth,
+            journal_vacuum_size: trimmed.to_string(),
+            tmp_min_age_days: self.tmp_days,
         })
     }
+}
+
+/// Arguments for `bit-janitor scan`.
+#[derive(Debug, Args, Clone)]
+pub struct ScanArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Include all built-in cleaner modules regardless of detected OS/distro.
+    #[arg(long)]
+    pub all_modules: bool,
+
+    #[command(flatten)]
+    pub policy: PolicyArgs,
 }
 
 /// Arguments for `bit-janitor clean`.
@@ -127,29 +147,8 @@ pub struct CleanArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Keep the newest N generations, snapshots, or cached package versions (default: 5).
-    #[arg(long, default_value_t = 5)]
-    pub keep: usize,
-
-    /// Only target generations or snapshots older than N days.
-    #[arg(long)]
-    pub days: Option<u64>,
-
-    /// Restrict operation to specific module ID(s) (repeatable; run `bit-janitor modules` to list IDs).
-    #[arg(short = 'm', long = "module")]
-    pub modules: Vec<String>,
-
-    /// Maximum directory traversal depth from $HOME when searching for `result*` GC roots.
-    #[arg(long, default_value_t = 4)]
-    pub depth: usize,
-
-    /// Target systemd journal size when vacuuming (e.g., 200M).
-    #[arg(long, default_value = "200M")]
-    pub journal_size: String,
-
-    /// Minimum age in days for stale `/tmp`, `/var/tmp`, and macOS `$TMPDIR` items.
-    #[arg(long, default_value_t = 7)]
-    pub tmp_days: u64,
+    #[command(flatten)]
+    pub policy: PolicyArgs,
 
     /// Opt in to pruning unused Docker/Podman volumes (Caution).
     #[arg(long)]
@@ -215,45 +214,4 @@ impl CleanArgs {
         }
         set
     }
-
-    pub(super) fn build_scan_policy(&self) -> Result<ScanPolicy> {
-        build_scan_policy(PolicyInputs {
-            keep: self.keep,
-            days: self.days,
-            depth: self.depth,
-            journal_size: &self.journal_size,
-            tmp_days: self.tmp_days,
-        })
-    }
-}
-
-struct PolicyInputs<'a> {
-    keep: usize,
-    days: Option<u64>,
-    depth: usize,
-    journal_size: &'a str,
-    tmp_days: u64,
-}
-
-fn build_scan_policy(inputs: PolicyInputs<'_>) -> Result<ScanPolicy> {
-    let trimmed = inputs.journal_size.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.chars().any(char::is_whitespace)
-        || parse_human_size(trimmed).is_none_or(|bytes| bytes == 0)
-    {
-        return Err(CleanerError::InvalidConfig(format!(
-            "invalid --journal-size `{}` (expected a positive size like 200M, 512K, or 1G)",
-            inputs.journal_size
-        )));
-    }
-    Ok(ScanPolicy {
-        retention: RetentionPolicy {
-            keep_generations: Some(inputs.keep),
-            older_than_days: inputs.days,
-        },
-        gc_root_max_depth: inputs.depth,
-        journal_vacuum_size: trimmed.to_string(),
-        tmp_min_age_days: inputs.tmp_days,
-    })
 }

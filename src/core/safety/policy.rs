@@ -4,15 +4,10 @@ use std::path::{Component, Path, PathBuf};
 const FORBIDDEN_EXACT_DIRS: &[&str] = &[
     "/",
     "/nix",
-    "/nix/store",
     "/nix/var",
     "/nix/var/nix",
-    "/nix/var/nix/profiles",
     "/home",
     "/root",
-    "/etc",
-    "/usr",
-    "/boot",
     "/var",
     "/var/cache",
     "/var/cache/dnf",
@@ -21,16 +16,10 @@ const FORBIDDEN_EXACT_DIRS: &[&str] = &[
     "/var/lib",
     "/var/lib/systemd",
     "/var/folders",
-    "/proc",
-    "/sys",
-    "/dev",
-    "/run",
     "/tmp",
     "/var/tmp",
     // macOS system roots and canonical `/private/*` paths
     "/System",
-    "/System/Library",
-    "/System/Applications",
     "/System/Volumes",
     "/System/Volumes/Data",
     "/Library",
@@ -44,7 +33,6 @@ const FORBIDDEN_EXACT_DIRS: &[&str] = &[
     "/private/var",
     "/private/var/tmp",
     "/private/var/folders",
-    "/private/etc",
 ];
 
 const FORBIDDEN_PREFIXES: &[(&str, &str)] = &[
@@ -55,6 +43,38 @@ const FORBIDDEN_PREFIXES: &[(&str, &str)] = &[
     (
         "/nix/var/nix/profiles",
         "direct deletion inside /nix/var/nix/profiles is forbidden; use nix-env --delete-generations",
+    ),
+    (
+        "/etc",
+        "direct deletion inside system configuration directory /etc is forbidden",
+    ),
+    (
+        "/private/etc",
+        "direct deletion inside system configuration directory /private/etc is forbidden",
+    ),
+    (
+        "/usr",
+        "direct deletion inside system directory /usr is forbidden",
+    ),
+    (
+        "/boot",
+        "direct deletion inside system boot directory /boot is forbidden",
+    ),
+    (
+        "/proc",
+        "direct deletion inside kernel virtual filesystem /proc is forbidden",
+    ),
+    (
+        "/sys",
+        "direct deletion inside kernel virtual filesystem /sys is forbidden",
+    ),
+    (
+        "/dev",
+        "direct deletion inside device filesystem /dev is forbidden",
+    ),
+    (
+        "/run",
+        "direct deletion inside runtime directory /run is forbidden",
     ),
     (
         "/var/lib/rpm",
@@ -143,39 +163,6 @@ fn component_eq(a: &Component<'_>, b: &Component<'_>, case_insensitive: bool) ->
     }
 }
 
-fn path_matches_exact(path: &Path, exact: &str, case_insensitive: bool) -> bool {
-    let target = Path::new(exact);
-    if !case_insensitive {
-        return path == target;
-    }
-    let mut a = path.components();
-    let mut b = target.components();
-    loop {
-        match (a.next(), b.next()) {
-            (Some(ca), Some(cb)) if component_eq(&ca, &cb, true) => continue,
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
-
-fn path_matches_prefix(path: &Path, prefix: &str, case_insensitive: bool) -> bool {
-    let target = Path::new(prefix);
-    if !case_insensitive {
-        return path.starts_with(target);
-    }
-    let mut a = path.components();
-    for cb in target.components() {
-        let Some(ca) = a.next() else {
-            return false;
-        };
-        if !component_eq(&ca, &cb, true) {
-            return false;
-        }
-    }
-    true
-}
-
 pub(super) fn paths_equal(a: &Path, b: &Path, case_insensitive: bool) -> bool {
     if !case_insensitive {
         return a == b;
@@ -216,7 +203,7 @@ pub(crate) fn check_normalized_forbidden_with_case(
     case_insensitive: bool,
 ) -> Result<()> {
     for (prefix, reason) in FORBIDDEN_PREFIXES {
-        if path_matches_prefix(normalized, prefix, case_insensitive) {
+        if path_is_same_or_ancestor(Path::new(prefix), normalized, case_insensitive) {
             return Err(CleanerError::UnsafePath {
                 path: original.to_path_buf(),
                 reason: (*reason).to_string(),
@@ -225,7 +212,7 @@ pub(crate) fn check_normalized_forbidden_with_case(
     }
 
     for forbidden in FORBIDDEN_EXACT_DIRS {
-        if path_matches_exact(normalized, forbidden, case_insensitive) {
+        if paths_equal(normalized, Path::new(forbidden), case_insensitive) {
             return Err(CleanerError::UnsafePath {
                 path: original.to_path_buf(),
                 reason: format!("direct deletion of system directory `{forbidden}` is forbidden"),

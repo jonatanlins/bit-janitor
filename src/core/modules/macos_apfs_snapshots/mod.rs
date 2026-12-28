@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::core::command::{CommandSpec, HostPlatform};
+use crate::core::command::{CommandOutput, CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostCapabilities;
 use crate::core::session::ModuleCleanSession;
@@ -59,20 +59,16 @@ impl ApfsSnapshotsModule {
     }
 
     fn snapshot_token_to_item(token: String) -> ScanItem {
-        ScanItem {
-            id: format!("apfs_snapshots:tm:{token}"),
-            title: format!("Local Time Machine snapshot ({token})"),
-            description:
-                "Opt-in APFS local Time Machine snapshot purge via `tmutil deletelocalsnapshots` (--include-apfs-snapshots)"
-                    .to_string(),
-            path: None,
-            size_bytes: 0,
-            size_estimated: true,
-            risk_level: RiskLevel::Moderate,
-            selected_by_default: false,
-            opt_in: Some(OptInKind::ApfsSnapshots),
-            requires_root: true,
-        }
+        ScanItem::new(
+            format!("apfs_snapshots:tm:{token}"),
+            format!("Local Time Machine snapshot ({token})"),
+            "Opt-in APFS local Time Machine snapshot purge via `tmutil deletelocalsnapshots` (--include-apfs-snapshots). Size shows 0 B because `tmutil listlocalsnapshots` does not report per-snapshot byte sizes.",
+            0,
+        )
+        .with_estimated(true)
+        .with_risk(RiskLevel::Moderate)
+        .with_opt_in(OptInKind::ApfsSnapshots)
+        .with_requires_root(true)
     }
 }
 
@@ -141,11 +137,11 @@ impl CleanerModule for ApfsSnapshotsModule {
                 );
             }
             Ok(out) => {
-                let combined = format!("{}\n{}", out.stdout, out.stderr);
+                let combined = out.combined();
                 if !combined.trim().is_empty() {
                     warnings.push(format!(
                         "Could not list APFS local snapshots: {}",
-                        combined.lines().next().unwrap_or("").trim()
+                        CommandOutput::first_line(&combined)
                     ));
                 }
             }
@@ -161,8 +157,7 @@ impl CleanerModule for ApfsSnapshotsModule {
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());

@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::command::{CommandOutput, MockCommandRunner};
-use crate::core::types::{OptInKind, RetentionPolicy};
+use crate::core::types::{ActionStatus, OptInKind, RetentionPolicy};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
@@ -221,4 +221,68 @@ fn ignores_stdout_when_pacman_orphan_query_exits_nonzero() {
             .iter()
             .any(|w| w.contains("exited with status 2"))
     );
+}
+
+#[test]
+fn orphan_clean_reuses_scanned_list_and_records_failure_when_cached_requery_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("pacman")
+            .on_command(
+                "pacman",
+                &["-Qtdq"],
+                Ok(CommandOutput::ok("orphan-a\norphan-b\n")),
+            )
+            .on_command_status(
+                "pacman",
+                &["-Qi", "orphan-a", "orphan-b"],
+                CommandOutput {
+                    status_code: 1,
+                    stdout: String::new(),
+                    stderr: "database locked".to_string(),
+                },
+            ),
+    );
+    let ctx = ScanContext::for_home(runner.clone(), dir.path().join("home"));
+    let module = ArchPacmanModule::new();
+    let scan = module.scan(&ctx).expect("scan");
+    assert!(scan.warnings.iter().any(|w| w.contains("pacman -Qi")));
+
+    // Clean without cached scan reuses scanned orphan list (only 1 pacman -Qtdq call)
+    let clean_ctx = CleanContext::new(ctx.clone()).with_opt_in(OptInKind::PacmanOrphans);
+    let report = module.clean(&clean_ctx, false).expect("clean");
+    assert!(report.errors.is_empty());
+    let qtdq_calls = runner
+        .recorded_commands()
+        .into_iter()
+        .filter(|(p, a)| p == "pacman" && a == &["-Qtdq"])
+        .count();
+    assert_eq!(qtdq_calls, 2); // 1 from explicit scan above + 1 from clean
+
+    // Cached scan with failing pacman -Qtdq records ActionStatus::Failed instead of omitting item
+    let fail_runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("pacman")
+            .on_command_status(
+                "pacman",
+                &["-Qtdq"],
+                CommandOutput {
+                    status_code: 2,
+                    stdout: String::new(),
+                    stderr: "db corrupt".to_string(),
+                },
+            ),
+    );
+    let mut fail_ctx = ScanContext::for_home(fail_runner, dir.path().join("home"));
+    fail_ctx.policy = ctx.policy;
+    let fail_clean_ctx = CleanContext::new(fail_ctx)
+        .with_opt_in(OptInKind::PacmanOrphans)
+        .with_cached_scans(vec![scan]);
+    let fail_report = module.clean(&fail_clean_ctx, false).expect("fail clean");
+    assert_eq!(fail_report.actions.len(), 1);
+    assert!(matches!(
+        fail_report.actions[0].status,
+        ActionStatus::Failed(_)
+    ));
 }

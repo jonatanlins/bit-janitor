@@ -1,9 +1,10 @@
 use crate::core::command::HostPlatform;
+use crate::core::format::format_bytes;
 use crate::core::types::{ModuleCategory, RiskLevel};
-use crate::gui::state::Message;
+use crate::gui::state::{CleanSummary, Message, NavPage};
 use crate::gui::{icons, theme};
-use iced::widget::{container, text};
-use iced::{Color, Element, Fill, Theme};
+use iced::widget::{button, container, row, space, text};
+use iced::{Alignment, Color, Element, Fill, Theme};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BannerTone {
@@ -48,6 +49,57 @@ pub fn clean_summary_tone(errors: usize) -> (BannerTone, &'static [u8]) {
     } else {
         (BannerTone::warning(), icons::WARNING)
     }
+}
+
+pub fn link_action<'a>(label: &'static str, color: Color, msg: Message) -> Element<'a, Message> {
+    button(
+        text(label)
+            .size(12)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(color),
+    )
+    .padding([2, 6])
+    .style(theme::transparent_card_button)
+    .on_press(msg)
+    .into()
+}
+
+pub fn clean_summary_banner<'a>(
+    summary: &CleanSummary,
+    show_actions: bool,
+) -> Element<'a, Message> {
+    let (tone, svg_bytes) = clean_summary_tone(summary.errors);
+    let mut banner_row = row![
+        icons::icon(svg_bytes, if show_actions { 16.0 } else { 18.0 }, tone.fg),
+        text(format!(
+            "Last Clean: ~{} reclaimed ({} error(s))",
+            format_bytes(summary.bytes_reclaimed),
+            summary.errors
+        ))
+        .size(13)
+        .color(tone.fg),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    if show_actions {
+        banner_row = banner_row.push(space::horizontal());
+        if summary.errors > 0 {
+            banner_row = banner_row.push(link_action(
+                "View Logs",
+                tone.fg,
+                Message::Navigate(NavPage::ExecutionLogs),
+            ));
+        }
+        banner_row = banner_row.push(link_action("Dismiss", tone.fg, Message::DismissBanner));
+    }
+
+    let padding = if show_actions { [8, 14] } else { [10, 14] };
+    let mut card = container(banner_row).padding(padding).style(tone.style());
+    if !show_actions {
+        card = card.width(Fill);
+    }
+    card.into()
 }
 
 pub fn top_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {

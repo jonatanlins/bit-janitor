@@ -7,6 +7,10 @@
 
   outputs = { self, nixpkgs }:
     let
+      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+      version = cargoToml.package.version;
+      edition = cargoToml.package.edition;
+
       supportedSystems = nixpkgs.lib.filter
         (system: builtins.elem system nixpkgs.lib.systems.flakeExposed)
         [
@@ -47,6 +51,11 @@
           expat
         ]);
 
+      mkApp = pkg: {
+        type = "app";
+        program = "${pkg}/bin/bit-janitor";
+      };
+
       mkPackages = pkgs:
         let
           lib = pkgs.lib;
@@ -54,6 +63,18 @@
           isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
           cleanSrc = mkCleanSrc lib;
           guiRuntimeLibs = mkGuiRuntimeLibs pkgs;
+
+          commonRustAttrs = {
+            inherit version;
+            src = cleanSrc;
+            cargoLock.lockFile = ./Cargo.lock;
+          };
+
+          commonMeta = {
+            homepage = "https://github.com/jonatanlins/bit-janitor";
+            mainProgram = "bit-janitor";
+            platforms = lib.platforms.linux ++ lib.platforms.darwin;
+          };
 
           desktopItem = pkgs.makeDesktopItem {
             name = "bit-janitor";
@@ -63,40 +84,17 @@
             exec = "bit-janitor";
             icon = "bit-janitor";
             terminal = false;
-            categories = [
-              "System"
-            ];
-            keywords = [
-              "nix"
-              "nixos"
-              "linux"
-              "macos"
-              "cleaner"
-              "garbage"
-              "disk"
-            ];
+            categories = [ "System" ];
+            keywords = [ "nix" "nixos" "linux" "macos" "cleaner" "garbage" "disk" ];
             startupWMClass = "bit-janitor";
           };
 
-          bit-janitor = pkgs.rustPlatform.buildRustPackage {
+          bit-janitor = pkgs.rustPlatform.buildRustPackage (commonRustAttrs // {
             pname = "bit-janitor";
-            version = "0.4.0"; # x-release-please-version
-            src = cleanSrc;
-
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
 
             nativeBuildInputs =
-              lib.optionals isLinux (with pkgs; [
-                pkg-config
-                makeWrapper
-                copyDesktopItems
-              ])
-              ++ lib.optionals isDarwin (with pkgs; [
-                librsvg
-                libicns
-              ]);
+              lib.optionals isLinux (with pkgs; [ pkg-config makeWrapper copyDesktopItems ])
+              ++ lib.optionals isDarwin (with pkgs; [ librsvg libicns ]);
 
             buildInputs = guiRuntimeLibs;
             desktopItems = lib.optionals isLinux [ desktopItem ];
@@ -118,148 +116,98 @@
                   "$app/Resources/BitJanitor.icns"
               '' else "";
 
-            meta = with lib; {
+            meta = commonMeta // {
               description = "Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS";
-              homepage = "https://github.com/jonatanlins/bit-janitor";
-              license = [ licenses.mit licenses.ofl ];
-              mainProgram = "bit-janitor";
-              platforms = platforms.linux ++ platforms.darwin;
+              license = [ lib.licenses.mit lib.licenses.ofl ];
             };
-          };
+          });
 
-          bit-janitor-cli = pkgs.rustPlatform.buildRustPackage {
+          bit-janitor-cli = pkgs.rustPlatform.buildRustPackage (commonRustAttrs // {
             pname = "bit-janitor-cli";
-            version = "0.4.0"; # x-release-please-version
-            src = cleanSrc;
-
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
-
             buildNoDefaultFeatures = true;
 
-            meta = with lib; {
+            meta = commonMeta // {
               description = "Headless CLI for BitJanitor";
-              homepage = "https://github.com/jonatanlins/bit-janitor";
-              license = licenses.mit;
-              mainProgram = "bit-janitor";
-              platforms = platforms.linux ++ platforms.darwin;
+              license = lib.licenses.mit;
             };
-          };
+          });
         in
         {
           inherit bit-janitor bit-janitor-cli;
           default = bit-janitor;
           cli = bit-janitor-cli;
         };
+
+      mkSystemModule = { osLabel, enablePolkit ? false }:
+        { config, lib, pkgs, ... }:
+        let
+          cfg = config.programs.bit-janitor;
+          system = pkgs.stdenv.hostPlatform.system;
+          pkgSet = self.packages.${system} or (mkPackages pkgs);
+        in
+        {
+          options.programs.bit-janitor = {
+            enable = lib.mkEnableOption "BitJanitor, a disk-cleaning and maintenance application for ${osLabel}";
+
+            headless = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Install the headless CLI-only build without GUI dependencies.";
+            };
+
+            package = lib.mkOption {
+              type = lib.types.package;
+              default =
+                if cfg.headless
+                then pkgSet.bit-janitor-cli
+                else pkgSet.bit-janitor;
+              defaultText = lib.literalExpression ''
+                bit-janitor.packages.''${pkgs.stdenv.hostPlatform.system}.bit-janitor
+                # or .bit-janitor-cli when programs.bit-janitor.headless = true
+              '';
+              description = "The bit-janitor package to install.";
+            };
+          };
+
+          config = lib.mkIf cfg.enable (
+            { environment.systemPackages = [ cfg.package ]; }
+            // lib.optionalAttrs enablePolkit {
+              security.polkit.enable = lib.mkIf (!cfg.headless) (lib.mkDefault true);
+            }
+          );
+        };
     in
     {
       packages = forAllSystems (system: mkPackages nixpkgs.legacyPackages.${system});
 
-      apps = forAllSystems (system: {
-        default = {
-          type = "app";
-          program = "${self.packages.${system}.default}/bin/bit-janitor";
-        };
-        bit-janitor = {
-          type = "app";
-          program = "${self.packages.${system}.bit-janitor}/bin/bit-janitor";
-        };
-        cli = {
-          type = "app";
-          program = "${self.packages.${system}.cli}/bin/bit-janitor";
-        };
-        bit-janitor-cli = {
-          type = "app";
-          program = "${self.packages.${system}.bit-janitor-cli}/bin/bit-janitor";
-        };
-      });
+      apps = forAllSystems (system:
+        let p = self.packages.${system}; in {
+          default = mkApp p.default;
+          bit-janitor = mkApp p.bit-janitor;
+          cli = mkApp p.cli;
+          bit-janitor-cli = mkApp p.bit-janitor-cli;
+        });
 
       overlays = rec {
         bit-janitor = _final: prev:
-          let
-            p = mkPackages prev;
-          in
-          {
+          let p = mkPackages prev; in {
             inherit (p) bit-janitor bit-janitor-cli;
           };
         default = bit-janitor;
       };
 
       nixosModules = rec {
-        bit-janitor = { config, lib, pkgs, ... }:
-          let
-            cfg = config.programs.bit-janitor;
-            system = pkgs.stdenv.hostPlatform.system;
-            pkgSet = self.packages.${system} or (mkPackages pkgs);
-          in
-          {
-            options.programs.bit-janitor = {
-              enable = lib.mkEnableOption "BitJanitor, a disk-cleaning and maintenance application for NixOS";
-
-              headless = lib.mkOption {
-                type = lib.types.bool;
-                default = false;
-                description = "Install the headless CLI-only build without GUI dependencies.";
-              };
-
-              package = lib.mkOption {
-                type = lib.types.package;
-                default =
-                  if cfg.headless
-                  then pkgSet.bit-janitor-cli
-                  else pkgSet.bit-janitor;
-                defaultText = lib.literalExpression ''
-                  bit-janitor.packages.''${pkgs.stdenv.hostPlatform.system}.bit-janitor
-                  # or .bit-janitor-cli when programs.bit-janitor.headless = true
-                '';
-                description = "The bit-janitor package to install.";
-              };
-            };
-
-            config = lib.mkIf cfg.enable {
-              environment.systemPackages = [ cfg.package ];
-              security.polkit.enable = lib.mkIf (!cfg.headless) (lib.mkDefault true);
-            };
-          };
+        bit-janitor = mkSystemModule {
+          osLabel = "NixOS";
+          enablePolkit = true;
+        };
         default = bit-janitor;
       };
 
       darwinModules = rec {
-        bit-janitor = { config, lib, pkgs, ... }:
-          let
-            cfg = config.programs.bit-janitor;
-            system = pkgs.stdenv.hostPlatform.system;
-            pkgSet = self.packages.${system} or (mkPackages pkgs);
-          in
-          {
-            options.programs.bit-janitor = {
-              enable = lib.mkEnableOption "BitJanitor, a disk-cleaning and maintenance application for macOS";
-
-              headless = lib.mkOption {
-                type = lib.types.bool;
-                default = false;
-                description = "Install the headless CLI-only build without GUI dependencies.";
-              };
-
-              package = lib.mkOption {
-                type = lib.types.package;
-                default =
-                  if cfg.headless
-                  then pkgSet.bit-janitor-cli
-                  else pkgSet.bit-janitor;
-                defaultText = lib.literalExpression ''
-                  bit-janitor.packages.''${pkgs.stdenv.hostPlatform.system}.bit-janitor
-                  # or .bit-janitor-cli when programs.bit-janitor.headless = true
-                '';
-                description = "The bit-janitor package to install.";
-              };
-            };
-
-            config = lib.mkIf cfg.enable {
-              environment.systemPackages = [ cfg.package ];
-            };
-          };
+        bit-janitor = mkSystemModule {
+          osLabel = "macOS";
+        };
         default = bit-janitor;
       };
 
@@ -293,7 +241,6 @@
           pkgs = nixpkgs.legacyPackages.${system};
           lib = pkgs.lib;
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
-          isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
           cleanSrc = mkCleanSrc lib;
           guiRuntimeLibs = mkGuiRuntimeLibs pkgs;
         in
@@ -302,26 +249,24 @@
           cli = self.packages.${system}.cli;
 
           fmt = pkgs.runCommand "bit-janitor-fmt"
-            {
-              nativeBuildInputs = [ pkgs.rustfmt ];
-            }
+            { nativeBuildInputs = [ pkgs.rustfmt ]; }
             ''
+              set -euo pipefail
               cd ${cleanSrc}
-              files=$(find src tests -name '*.rs' 2>/dev/null || true)
-              if [ -n "$files" ]; then
-                rustfmt --edition 2024 --check $files
+              mapfile -d "" files < <(find src tests -name '*.rs' -print0)
+              if [ "''${#files[@]}" -eq 0 ]; then
+                echo "Error: no Rust source files found in src/ or tests/" >&2
+                exit 1
               fi
+              rustfmt --edition ${edition} --check "''${files[@]}"
               touch "$out"
             '';
 
           clippy = pkgs.rustPlatform.buildRustPackage {
             pname = "bit-janitor-clippy";
-            version = "0.4.0"; # x-release-please-version
+            inherit version;
             src = cleanSrc;
-
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
+            cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs =
               lib.optionals isLinux [ pkgs.pkg-config ]
@@ -343,111 +288,9 @@
             '';
           };
 
-          flake-outputs =
-            let
-              extendedPkgs = pkgs.extend self.overlays.default;
-              hasPkg = cfg: pkg:
-                lib.any (p: (p.drvPath or null) == pkg.drvPath) cfg.config.environment.systemPackages;
-
-              linuxValid =
-                if !isLinux then true
-                else
-                  let
-                    evalNixos = extraModule:
-                      nixpkgs.lib.nixosSystem {
-                        modules = [
-                          {
-                            nixpkgs.pkgs = pkgs;
-                            system.stateVersion = lib.trivial.release;
-                          }
-                          self.nixosModules.default
-                          extraModule
-                        ];
-                      };
-                    guiNixos = evalNixos {
-                      programs.bit-janitor.enable = true;
-                    };
-                    cliNixos = evalNixos {
-                      programs.bit-janitor = {
-                        enable = true;
-                        headless = true;
-                      };
-                    };
-                    cliWithDePolkitNixos = evalNixos {
-                      programs.bit-janitor = {
-                        enable = true;
-                        headless = true;
-                      };
-                      security.polkit.enable = lib.mkDefault true;
-                    };
-                    overridePolkitNixos = evalNixos {
-                      programs.bit-janitor.enable = true;
-                      security.polkit.enable = false;
-                    };
-                    disabledNixos = evalNixos {
-                      programs.bit-janitor.enable = false;
-                    };
-                  in
-                  assert hasPkg guiNixos self.packages.${system}.bit-janitor;
-                  assert !(hasPkg guiNixos self.packages.${system}.bit-janitor-cli);
-                  assert guiNixos.config.security.polkit.enable == true;
-                  assert hasPkg cliNixos self.packages.${system}.bit-janitor-cli;
-                  assert !(hasPkg cliNixos self.packages.${system}.bit-janitor);
-                  assert cliNixos.config.security.polkit.enable == false;
-                  assert cliWithDePolkitNixos.config.security.polkit.enable == true;
-                  assert overridePolkitNixos.config.security.polkit.enable == false;
-                  assert !(hasPkg disabledNixos self.packages.${system}.bit-janitor);
-                  assert !(hasPkg disabledNixos self.packages.${system}.bit-janitor-cli);
-                  assert disabledNixos.config.security.polkit.enable == false;
-                  true;
-
-              darwinValid =
-                if !isDarwin then true
-                else
-                  let
-                    darwinBaseStub = { lib, ... }: {
-                      options.environment.systemPackages = lib.mkOption {
-                        type = lib.types.listOf lib.types.package;
-                        default = [ ];
-                      };
-                      config._module.args.pkgs = pkgs;
-                    };
-                    evalDarwin = extraModule:
-                      lib.evalModules {
-                        modules = [
-                          darwinBaseStub
-                          self.darwinModules.default
-                          extraModule
-                        ];
-                      };
-                    guiDarwin = evalDarwin {
-                      programs.bit-janitor.enable = true;
-                    };
-                    cliDarwin = evalDarwin {
-                      programs.bit-janitor = {
-                        enable = true;
-                        headless = true;
-                      };
-                    };
-                    disabledDarwin = evalDarwin {
-                      programs.bit-janitor.enable = false;
-                    };
-                  in
-                  assert hasPkg guiDarwin self.packages.${system}.bit-janitor;
-                  assert !(hasPkg guiDarwin self.packages.${system}.bit-janitor-cli);
-                  assert hasPkg cliDarwin self.packages.${system}.bit-janitor-cli;
-                  assert !(hasPkg cliDarwin self.packages.${system}.bit-janitor);
-                  assert !(hasPkg disabledDarwin self.packages.${system}.bit-janitor);
-                  assert !(hasPkg disabledDarwin self.packages.${system}.bit-janitor-cli);
-                  true;
-            in
-            assert extendedPkgs.bit-janitor.drvPath == self.packages.${system}.bit-janitor.drvPath;
-            assert extendedPkgs.bit-janitor-cli.drvPath == self.packages.${system}.bit-janitor-cli.drvPath;
-            assert linuxValid;
-            assert darwinValid;
-            pkgs.runCommand "bit-janitor-flake-outputs" { } ''
-              touch "$out"
-            '';
+          flake-outputs = import ./nix/flake-outputs-check.nix {
+            inherit self nixpkgs pkgs system;
+          };
         });
     };
 }

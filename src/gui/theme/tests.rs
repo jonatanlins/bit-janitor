@@ -3,7 +3,7 @@ use iced::font::{Family, Weight};
 
 #[test]
 fn bundled_fonts_are_valid_opentype_binaries() {
-    assert_eq!(BUNDLED_FONTS.len(), 7);
+    assert_eq!(BUNDLED_FONTS.len(), 6);
     for (idx, bytes) in BUNDLED_FONTS.iter().enumerate() {
         assert!(
             bytes.len() > 1024,
@@ -33,6 +33,4 @@ fn theme_fonts_bind_explicit_bundled_families_for_all_weights() {
     assert_eq!(FONT_MONO.weight, Weight::Normal);
     assert_eq!(FONT_MONO_MEDIUM.family, Family::Name(FONT_MONO_FAMILY));
     assert_eq!(FONT_MONO_MEDIUM.weight, Weight::Medium);
-    assert_eq!(FONT_MONO_SEMIBOLD.family, Family::Name(FONT_MONO_FAMILY));
-    assert_eq!(FONT_MONO_SEMIBOLD.weight, Weight::Semibold);
 }

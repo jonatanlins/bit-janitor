@@ -1,12 +1,12 @@
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::core::selection::SelectionSummary;
-use crate::gui::state::{App, AppPhase, CleanSummary, Message, NavPage};
-use crate::gui::views::components::{BannerTone, clean_summary_tone};
+use crate::gui::state::{App, AppPhase, Message, NavPage};
+use crate::gui::views::components::{BannerTone, clean_summary_banner, link_action};
 use crate::gui::widgets::ring;
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, space, stack, text};
-use iced::{Alignment, Color, Element, Fill};
+use iced::{Alignment, Element, Fill};
 
 fn hero_labels(app: &App, summary: &SelectionSummary) -> (String, &'static str) {
     match app.phase {
@@ -91,19 +91,6 @@ fn hero_subtitle(app: &App, summary: &SelectionSummary) -> String {
     }
 }
 
-fn link_action<'a>(label: &'static str, fg: Color, message: Message) -> Element<'a, Message> {
-    button(
-        text(label)
-            .size(12)
-            .font(theme::FONT_SANS_SEMIBOLD)
-            .color(fg),
-    )
-    .padding([2, 6])
-    .style(theme::link_text_button)
-    .on_press(message)
-    .into()
-}
-
 fn error_banner(err: &str) -> Element<'_, Message> {
     let tone = BannerTone::error();
     container(
@@ -126,37 +113,6 @@ fn error_banner(err: &str) -> Element<'_, Message> {
     .into()
 }
 
-fn last_clean_banner(clean_sum: &CleanSummary) -> Element<'_, Message> {
-    let (tone, svg_bytes) = clean_summary_tone(clean_sum.errors);
-    let mut banner_row = row![
-        icons::icon(svg_bytes, 16.0, tone.fg),
-        text(format!(
-            "Last Clean: ~{} reclaimed ({} error(s))",
-            format_bytes(clean_sum.bytes_reclaimed),
-            clean_sum.errors
-        ))
-        .size(13)
-        .color(tone.fg),
-        space::horizontal(),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
-    if clean_sum.errors > 0 {
-        banner_row = banner_row.push(link_action(
-            "View Logs",
-            tone.fg,
-            Message::Navigate(NavPage::ExecutionLogs),
-        ));
-    }
-    banner_row = banner_row.push(link_action("Dismiss", tone.fg, Message::DismissBanner));
-
-    container(banner_row)
-        .padding([8, 14])
-        .style(tone.style())
-        .into()
-}
-
 pub(super) fn hero_section(app: &App) -> Element<'_, Message> {
     let summary = app.selection.summary();
     let mut section = column![
@@ -174,7 +130,7 @@ pub(super) fn hero_section(app: &App) -> Element<'_, Message> {
         if let Some(err) = &app.last_error {
             section = section.push(error_banner(err));
         } else if let Some(clean_sum) = &app.last_clean_summary {
-            section = section.push(last_clean_banner(clean_sum));
+            section = section.push(clean_summary_banner(clean_sum, true));
         }
     }
 

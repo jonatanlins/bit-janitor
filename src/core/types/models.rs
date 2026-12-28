@@ -1,6 +1,6 @@
 use super::context::CleanerModule;
 use super::policy::{ModuleCategory, OptInKind, RetentionMode, RiskLevel};
-use crate::core::command::CommandSpec;
+use crate::core::command::{CommandSpec, HostPlatform};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,6 +19,67 @@ pub struct ScanItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opt_in: Option<OptInKind>,
     pub requires_root: bool,
+}
+
+impl ScanItem {
+    /// Creates a [`ScanItem`] with safe defaults (`path: None`, `size_estimated: false`,
+    /// `risk_level: Safe`, `selected_by_default: true`, `opt_in: None`, `requires_root: false`).
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        size_bytes: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: description.into(),
+            path: None,
+            size_bytes,
+            size_estimated: false,
+            risk_level: RiskLevel::Safe,
+            selected_by_default: true,
+            opt_in: None,
+            requires_root: false,
+        }
+    }
+
+    pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    pub fn with_optional_path(mut self, path: Option<PathBuf>) -> Self {
+        self.path = path;
+        self
+    }
+
+    pub fn with_estimated(mut self, estimated: bool) -> Self {
+        self.size_estimated = estimated;
+        self
+    }
+
+    pub fn with_risk(mut self, risk_level: RiskLevel) -> Self {
+        self.risk_level = risk_level;
+        self
+    }
+
+    pub fn with_selected_by_default(mut self, selected: bool) -> Self {
+        self.selected_by_default = selected;
+        self
+    }
+
+    /// Marks this item as requiring an explicit opt-in (`selected_by_default = false`).
+    pub fn with_opt_in(mut self, kind: OptInKind) -> Self {
+        self.opt_in = Some(kind);
+        self.selected_by_default = false;
+        self
+    }
+
+    pub fn with_requires_root(mut self, requires_root: bool) -> Self {
+        self.requires_root = requires_root;
+        self
+    }
 }
 
 /// Scan output for one [`CleanerModule`].
@@ -40,10 +101,11 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
-    /// Constructs a [`ScanReport`] populated with `module`'s metadata, computing `requires_root`
-    /// from whether any scanned item requires privilege escalation.
-    pub fn for_module(
+    /// Constructs a [`ScanReport`] populated with `module`'s metadata for `platform`, computing
+    /// `requires_root` from whether any scanned item requires privilege escalation.
+    pub fn for_module_on(
         module: &dyn CleanerModule,
+        platform: HostPlatform,
         available: bool,
         unavailable_reason: Option<String>,
         items: Vec<ScanItem>,
@@ -52,8 +114,8 @@ impl ScanReport {
         let requires_root = items.iter().any(|i| i.requires_root);
         Self {
             module_id: module.id().to_string(),
-            module_name: module.name().to_string(),
-            module_description: module.description().to_string(),
+            module_name: module.name_for(platform).to_string(),
+            module_description: module.description_for(platform).to_string(),
             category: module.category(),
             retention_mode: module.retention_mode(),
             risk_level: module.risk_level(),
@@ -65,13 +127,48 @@ impl ScanReport {
         }
     }
 
+    /// Constructs a [`ScanReport`] populated with `module`'s metadata for the current host platform.
+    pub fn for_module(
+        module: &dyn CleanerModule,
+        available: bool,
+        unavailable_reason: Option<String>,
+        items: Vec<ScanItem>,
+        warnings: Vec<String>,
+    ) -> Self {
+        Self::for_module_on(
+            module,
+            HostPlatform::current(),
+            available,
+            unavailable_reason,
+            items,
+            warnings,
+        )
+    }
+
+    /// Constructs an unavailable [`ScanReport`] for `platform` with empty items.
+    pub fn unavailable_on(
+        module: &dyn CleanerModule,
+        platform: HostPlatform,
+        reason: impl Into<String>,
+        warnings: Vec<String>,
+    ) -> Self {
+        Self::for_module_on(
+            module,
+            platform,
+            false,
+            Some(reason.into()),
+            Vec::new(),
+            warnings,
+        )
+    }
+
     /// Constructs an unavailable [`ScanReport`] with empty items.
     pub fn unavailable(
         module: &dyn CleanerModule,
         reason: impl Into<String>,
         warnings: Vec<String>,
     ) -> Self {
-        Self::for_module(module, false, Some(reason.into()), Vec::new(), warnings)
+        Self::unavailable_on(module, HostPlatform::current(), reason, warnings)
     }
 
     /// Sum of reclaimable bytes across all items in this report.
@@ -148,7 +245,6 @@ pub struct CleanReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivilegedTask {
     pub module_id: String,
-    pub item_id: String,
     #[serde(default)]
     pub item_ids: Vec<String>,
     pub description: String,

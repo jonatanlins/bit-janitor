@@ -11,6 +11,31 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
+fn classify_backend_error(
+    err: CleanerError,
+    expected_program: &str,
+    not_found_reason: &str,
+    not_found_hint: &str,
+    classify_failed: impl FnOnce(CleanerError, Option<i32>, &str) -> CleanerError,
+) -> CleanerError {
+    match &err {
+        CleanerError::CommandNotFound { program } if is_program_name(program, expected_program) => {
+            escalation_error(expected_program, not_found_reason, Some(not_found_hint))
+        }
+        CleanerError::CommandFailed {
+            program,
+            status,
+            stderr,
+            ..
+        } if is_program_name(program, expected_program) => {
+            let status = *status;
+            let stderr = stderr.clone();
+            classify_failed(err, status, &stderr)
+        }
+        _ => err,
+    }
+}
+
 fn classify_pkexec_failed(err: CleanerError, status: Option<i32>, stderr: &str) -> CleanerError {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(&lower, &["setuid root", "must be setuid"]) {
@@ -22,23 +47,32 @@ fn classify_pkexec_failed(err: CleanerError, status: Option<i32>, stderr: &str) 
             ),
         );
     }
-    if status == Some(126) || lower.contains("dismissed") {
+    if status == Some(126) || lower.contains("request dismissed") || lower.contains("dismissed") {
         return escalation_error("pkexec", "authentication was cancelled by the user", None);
     }
-    let polkit_agent_err = status == Some(127)
+    let polkit_agent_err = (status == Some(127) && stderr.trim().is_empty())
         || contains_any(
             &lower,
             &[
                 "no authentication agent",
+                "authentication agent",
                 "not authorized",
                 "error executing command as another user",
-                "polkit",
+                "polkitd",
+                "polkit agent",
+                "polkit authentication",
+                "org.freedesktop.policykit",
             ],
         );
     if polkit_agent_err {
+        let reason = if stderr.trim().is_empty() {
+            "Polkit authentication failed or no Polkit authentication agent is running".to_string()
+        } else {
+            stderr.trim().to_string()
+        };
         return escalation_error(
             "pkexec",
-            "Polkit authentication failed or no Polkit authentication agent is running",
+            reason,
             Some(
                 "On tiling WMs (Hyprland, Sway, i3), start a Polkit agent (e.g. hyprpolkitagent, polkit-gnome, lxpolkit), or run from a terminal with `bit-janitor clean --elevator sudo`.",
             ),
@@ -49,31 +83,16 @@ fn classify_pkexec_failed(err: CleanerError, status: Option<i32>, stderr: &str) 
 
 /// Converts Polkit / `pkexec` elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
 pub fn classify_pkexec_failure(err: CleanerError) -> CleanerError {
-    match &err {
-        CleanerError::CommandNotFound { program } if is_program_name(program, "pkexec") => {
-            escalation_error(
-                "pkexec",
-                "pkexec is not installed",
-                Some(
-                    "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), use `--elevator run0`, or run from a terminal with `bit-janitor clean --elevator sudo`.",
-                ),
-            )
-        }
-        CleanerError::CommandFailed {
-            program,
-            status,
-            stderr,
-            ..
-        } if is_program_name(program, "pkexec") => {
-            let status = *status;
-            let stderr = stderr.clone();
-            classify_pkexec_failed(err, status, &stderr)
-        }
-        _ => err,
-    }
+    classify_backend_error(
+        err,
+        "pkexec",
+        "pkexec is not installed",
+        "Install polkit (e.g. `sudo pacman -S polkit`, `sudo dnf install polkit`, `sudo apt install polkitd`), use `--elevator run0`, or run from a terminal with `bit-janitor clean --elevator sudo`.",
+        classify_pkexec_failed,
+    )
 }
 
-fn classify_run0_failed(err: CleanerError, stderr: &str) -> CleanerError {
+fn classify_run0_failed(err: CleanerError, _status: Option<i32>, stderr: &str) -> CleanerError {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(
         &lower,
@@ -94,10 +113,13 @@ fn classify_run0_failed(err: CleanerError, stderr: &str) -> CleanerError {
             "access denied",
             "authentication failed",
             "not authorized",
-            "authorization",
-            "polkit",
+            "authorization failed",
+            "failed to authorize",
+            "polkitd",
+            "polkit agent",
+            "polkit authentication",
+            "org.freedesktop.policykit",
             "no authentication agent",
-            "operation not permitted",
             "failed to connect to bus",
             "system has not been booted with systemd",
             "failed to start transient service unit",
@@ -121,24 +143,13 @@ fn classify_run0_failed(err: CleanerError, stderr: &str) -> CleanerError {
 
 /// Converts systemd `run0` (Polkit) elevation failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
 pub fn classify_run0_failure(err: CleanerError) -> CleanerError {
-    match &err {
-        CleanerError::CommandNotFound { program } if is_program_name(program, "run0") => {
-            escalation_error(
-                "run0",
-                "run0 is not installed",
-                Some(
-                    "Install systemd >= 256 (`run0`), or run with `--elevator pkexec` or `--elevator sudo`.",
-                ),
-            )
-        }
-        CleanerError::CommandFailed {
-            program, stderr, ..
-        } if is_program_name(program, "run0") => {
-            let stderr = stderr.clone();
-            classify_run0_failed(err, &stderr)
-        }
-        _ => err,
-    }
+    classify_backend_error(
+        err,
+        "run0",
+        "run0 is not installed",
+        "Install systemd >= 256 (`run0`), or run with `--elevator pkexec` or `--elevator sudo`.",
+        classify_run0_failed,
+    )
 }
 
 fn classify_sudo_failed(err: CleanerError, stderr: &str, gui_alt: &str) -> CleanerError {
@@ -191,23 +202,21 @@ pub fn classify_sudo_failure(err: CleanerError, platform: HostPlatform) -> Clean
         HostPlatform::Linux => "`--elevator run0` or `--elevator pkexec` in a desktop session",
         HostPlatform::MacOs => "`--elevator osascript` in a desktop session",
     };
-
-    match &err {
-        CleanerError::CommandNotFound { program } if is_program_name(program, "sudo") => {
-            let hint = format!("Install `sudo` or run with {gui_alt}.");
-            escalation_error("sudo", "sudo is not installed", Some(&hint))
-        }
-        CleanerError::CommandFailed {
-            program, stderr, ..
-        } if is_program_name(program, "sudo") => {
-            let stderr = stderr.clone();
-            classify_sudo_failed(err, &stderr, gui_alt)
-        }
-        _ => err,
-    }
+    let not_found_hint = format!("Install `sudo` or run with {gui_alt}.");
+    classify_backend_error(
+        err,
+        "sudo",
+        "sudo is not installed",
+        &not_found_hint,
+        |inner, _status, stderr| classify_sudo_failed(inner, stderr, gui_alt),
+    )
 }
 
-fn classify_osascript_failed(err: CleanerError, stderr: &str) -> CleanerError {
+fn classify_osascript_failed(
+    err: CleanerError,
+    _status: Option<i32>,
+    stderr: &str,
+) -> CleanerError {
     let lower = stderr.to_ascii_lowercase();
     if contains_any(&lower, &["(-128)", "user canceled", "user cancelled"]) {
         return escalation_error(
@@ -225,7 +234,9 @@ fn classify_osascript_failed(err: CleanerError, stderr: &str) -> CleanerError {
             "(-60005)",
             "(-60006)",
             "(-60007)",
-            "authorization",
+            "authorization was denied",
+            "authorization failed",
+            "failed to obtain authorization",
         ],
     ) {
         return escalation_error(
@@ -239,19 +250,11 @@ fn classify_osascript_failed(err: CleanerError, stderr: &str) -> CleanerError {
 
 /// Converts macOS `osascript` SecurityAgent failures into actionable [`CleanerError::PrivilegeEscalationFailed`] errors.
 pub fn classify_osascript_failure(err: CleanerError) -> CleanerError {
-    let is_osascript = |prog: &str| prog == "osascript" || prog == "/usr/bin/osascript";
-    match &err {
-        CleanerError::CommandNotFound { program } if is_osascript(program) => escalation_error(
-            "osascript",
-            "osascript is not available",
-            Some("Run from a terminal with `bit-janitor clean --elevator sudo`."),
-        ),
-        CleanerError::CommandFailed {
-            program, stderr, ..
-        } if is_osascript(program) => {
-            let stderr = stderr.clone();
-            classify_osascript_failed(err, &stderr)
-        }
-        _ => err,
-    }
+    classify_backend_error(
+        err,
+        "osascript",
+        "osascript is not available",
+        "Run from a terminal with `bit-janitor clean --elevator sudo`.",
+        classify_osascript_failed,
+    )
 }

@@ -62,6 +62,24 @@ impl SystemTempModule {
         tmp_scan::is_skipped_tmp_name(name)
     }
 
+    fn validate_journal_vacuum_size(raw: &str) -> Result<(&str, u64)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return Err(CleanerError::InvalidConfig(format!(
+                "invalid journal_vacuum_size `{raw}` (expected a positive size like 200M, 512K, or 1G)"
+            )));
+        }
+        let Some(bytes) = parse_human_size(trimmed).filter(|&b| b > 0) else {
+            return Err(CleanerError::InvalidConfig(format!(
+                "invalid journal_vacuum_size `{raw}` (expected a positive size like 200M, 512K, or 1G)"
+            )));
+        };
+        Ok((trimmed, bytes))
+    }
+
     fn scan_journal(
         ctx: &ScanContext,
         items: &mut Vec<ScanItem>,
@@ -71,34 +89,36 @@ impl SystemTempModule {
             return Ok(());
         }
 
+        let (size_label, target_bytes) =
+            match Self::validate_journal_vacuum_size(&ctx.policy.journal_vacuum_size) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warnings.push(format!("{err}; skipping systemd journal scan"));
+                    return Ok(());
+                }
+            };
+
         match ctx.runner.run("journalctl", &["--disk-usage"]) {
             Ok(out) => {
-                let combined = format!("{}\n{}", out.stdout, out.stderr);
+                let combined = out.combined();
                 if let Some(current_bytes) = Self::parse_journal_disk_usage(&combined) {
-                    let target_bytes = parse_human_size(&ctx.policy.journal_vacuum_size)
-                        .unwrap_or(200 * 1024 * 1024);
                     let reclaimable = current_bytes.saturating_sub(target_bytes);
                     if reclaimable > 0 {
-                        items.push(ScanItem {
-                            id: "system_temp:journal".to_string(),
-                            title: format!(
-                                "Systemd journal logs (vacuum to {})",
-                                ctx.policy.journal_vacuum_size
-                            ),
-                            description: format!(
-                                "Currently using {}, vacuuming to {} frees ~{}",
-                                format_bytes(current_bytes),
-                                ctx.policy.journal_vacuum_size,
-                                format_bytes(reclaimable)
-                            ),
-                            path: Some("/var/log/journal".into()),
-                            size_bytes: reclaimable,
-                            size_estimated: true,
-                            risk_level: RiskLevel::Safe,
-                            selected_by_default: true,
-                            opt_in: None,
-                            requires_root: true,
-                        });
+                        items.push(
+                            ScanItem::new(
+                                "system_temp:journal",
+                                format!("Systemd journal logs (vacuum to {size_label})"),
+                                format!(
+                                    "Currently using {}, vacuuming to {size_label} frees ~{}",
+                                    format_bytes(current_bytes),
+                                    format_bytes(reclaimable)
+                                ),
+                                reclaimable,
+                            )
+                            .with_path("/var/log/journal")
+                            .with_estimated(true)
+                            .with_requires_root(true),
+                        );
                     }
                 }
             }
@@ -109,7 +129,21 @@ impl SystemTempModule {
     }
 
     fn queue_journal_vacuum(ctx: &CleanContext, item: &ScanItem, session: &mut ModuleCleanSession) {
-        let vacuum_arg = format!("--vacuum-size={}", ctx.scan.policy.journal_vacuum_size);
+        let (size_label, _) =
+            match Self::validate_journal_vacuum_size(&ctx.scan.policy.journal_vacuum_size) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    session.record_failed(
+                        item.id.clone(),
+                        item.title.clone(),
+                        true,
+                        None,
+                        err.to_string(),
+                    );
+                    return;
+                }
+            };
+        let vacuum_arg = format!("--vacuum-size={size_label}");
         let spec = CommandSpec::new("journalctl", [vacuum_arg.as_str()], true);
         let cmd_display = spec.display_command();
         let backend = session.privilege_backend();
@@ -132,12 +166,24 @@ impl CleanerModule for SystemTempModule {
         Self::platform_name(HostPlatform::current())
     }
 
+    fn name_for(&self, platform: HostPlatform) -> &'static str {
+        Self::platform_name(platform)
+    }
+
     fn short_name(&self) -> &'static str {
         Self::platform_short_name(HostPlatform::current())
     }
 
+    fn short_name_for(&self, platform: HostPlatform) -> &'static str {
+        Self::platform_short_name(platform)
+    }
+
     fn description(&self) -> &'static str {
         Self::platform_description(HostPlatform::current())
+    }
+
+    fn description_for(&self, platform: HostPlatform) -> &'static str {
+        Self::platform_description(platform)
     }
 
     fn category(&self) -> ModuleCategory {
@@ -150,6 +196,10 @@ impl CleanerModule for SystemTempModule {
 
     fn requires_root(&self) -> bool {
         HostPlatform::current() == HostPlatform::Linux
+    }
+
+    fn requires_root_for(&self, platform: HostPlatform) -> bool {
+        platform == HostPlatform::Linux
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {
@@ -169,15 +219,18 @@ impl CleanerModule for SystemTempModule {
             }
         }
 
-        let mut report = ScanReport::for_module(self, true, None, items, warnings);
-        report.module_name = Self::platform_name(ctx.platform).to_string();
-        report.module_description = Self::platform_description(ctx.platform).to_string();
-        Ok(report)
+        Ok(ScanReport::for_module_on(
+            self,
+            ctx.platform,
+            true,
+            None,
+            items,
+            warnings,
+        ))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {

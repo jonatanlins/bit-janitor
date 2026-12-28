@@ -54,6 +54,14 @@ pub enum CleanerError {
     /// Operation was cancelled before completion (e.g., closing the GUI during a scan).
     #[error("operation cancelled")]
     Cancelled,
+
+    /// One or more clean actions reported errors during execution.
+    #[error("one or more clean actions failed")]
+    CleanFailed,
+
+    /// Failed to serialize structured CLI output.
+    #[error("failed to serialize output: {0}")]
+    SerializationError(String),
 }
 
 impl CleanerError {

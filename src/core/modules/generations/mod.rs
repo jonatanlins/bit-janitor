@@ -13,7 +13,8 @@ use crate::core::types::{
     RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport,
 };
 use chrono::{DateTime, Utc};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 struct GenerationProfileSpec {
     id_prefix: &'static str,
@@ -105,45 +106,36 @@ impl GenerationsModule {
     }
 
     fn has_any_nix_installation(ctx: &ScanContext) -> bool {
-        ctx.paths.nix_store_dir.is_dir()
-            || ["nix", "nix-env", "nix-collect-garbage"].iter().any(|bin| {
-                resolve_nix_bin(
-                    ctx.runner.as_ref(),
-                    &ctx.paths.home_dir,
-                    &ctx.paths.xdg_state_home,
-                    bin,
-                )
-                .is_some()
-            })
+        ctx.capabilities.has_nix || ctx.paths.nix_store_dir.is_dir()
     }
 
     fn append_profile_items(
         ctx: &ScanContext,
-        gens: &[Generation],
+        kept_paths: &[PathBuf],
+        removable: Vec<Generation>,
         spec: &GenerationProfileSpec,
         out: &mut (Vec<ScanItem>, Vec<String>),
     ) -> Result<()> {
-        if gens.is_empty() {
+        if removable.is_empty() {
             return Ok(());
         }
-        let removable = Self::select_removable_generations(gens, &ctx.policy.retention, ctx.now);
-        let sizes = discovery::estimate_exclusive_bytes(ctx, gens, &removable, &mut out.1)?;
+        let sizes = discovery::estimate_exclusive_bytes(ctx, kept_paths, &removable, &mut out.1)?;
 
         for g in removable {
             let size = sizes.get(&g.number).copied().unwrap_or(0);
             let date_str = g.created_at.format("%Y-%m-%d %H:%M UTC");
-            out.0.push(ScanItem {
-                id: format!("{}:{}", spec.id_prefix, g.number),
-                title: format!("{} #{}", spec.title_prefix, g.number),
-                description: format!("Created {date_str} ({})", g.path.display()),
-                path: Some(g.path),
-                size_bytes: size,
-                size_estimated: true,
-                risk_level: RiskLevel::Moderate,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: spec.requires_root,
-            });
+            out.0.push(
+                ScanItem::new(
+                    format!("{}:{}", spec.id_prefix, g.number),
+                    format!("{} #{}", spec.title_prefix, g.number),
+                    format!("Created {date_str} ({})", g.path.display()),
+                    size,
+                )
+                .with_path(g.path)
+                .with_estimated(true)
+                .with_risk(RiskLevel::Moderate)
+                .with_requires_root(spec.requires_root),
+            );
         }
         Ok(())
     }
@@ -215,8 +207,41 @@ impl CleanerModule for GenerationsModule {
             );
         }
 
-        Self::append_profile_items(ctx, &sys_gens, &SYSTEM_PROFILE_SPEC, &mut out)?;
-        Self::append_profile_items(ctx, &hm_gens, &HM_PROFILE_SPEC, &mut out)?;
+        let sys_removable =
+            Self::select_removable_generations(&sys_gens, &ctx.policy.retention, ctx.now);
+        let hm_removable =
+            Self::select_removable_generations(&hm_gens, &ctx.policy.retention, ctx.now);
+        let sys_rem_nums: HashSet<u64> = sys_removable.iter().map(|g| g.number).collect();
+        let hm_rem_nums: HashSet<u64> = hm_removable.iter().map(|g| g.number).collect();
+
+        // Subtract store paths reachable from kept generations across BOTH system and Home
+        // Manager profiles so shared paths are never double-counted as exclusively reclaimable.
+        let mut all_kept_paths: Vec<PathBuf> = sys_gens
+            .iter()
+            .filter(|g| !sys_rem_nums.contains(&g.number))
+            .map(|g| g.path.clone())
+            .collect();
+        all_kept_paths.extend(
+            hm_gens
+                .iter()
+                .filter(|g| !hm_rem_nums.contains(&g.number))
+                .map(|g| g.path.clone()),
+        );
+
+        Self::append_profile_items(
+            ctx,
+            &all_kept_paths,
+            sys_removable,
+            &SYSTEM_PROFILE_SPEC,
+            &mut out,
+        )?;
+        Self::append_profile_items(
+            ctx,
+            &all_kept_paths,
+            hm_removable,
+            &HM_PROFILE_SPEC,
+            &mut out,
+        )?;
 
         Ok(ScanReport::for_module(self, true, None, out.0, out.1))
     }

@@ -412,3 +412,68 @@ fn removes_read_only_user_owned_cache_dirs_without_following_symlinks() {
     assert!(!go_mod.exists());
     assert!(outside_file.exists());
 }
+
+#[test]
+fn rejects_etc_and_usr_children_for_direct_delete() {
+    for forbidden in [
+        "/etc/passwd",
+        "/usr/lib/foo",
+        "/boot/vmlinuz",
+        "/proc/self/cmdline",
+        "/sys/class/net",
+        "/dev/null",
+        "/run/dbus/system_bus_socket",
+        "/private/etc/hosts",
+    ] {
+        assert!(
+            matches!(
+                assert_safe_direct_delete(Path::new(forbidden)),
+                Err(CleanerError::UnsafePath { .. })
+            ),
+            "expected {forbidden} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn assert_safe_direct_delete_under_enforces_strict_containment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let allowed = dir.path().join("allowed");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let child_file = allowed.join("item.tmp");
+    fs::write(&child_file, b"ok").unwrap();
+    let child_dir = allowed.join("subdir");
+    fs::create_dir_all(&child_dir).unwrap();
+    let outside_file = outside.join("keep.txt");
+    fs::write(&outside_file, b"keep").unwrap();
+    let escape_link = allowed.join("escape");
+    symlink(&outside, &escape_link).unwrap();
+
+    // Base itself, parent, sibling, and symlink escape must all be rejected
+    assert!(matches!(
+        assert_safe_direct_delete_under(&allowed, &allowed),
+        Err(CleanerError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        assert_safe_direct_delete_under(dir.path(), &allowed),
+        Err(CleanerError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        assert_safe_direct_delete_under(&outside_file, &allowed),
+        Err(CleanerError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        assert_safe_direct_delete_under(&escape_link.join("keep.txt"), &allowed),
+        Err(CleanerError::UnsafePath { .. })
+    ));
+
+    // Strict children succeed
+    safe_remove_file_under(&child_file, &allowed).expect("child file should be removed");
+    safe_remove_dir_all_under(&child_dir, &allowed).expect("child dir should be removed");
+    assert!(!child_file.exists());
+    assert!(!child_dir.exists());
+    assert!(outside_file.exists());
+}

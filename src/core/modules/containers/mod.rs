@@ -23,7 +23,11 @@ impl ContainersModule {
 
     /// Parses `docker system df --format '{{json .}}'` (NDJSON) or Podman JSON arrays.
     pub fn parse_system_df(raw: &str) -> Result<Vec<(String, u64, String)>> {
-        df::parse_system_df(raw)
+        let (rows, _) = df::parse_system_df(raw)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.kind, r.reclaimable_bytes, r.detail))
+            .collect())
     }
 
     fn scan_engine(
@@ -51,8 +55,8 @@ impl ContainersModule {
             }
         };
 
-        let parsed = match Self::parse_system_df(&output.stdout) {
-            Ok(rows) => rows,
+        let (parsed, parse_warnings) = match df::parse_system_df(&output.stdout) {
+            Ok(res) => res,
             Err(err) => {
                 warnings.push(format!(
                     "Failed to parse {} df output: {err}",
@@ -61,26 +65,28 @@ impl ContainersModule {
                 return Ok(true);
             }
         };
+        warnings.extend(parse_warnings);
 
-        for (kind, bytes, detail) in parsed {
-            if bytes == 0 {
+        for entry in parsed {
+            if entry.reclaimable_bytes == 0 {
                 continue;
             }
-            let Some(meta) = map_kind_to_meta(&kind) else {
+            let Some(meta) = map_kind_to_meta(&entry.kind) else {
                 continue;
             };
-            items.push(ScanItem {
-                id: format!("containers:{}:{}", engine.program(), meta.suffix),
-                title: format!("{} {}", engine.display_name(), meta.label),
-                description: format!("{kind} ({detail})"),
-                path: None,
-                size_bytes: bytes,
-                size_estimated: true,
-                risk_level: meta.risk,
-                selected_by_default: meta.default_selected,
-                opt_in: meta.opt_in,
-                requires_root: false,
-            });
+            let mut item = ScanItem::new(
+                format!("containers:{}:{}", engine.program(), meta.suffix),
+                format!("{} {}", engine.display_name(), meta.label),
+                format!("{} ({})", entry.kind, entry.detail),
+                entry.reclaimable_bytes,
+            )
+            .with_estimated(true)
+            .with_risk(meta.risk)
+            .with_selected_by_default(meta.default_selected);
+            if let Some(opt_in) = meta.opt_in {
+                item = item.with_opt_in(opt_in);
+            }
+            items.push(item);
         }
 
         Ok(true)
@@ -216,7 +222,7 @@ impl CleanerModule for ContainersModule {
             &mut items,
             &mut warnings,
         )?;
-        ctx.check_cancelled()?;
+        ctx.cancel.check()?;
         let podman_active = Self::scan_engine(
             ctx.runner.as_ref(),
             ContainerEngine::Podman,
@@ -243,8 +249,7 @@ impl CleanerModule for ContainersModule {
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());

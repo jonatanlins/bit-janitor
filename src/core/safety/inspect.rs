@@ -6,30 +6,15 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// Computes the total byte size of a file, symlink, or directory tree without following symlinks.
-pub fn measure_path_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        return meta.len();
+fn check_cancel(cancel: Option<&CancelToken>) -> Result<()> {
+    if let Some(token) = cancel {
+        token.check()?;
     }
-    if meta.is_dir() {
-        walkdir::WalkDir::new(path)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| !m.is_dir())
-            .fold(0u64, |acc, m| acc.saturating_add(m.len()))
-    } else {
-        0
-    }
+    Ok(())
 }
 
-/// Computes the total byte size of a path without following symlinks, aborting promptly when `cancel` fires.
-pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Result<u64> {
-    cancel.check()?;
+fn measure_path_bytes_inner(path: &Path, cancel: Option<&CancelToken>) -> Result<u64> {
+    check_cancel(cancel)?;
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(0);
     };
@@ -39,7 +24,7 @@ pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Resu
     if meta.is_dir() {
         let mut total = 0u64;
         for entry_res in walkdir::WalkDir::new(path).follow_links(false) {
-            cancel.check()?;
+            check_cancel(cancel)?;
             let Ok(entry) = entry_res else {
                 continue;
             };
@@ -54,6 +39,19 @@ pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Resu
     } else {
         Ok(0)
     }
+}
+
+/// Computes the total byte size of a file, symlink, or directory tree without following symlinks.
+pub fn measure_path_bytes(path: &Path) -> u64 {
+    match measure_path_bytes_inner(path, None) {
+        Ok(bytes) => bytes,
+        Err(_) => unreachable!("non-cancellable measurement cannot be cancelled"),
+    }
+}
+
+/// Computes the total byte size of a path without following symlinks, aborting promptly when `cancel` fires.
+pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Result<u64> {
+    measure_path_bytes_inner(path, Some(cancel))
 }
 
 /// Summary of a validated user-scoped directory inspection.
@@ -80,9 +78,10 @@ pub fn inspect_user_clean_dir(
     label: &str,
     skip_name: impl Fn(&OsStr) -> bool,
 ) -> DirInspectOutcome {
-    let dummy_cancel = CancelToken::new();
-    inspect_user_clean_dir_cancellable(dir, home_dir, label, skip_name, &dummy_cancel)
-        .unwrap_or(DirInspectOutcome::Missing)
+    match inspect_user_clean_dir_inner(dir, home_dir, label, skip_name, None) {
+        Ok(outcome) => outcome,
+        Err(_) => unreachable!("non-cancellable inspect cannot be cancelled"),
+    }
 }
 
 fn open_inspectable_user_dir(
@@ -125,6 +124,40 @@ fn open_inspectable_user_dir(
     })
 }
 
+fn inspect_user_clean_dir_inner(
+    dir: &Path,
+    home_dir: &Path,
+    label: &str,
+    skip_name: impl Fn(&OsStr) -> bool,
+    cancel: Option<&CancelToken>,
+) -> Result<DirInspectOutcome> {
+    check_cancel(cancel)?;
+    let entries = match open_inspectable_user_dir(dir, home_dir, label) {
+        Ok(rd) => rd,
+        Err(outcome) => return Ok(outcome),
+    };
+
+    let mut bytes = 0u64;
+    let mut entry_count = 0usize;
+    for entry_res in entries {
+        check_cancel(cancel)?;
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if skip_name(&entry.file_name()) {
+            continue;
+        }
+        entry_count += 1;
+        bytes = bytes.saturating_add(measure_path_bytes_inner(&entry.path(), cancel)?);
+    }
+
+    Ok(DirInspectOutcome::Safe(InspectedDir {
+        path: dir.to_path_buf(),
+        bytes,
+        entry_count,
+    }))
+}
+
 /// Cancellable variant of [`inspect_user_clean_dir`] that returns `Err(CleanerError::Cancelled)`
 /// if `cancel` is triggered while walking directory entries.
 pub fn inspect_user_clean_dir_cancellable(
@@ -134,31 +167,27 @@ pub fn inspect_user_clean_dir_cancellable(
     skip_name: impl Fn(&OsStr) -> bool,
     cancel: &CancelToken,
 ) -> Result<DirInspectOutcome> {
-    cancel.check()?;
-    let entries = match open_inspectable_user_dir(dir, home_dir, label) {
-        Ok(rd) => rd,
-        Err(outcome) => return Ok(outcome),
-    };
+    inspect_user_clean_dir_inner(dir, home_dir, label, skip_name, Some(cancel))
+}
 
-    let mut bytes = 0u64;
-    let mut entry_count = 0usize;
-    for entry_res in entries {
-        cancel.check()?;
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        if skip_name(&entry.file_name()) {
-            continue;
+/// Convenience wrapper around [`inspect_user_clean_dir_cancellable`] that records warnings
+/// into `warnings` and returns `Ok(Some(info))` only when the directory is safe and present.
+pub fn inspect_user_clean_dir_opt(
+    dir: &Path,
+    home_dir: &Path,
+    label: &str,
+    skip_name: impl Fn(&OsStr) -> bool,
+    cancel: &CancelToken,
+    warnings: &mut Vec<String>,
+) -> Result<Option<InspectedDir>> {
+    match inspect_user_clean_dir_cancellable(dir, home_dir, label, skip_name, cancel)? {
+        DirInspectOutcome::Safe(info) => Ok(Some(info)),
+        DirInspectOutcome::Warning(w) => {
+            warnings.push(w);
+            Ok(None)
         }
-        entry_count += 1;
-        bytes = bytes.saturating_add(measure_path_bytes_cancellable(&entry.path(), cancel)?);
+        DirInspectOutcome::Missing => Ok(None),
     }
-
-    Ok(DirInspectOutcome::Safe(InspectedDir {
-        path: dir.to_path_buf(),
-        bytes,
-        entry_count,
-    }))
 }
 
 /// Validates and canonically deduplicates existing user-cleanable directories without
@@ -213,18 +242,30 @@ pub fn resolve_safe_user_clean_dirs(
     resolved
 }
 
-/// Measures a system package-manager cache directory without following symlinks.
-pub fn measure_cache_dir(dir: &Path, warnings: &mut Vec<String>) -> u64 {
+fn measure_cache_dir_inner(
+    dir: &Path,
+    warnings: &mut Vec<String>,
+    cancel: Option<&CancelToken>,
+) -> Result<u64> {
+    check_cancel(cancel)?;
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             warnings.push(format!(
                 "Skipping cache directory {} because it is a symlink",
                 dir.display()
             ));
-            0
+            Ok(0)
         }
-        Ok(meta) if meta.is_dir() => measure_path_bytes(dir),
-        _ => 0,
+        Ok(meta) if meta.is_dir() => measure_path_bytes_inner(dir, cancel),
+        _ => Ok(0),
+    }
+}
+
+/// Measures a system package-manager cache directory without following symlinks.
+pub fn measure_cache_dir(dir: &Path, warnings: &mut Vec<String>) -> u64 {
+    match measure_cache_dir_inner(dir, warnings, None) {
+        Ok(bytes) => bytes,
+        Err(_) => unreachable!("non-cancellable cache measurement cannot be cancelled"),
     }
 }
 
@@ -234,16 +275,5 @@ pub fn measure_cache_dir_cancellable(
     warnings: &mut Vec<String>,
     cancel: &CancelToken,
 ) -> Result<u64> {
-    cancel.check()?;
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            warnings.push(format!(
-                "Skipping cache directory {} because it is a symlink",
-                dir.display()
-            ));
-            Ok(0)
-        }
-        Ok(meta) if meta.is_dir() => measure_path_bytes_cancellable(dir, cancel),
-        _ => Ok(0),
-    }
+    measure_cache_dir_inner(dir, warnings, Some(cancel))
 }

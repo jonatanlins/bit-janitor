@@ -10,9 +10,9 @@ bit-janitor scan [options]
 bit-janitor clean [options]
 ```
 
-- **`modules`** — Lists cleaner modules detected for this host (`--all` shows all 16 built-in modules).
+- **`modules`** — Lists cleaner modules detected for this host (`--all` shows all built-in modules).
 - **`scan`** — Scans reclaimable space without modifying disk state (`--all-modules` includes non-detected modules).
-- **`clean`** — Cleans selected modules and prompts for confirmation unless `--yes` or `--dry-run` is passed.
+- **`clean`** — Cleans selected modules and prompts for confirmation unless `--yes` or `--dry-run` is passed (non-interactive `clean --json` requires `--yes` or `--dry-run`).
 
 ## Common Options
 
@@ -26,7 +26,7 @@ Available on `scan` and `clean` unless noted:
 | `--depth <N>` | `4` | Max traversal depth under `$HOME` for `result*` GC roots |
 | `--journal-size <size>` | `200M` | Target size for `journalctl --vacuum-size` (positive size like `200M`, `512K`, `1G`) |
 | `--tmp-days <N>` | `7` | Minimum age in days for stale temp entries |
-| `--json` | Off | Emit machine-readable JSON output |
+| `--json` | Off | Emit machine-readable JSON output (requires `--yes` or `--dry-run` with `clean`) |
 | `--dry-run` *(clean)* | Off | Preview actions without modifying disk or escalating privileges |
 | `-y, --yes` *(clean)* | Off | Skip interactive confirmation prompt |
 

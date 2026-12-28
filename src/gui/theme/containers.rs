@@ -36,19 +36,6 @@ pub fn top_bar_style(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn volume_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(SURFACE_CONTAINER.into()),
-        text_color: Some(ON_SURFACE),
-        border: Border {
-            color: OUTLINE_VARIANT,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
 pub fn card_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(SURFACE_CONTAINER.into()),
@@ -98,19 +85,6 @@ pub fn module_card_style(selected: bool, dimmed: bool) -> impl Fn(&Theme) -> con
             shadow,
             ..container::Style::default()
         }
-    }
-}
-
-pub fn table_container_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(SURFACE_CONTAINER.into()),
-        text_color: Some(ON_SURFACE),
-        border: Border {
-            color: OUTLINE_VARIANT,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..container::Style::default()
     }
 }
 

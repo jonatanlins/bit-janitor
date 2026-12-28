@@ -43,15 +43,6 @@ impl CleanupSelection {
         Self::default()
     }
 
-    /// Initializes selection from `reports` using each item's `selected_by_default`.
-    pub fn from_reports(reports: Vec<ScanReport>) -> Self {
-        let mut selected = HashMap::with_capacity(reports.len());
-        for report in &reports {
-            selected.insert(report.module_id.clone(), report.default_selected_ids());
-        }
-        Self { reports, selected }
-    }
-
     /// Initializes selection from `reports` according to a declarative [`ItemSelection`].
     pub fn from_reports_with_selection(
         reports: Vec<ScanReport>,
@@ -92,15 +83,10 @@ impl CleanupSelection {
             .is_some_and(|ids| ids.contains(item_id))
     }
 
-    fn selected_set_for(&self, module_id: &str) -> Option<&HashSet<String>> {
-        self.selected.get(module_id)
-    }
-
     /// Computes selection counts, reclaimable bytes, and privilege flags for `module_id`.
     pub fn module_summary(&self, module_id: &str) -> Option<ModuleSelectionSummary> {
         let report = self.report(module_id)?;
-        let selected_ids = self.selected_set_for(module_id);
-        Some(Self::summarize_report(report, selected_ids))
+        Some(Self::summarize_report(report, self.selected.get(module_id)))
     }
 
     /// Returns summaries in report order for modules that have at least one selected item.
@@ -118,25 +104,22 @@ impl CleanupSelection {
         report: &ScanReport,
         selected_ids: Option<&HashSet<String>>,
     ) -> ModuleSelectionSummary {
-        match selected_ids {
-            Some(ids) => ModuleSelectionSummary {
-                module_id: report.module_id.clone(),
-                module_name: report.module_name.clone(),
-                selected_count: report.items.iter().filter(|i| ids.contains(&i.id)).count(),
-                total_count: report.items.len(),
-                selected_bytes: report.selected_bytes(ids),
-                requires_root: report.requires_root_for(ids),
-                has_estimated: report.has_estimated(),
-            },
-            None => ModuleSelectionSummary {
-                module_id: report.module_id.clone(),
-                module_name: report.module_name.clone(),
-                selected_count: 0,
-                total_count: report.items.len(),
-                selected_bytes: 0,
-                requires_root: false,
-                has_estimated: report.has_estimated(),
-            },
+        let (selected_count, selected_bytes, requires_root) =
+            selected_ids.map_or((0, 0, false), |ids| {
+                (
+                    report.items.iter().filter(|i| ids.contains(&i.id)).count(),
+                    report.selected_bytes(ids),
+                    report.requires_root_for(ids),
+                )
+            });
+        ModuleSelectionSummary {
+            module_id: report.module_id.clone(),
+            module_name: report.module_name.clone(),
+            selected_count,
+            total_count: report.items.len(),
+            selected_bytes,
+            requires_root,
+            has_estimated: report.has_estimated(),
         }
     }
 

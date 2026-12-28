@@ -1,5 +1,5 @@
 use crate::core::types::{RetentionMode, RetentionUnit};
-use crate::gui::state::{App, Message};
+use crate::gui::state::{App, AppPhase, Message};
 use crate::gui::{icons, theme};
 use iced::widget::{button, container, row, space, text};
 use iced::{Alignment, Element, Fill};
@@ -26,25 +26,30 @@ pub(super) fn retention_card<'a>(
     }
 }
 
-fn keep_stepper<'a>(app: &'a App, label: String) -> Element<'a, Message> {
-    let busy = app.is_busy();
-    let mut minus_btn = button(text("-").size(13).font(theme::FONT_MONO_MEDIUM))
+fn stepper_button<'a>(label: &'static str, enabled: bool, msg: Message) -> Element<'a, Message> {
+    let mut btn = button(text(label).size(13).font(theme::FONT_MONO_MEDIUM))
         .width(26)
         .height(26)
         .padding(0)
         .style(theme::secondary_button);
-    let mut plus_btn = button(text("+").size(13).font(theme::FONT_MONO_MEDIUM))
-        .width(26)
-        .height(26)
-        .padding(0)
-        .style(theme::secondary_button);
+    if enabled {
+        btn = btn.on_press(msg);
+    }
+    btn.into()
+}
 
-    if !busy && app.keep_generations > MIN_KEEP_COUNT {
-        minus_btn = minus_btn.on_press(Message::AdjustKeepGenerations(-1));
-    }
-    if !busy && app.keep_generations < MAX_KEEP_COUNT {
-        plus_btn = plus_btn.on_press(Message::AdjustKeepGenerations(1));
-    }
+fn keep_stepper<'a>(app: &'a App, label: String) -> Element<'a, Message> {
+    let cleaning = app.phase == AppPhase::Cleaning;
+    let minus_btn = stepper_button(
+        "-",
+        !cleaning && app.keep_generations > MIN_KEEP_COUNT,
+        Message::AdjustKeepGenerations(-1),
+    );
+    let plus_btn = stepper_button(
+        "+",
+        !cleaning && app.keep_generations < MAX_KEEP_COUNT,
+        Message::AdjustKeepGenerations(1),
+    );
 
     container(
         row![
@@ -64,14 +69,14 @@ fn keep_stepper<'a>(app: &'a App, label: String) -> Element<'a, Message> {
 }
 
 fn age_preset_buttons<'a>(app: &'a App) -> Element<'a, Message> {
-    let busy = app.is_busy();
+    let cleaning = app.phase == AppPhase::Cleaning;
     let mut buttons = row![].spacing(6);
     for &(preset, label) in AGE_PRESETS {
         let active = app.older_than_days == preset;
         let mut btn = button(text(label).size(12).font(theme::FONT_SANS_MEDIUM))
             .padding([4, 10])
             .style(theme::pill_filter_button(active));
-        if !busy {
+        if !cleaning {
             btn = btn.on_press(Message::AdjustOlderThanDays(preset));
         }
         buttons = buttons.push(btn);

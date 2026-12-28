@@ -8,7 +8,7 @@ pub(crate) use batch::{SharedPrivilegedBatch, execute_shared_privileged_batch};
 use crate::core::command::{CommandRunner, CommandSpec};
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
-    ScanItem,
+    ScanItem, ScanReport,
 };
 use batch::QueuedPrivilegedEntry;
 use reconcile::{
@@ -44,7 +44,7 @@ impl ModuleCleanSession {
             local_tasks: Vec::new(),
             report: CleanReport {
                 module_id: module.id().to_string(),
-                module_name: module.name().to_string(),
+                module_name: module.name_for(ctx.scan.platform).to_string(),
                 dry_run,
                 actions: Vec::new(),
                 bytes_reclaimed: 0,
@@ -52,6 +52,18 @@ impl ModuleCleanSession {
                 errors: Vec::new(),
             },
         }
+    }
+
+    /// Obtains the module's scan report (reusing `ctx`'s cached report if available) and starts
+    /// a [`ModuleCleanSession`].
+    pub fn start(
+        module: &dyn CleanerModule,
+        ctx: &CleanContext,
+        dry_run: bool,
+    ) -> crate::core::error::Result<(ScanReport, Self)> {
+        let report = ctx.scan_or_reuse(module)?;
+        let session = Self::new(module, ctx, dry_run);
+        Ok((report, session))
     }
 
     /// Returns whether this session is running in dry-run mode.
@@ -74,8 +86,15 @@ impl ModuleCleanSession {
         self.report.errors.push(msg.into());
     }
 
-    fn record_action_with_log(&mut self, action: CleanActionResult, log_line: impl Into<String>) {
-        self.report.logs.push(log_line.into());
+    fn push_action(&mut self, action: CleanActionResult, log_line: Option<String>) {
+        if let Some(msg) = log_line {
+            self.report.logs.push(msg);
+        }
+        if let ActionStatus::Failed(ref msg) = action.status
+            && !self.report.errors.iter().any(|e| e == msg)
+        {
+            self.report.errors.push(msg.clone());
+        }
         self.report.bytes_reclaimed = self
             .report
             .bytes_reclaimed
@@ -93,7 +112,7 @@ impl ModuleCleanSession {
         command: Option<String>,
         log_line: impl Into<String>,
     ) {
-        self.record_action_with_log(
+        self.push_action(
             CleanActionResult {
                 item_id: item_id.into(),
                 description: description.into(),
@@ -102,7 +121,7 @@ impl ModuleCleanSession {
                 command,
                 status: ActionStatus::DryRun,
             },
-            log_line,
+            Some(log_line.into()),
         );
     }
 
@@ -116,7 +135,7 @@ impl ModuleCleanSession {
         command: Option<String>,
         log_line: impl Into<String>,
     ) {
-        self.record_action_with_log(
+        self.push_action(
             CleanActionResult {
                 item_id: item_id.into(),
                 description: description.into(),
@@ -125,7 +144,7 @@ impl ModuleCleanSession {
                 command,
                 status: ActionStatus::Cleaned,
             },
-            log_line,
+            Some(log_line.into()),
         );
     }
 
@@ -153,19 +172,17 @@ impl ModuleCleanSession {
         command: Option<String>,
         error_msg: impl Into<String>,
     ) {
-        let msg = error_msg.into();
-        if !self.report.errors.iter().any(|e| e == &msg) {
-            self.report.errors.push(msg.clone());
-        }
-        self.report.bytes_reclaimed = self.report.bytes_reclaimed.saturating_add(bytes_reclaimed);
-        self.report.actions.push(CleanActionResult {
-            item_id: item_id.into(),
-            description: description.into(),
-            bytes_reclaimed,
-            bytes_estimated,
-            command,
-            status: ActionStatus::Failed(msg),
-        });
+        self.push_action(
+            CleanActionResult {
+                item_id: item_id.into(),
+                description: description.into(),
+                bytes_reclaimed,
+                bytes_estimated,
+                command,
+                status: ActionStatus::Failed(error_msg.into()),
+            },
+            None,
+        );
     }
 
     /// Records a genuinely skipped action (never rewritten by privileged reconciliation).
@@ -176,14 +193,17 @@ impl ModuleCleanSession {
         bytes_estimated: bool,
         command: Option<String>,
     ) {
-        self.report.actions.push(CleanActionResult {
-            item_id: item_id.into(),
-            description: description.into(),
-            bytes_reclaimed: 0,
-            bytes_estimated,
-            command,
-            status: ActionStatus::Skipped,
-        });
+        self.push_action(
+            CleanActionResult {
+                item_id: item_id.into(),
+                description: description.into(),
+                bytes_reclaimed: 0,
+                bytes_estimated,
+                command,
+                status: ActionStatus::Skipped,
+            },
+            None,
+        );
     }
 
     /// Submits a single-command privileged task for one [`ScanItem`].
@@ -194,7 +214,6 @@ impl ModuleCleanSession {
         queue_log: Option<String>,
     ) {
         self.submit_privileged(
-            item.id.clone(),
             item.title.clone(),
             vec![spec],
             vec![PendingAction {
@@ -215,7 +234,6 @@ impl ModuleCleanSession {
     /// - When called standalone, buffers the task and executes it in [`ModuleCleanSession::finish`].
     pub fn submit_privileged(
         &mut self,
-        task_item_id: impl Into<String>,
         task_description: impl Into<String>,
         commands: Vec<CommandSpec>,
         items: Vec<PendingAction>,
@@ -238,7 +256,6 @@ impl ModuleCleanSession {
 
         let task = PrivilegedTask {
             module_id: self.report.module_id.clone(),
-            item_id: task_item_id.into(),
             item_ids,
             description: task_description.into(),
             estimated_bytes: total_est,

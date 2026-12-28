@@ -20,6 +20,37 @@ pub(super) struct TaskBinding<'a> {
     pub(super) action_indices: &'a [usize],
 }
 
+fn push_privileged_actions(
+    report: &mut CleanReport,
+    cmd_summary: &str,
+    items: Vec<PendingAction>,
+    status: ActionStatus,
+    credit_bytes: bool,
+) -> (Vec<usize>, Vec<String>, u64) {
+    let mut total_est = 0u64;
+    let mut item_ids = Vec::with_capacity(items.len());
+    let mut action_indices = Vec::with_capacity(items.len());
+
+    for item in items {
+        total_est = total_est.saturating_add(item.bytes_reclaimed);
+        if credit_bytes {
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(item.bytes_reclaimed);
+        }
+        item_ids.push(item.item_id.clone());
+        action_indices.push(report.actions.len());
+        report.actions.push(CleanActionResult {
+            item_id: item.item_id,
+            description: item.description,
+            bytes_reclaimed: item.bytes_reclaimed,
+            bytes_estimated: item.bytes_estimated,
+            command: Some(cmd_summary.to_string()),
+            status: status.clone(),
+        });
+    }
+
+    (action_indices, item_ids, total_est)
+}
+
 pub(super) fn record_privileged_dry_run(
     report: &mut CleanReport,
     backend: &str,
@@ -29,17 +60,7 @@ pub(super) fn record_privileged_dry_run(
     report.logs.push(format!(
         "[dry-run] Would execute ({backend}): {cmd_summary}"
     ));
-    for item in items {
-        report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(item.bytes_reclaimed);
-        report.actions.push(CleanActionResult {
-            item_id: item.item_id,
-            description: item.description,
-            bytes_reclaimed: item.bytes_reclaimed,
-            bytes_estimated: item.bytes_estimated,
-            command: Some(cmd_summary.to_string()),
-            status: ActionStatus::DryRun,
-        });
-    }
+    push_privileged_actions(report, cmd_summary, items, ActionStatus::DryRun, true);
 }
 
 pub(super) fn append_pending_placeholders(
@@ -47,25 +68,7 @@ pub(super) fn append_pending_placeholders(
     cmd_summary: &str,
     items: Vec<PendingAction>,
 ) -> (Vec<usize>, Vec<String>, u64) {
-    let mut total_est = 0u64;
-    let mut item_ids = Vec::with_capacity(items.len());
-    let mut action_indices = Vec::with_capacity(items.len());
-
-    for item in items {
-        total_est = total_est.saturating_add(item.bytes_reclaimed);
-        item_ids.push(item.item_id.clone());
-        action_indices.push(report.actions.len());
-        report.actions.push(CleanActionResult {
-            item_id: item.item_id,
-            description: item.description,
-            bytes_reclaimed: item.bytes_reclaimed,
-            bytes_estimated: item.bytes_estimated,
-            command: Some(cmd_summary.to_string()),
-            status: ActionStatus::Skipped,
-        });
-    }
-
-    (action_indices, item_ids, total_est)
+    push_privileged_actions(report, cmd_summary, items, ActionStatus::Skipped, false)
 }
 
 pub(super) fn execute_local_privileged_tasks(

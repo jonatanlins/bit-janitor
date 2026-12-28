@@ -30,7 +30,13 @@ fn finds_result_symlinks_respecting_max_depth_and_ignoring_non_nix_links() {
     fs::create_dir_all(&git_dir).unwrap();
     symlink("/nix/store/4444-git", git_dir.join("result")).unwrap();
 
-    let found = NixStoreModule::find_result_symlinks(home, 4);
+    let (found, _) = NixStoreModule::find_result_symlinks_cancellable(
+        home,
+        4,
+        HostPlatform::Linux,
+        &CancelToken::new(),
+    )
+    .expect("scan");
     let paths: Vec<PathBuf> = found.into_iter().map(|(p, _, _)| p).collect();
     assert_eq!(paths, vec![r1, r2]);
 }
@@ -243,14 +249,25 @@ fn macos_prunes_tcc_top_level_dirs_and_app_bundles_without_hiding_nested_project
     symlink("/nix/store/3333-proj", &proj_link).unwrap();
     symlink("/nix/store/4444-nested-lib", &nested_lib_link).unwrap();
 
-    let (found_mac, denied) =
-        NixStoreModule::find_result_symlinks_for_platform(home, 4, HostPlatform::MacOs);
+    let (found_mac, denied) = NixStoreModule::find_result_symlinks_cancellable(
+        home,
+        4,
+        HostPlatform::MacOs,
+        &CancelToken::new(),
+    )
+    .expect("mac scan");
     assert_eq!(denied, 0);
     let paths: Vec<PathBuf> = found_mac.into_iter().map(|(p, _, _)| p).collect();
     assert_eq!(paths, vec![nested_lib_link, proj_link]);
 
     // Contrast: Linux does NOT prune `Documents` or `Library`
-    let found_linux = NixStoreModule::find_result_symlinks(home, 4);
+    let (found_linux, _) = NixStoreModule::find_result_symlinks_cancellable(
+        home,
+        4,
+        HostPlatform::Linux,
+        &CancelToken::new(),
+    )
+    .expect("linux scan");
     assert!(
         found_linux
             .iter()

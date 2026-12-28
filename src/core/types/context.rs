@@ -8,7 +8,7 @@ use crate::core::error::Result;
 use crate::core::platform::{HostCapabilities, HostPaths};
 use crate::core::session::SharedPrivilegedBatch;
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,15 +25,13 @@ pub struct ScanContext {
 }
 
 impl ScanContext {
-    /// Constructs a [`ScanContext`] from explicit `paths`, detecting matching [`HostCapabilities`].
-    pub fn from_parts(
+    /// Constructs a [`ScanContext`] with pre-detected [`HostCapabilities`].
+    pub fn with_capabilities(
         platform: HostPlatform,
         runner: Arc<dyn CommandRunner>,
         paths: HostPaths,
-        os_release_content: Option<&str>,
+        capabilities: HostCapabilities,
     ) -> Self {
-        let capabilities =
-            HostCapabilities::detect(platform, os_release_content, runner.as_ref(), &paths);
         Self {
             platform,
             capabilities,
@@ -43,6 +41,18 @@ impl ScanContext {
             now: Utc::now(),
             cancel: CancelToken::new(),
         }
+    }
+
+    /// Constructs a [`ScanContext`] from explicit `paths`, detecting matching [`HostCapabilities`].
+    pub fn from_parts(
+        platform: HostPlatform,
+        runner: Arc<dyn CommandRunner>,
+        paths: HostPaths,
+        os_release_content: Option<&str>,
+    ) -> Self {
+        let capabilities =
+            HostCapabilities::detect(platform, os_release_content, runner.as_ref(), &paths);
+        Self::with_capabilities(platform, runner, paths, capabilities)
     }
 
     /// Re-detects [`HostCapabilities`] against the current `self.paths` (useful after test overrides).
@@ -67,37 +77,39 @@ impl ScanContext {
         Self::from_parts(HostPlatform::MacOs, runner, paths, None)
     }
 
+    /// Constructs a [`ScanContext`] targeting the real host environment, reusing pre-detected
+    /// `capabilities`.
+    pub fn from_host_with_capabilities(
+        runner: Arc<dyn CommandRunner>,
+        capabilities: HostCapabilities,
+    ) -> Result<Self> {
+        let platform = HostPlatform::current();
+        let paths = HostPaths::from_host(platform)?;
+        Ok(Self::with_capabilities(
+            platform,
+            runner,
+            paths,
+            capabilities,
+        ))
+    }
+
     /// Constructs a [`ScanContext`] targeting the real host environment.
     pub fn from_host(runner: Arc<dyn CommandRunner>) -> Result<Self> {
         let platform = HostPlatform::current();
         let paths = HostPaths::from_host(platform)?;
         let capabilities = HostCapabilities::from_host(runner.as_ref(), &paths);
-
-        Ok(Self {
+        Ok(Self::with_capabilities(
             platform,
-            capabilities,
             runner,
             paths,
-            policy: ScanPolicy::default(),
-            now: Utc::now(),
-            cancel: CancelToken::new(),
-        })
+            capabilities,
+        ))
     }
 
     /// Attaches a cooperative [`CancelToken`] to this scan context.
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = cancel;
         self
-    }
-
-    /// Returns `true` if cancellation has been requested for this scan.
-    pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
-
-    /// Returns `Err(CleanerError::Cancelled)` if cancellation has been requested.
-    pub fn check_cancelled(&self) -> Result<()> {
-        self.cancel.check()
     }
 }
 
@@ -107,6 +119,8 @@ pub struct CleanContext {
     pub scan: ScanContext,
     /// Selection mode governing which scanned items are cleaned.
     pub selection: ItemSelection,
+    /// Optional cached scan reports reused by modules to avoid re-scanning during clean.
+    pub(crate) cached_scans: Option<Arc<HashMap<String, ScanReport>>>,
     /// Optional shared batch used by `Engine::clean_all` to execute privileged tasks in one prompt.
     pub(crate) shared_batch: Option<SharedPrivilegedBatch>,
 }
@@ -117,6 +131,7 @@ impl CleanContext {
         Self {
             scan,
             selection: ItemSelection::default(),
+            cached_scans: None,
             shared_batch: None,
         }
     }
@@ -128,16 +143,50 @@ impl CleanContext {
         cloned
     }
 
+    /// Attaches prior [`ScanReport`]s so `clean()` can reuse them without re-scanning.
+    pub fn with_cached_scans(mut self, reports: impl IntoIterator<Item = ScanReport>) -> Self {
+        let map: HashMap<String, ScanReport> = reports
+            .into_iter()
+            .map(|r| (r.module_id.clone(), r))
+            .collect();
+        self.cached_scans = Some(Arc::new(map));
+        self
+    }
+
+    /// Returns a cached [`ScanReport`] for `module` when present, otherwise runs `module.scan`.
+    pub fn scan_or_reuse(&self, module: &dyn CleanerModule) -> Result<ScanReport> {
+        if let Some(report) = self
+            .cached_scans
+            .as_ref()
+            .and_then(|map| map.get(module.id()))
+        {
+            return Ok(report.clone());
+        }
+        module.scan(&self.scan)
+    }
+
     /// Replaces the [`ItemSelection`] mode on this context.
     pub fn with_selection(mut self, selection: ItemSelection) -> Self {
         self.selection = selection;
         self
     }
 
+    /// Fallibly enables a single [`OptInKind`] flag on default selection.
+    ///
+    /// Returns [`crate::core::error::CleanerError::InvalidConfig`] when selection is
+    /// [`ItemSelection::Explicit`].
+    pub fn try_with_opt_in(mut self, kind: OptInKind) -> Result<Self> {
+        self.selection.enable_opt_in(kind)?;
+        Ok(self)
+    }
+
     /// Enables a single [`OptInKind`] flag on default selection.
-    pub fn with_opt_in(mut self, kind: OptInKind) -> Self {
-        self.selection.enable_opt_in(kind);
-        self
+    ///
+    /// Panics if called when selection is [`ItemSelection::Explicit`]; use [`Self::try_with_opt_in`]
+    /// when the selection mode may be explicit.
+    pub fn with_opt_in(self, kind: OptInKind) -> Self {
+        self.try_with_opt_in(kind)
+            .expect("with_opt_in cannot be called on ItemSelection::Explicit")
     }
 
     /// Restricts cleaning to an explicit set of item IDs.
@@ -156,10 +205,19 @@ impl CleanContext {
 pub trait CleanerModule: Send + Sync {
     fn id(&self) -> &'static str;
     fn name(&self) -> &'static str;
+    fn name_for(&self, _platform: HostPlatform) -> &'static str {
+        self.name()
+    }
     fn short_name(&self) -> &'static str {
         self.name()
     }
+    fn short_name_for(&self, _platform: HostPlatform) -> &'static str {
+        self.short_name()
+    }
     fn description(&self) -> &'static str;
+    fn description_for(&self, _platform: HostPlatform) -> &'static str {
+        self.description()
+    }
     fn category(&self) -> ModuleCategory {
         ModuleCategory::System
     }
@@ -168,6 +226,9 @@ pub trait CleanerModule: Send + Sync {
     }
     fn risk_level(&self) -> RiskLevel;
     fn requires_root(&self) -> bool;
+    fn requires_root_for(&self, _platform: HostPlatform) -> bool {
+        self.requires_root()
+    }
     /// Returns `true` when this module should be registered for a host with `caps`.
     fn is_relevant(&self, _caps: &HostCapabilities) -> bool {
         true

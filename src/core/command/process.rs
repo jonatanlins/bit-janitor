@@ -6,6 +6,7 @@ use crate::core::sys::is_running_as_root;
 use std::env;
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -145,6 +146,9 @@ pub(super) fn run_cancellable_command(
     }
 
     let (stdout_buf, stderr_buf) = read_child_pipes(child.stdout.take(), child.stderr.take());
+    // Hold the cancel mutex across `try_wait` and unregistering the pgid so a late
+    // cancellation cannot send SIGKILL to a recycled PID after the child exits if it
+    // closed stdout/stderr before terminating.
     let status = loop {
         if let Some(status) = token.try_wait_and_unregister(&mut child, program)? {
             break status;
@@ -199,13 +203,10 @@ pub(super) fn run_interactive_sudo_batch(script: &str, gui_alt: &str) -> Result<
         });
     }
 
-    Ok(CommandOutput {
-        status_code,
-        stdout,
-        stderr: String::new(),
-    })
+    Ok(CommandOutput::ok(stdout))
 }
 
+#[cfg(unix)]
 pub(super) fn can_execute(path: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -217,12 +218,19 @@ pub(super) fn can_execute(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
+#[cfg(unix)]
 pub(super) fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
         .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0) && can_execute(path))
         .unwrap_or(false)
 }
 
+#[cfg(not(unix))]
+pub(super) fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+#[cfg(unix)]
 pub(super) fn is_setuid_root_executable(path: &Path) -> bool {
     fs::metadata(path)
         .map(|m| {
@@ -233,6 +241,11 @@ pub(super) fn is_setuid_root_executable(path: &Path) -> bool {
                 && can_execute(path)
         })
         .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+pub(super) fn is_setuid_root_executable(_path: &Path) -> bool {
+    false
 }
 
 pub(super) fn resolve_pkexec_in_dirs<I: IntoIterator<Item = PathBuf>>(

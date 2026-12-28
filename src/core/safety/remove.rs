@@ -1,16 +1,21 @@
 use super::inspect::measure_path_bytes;
-use super::validate::{assert_safe_direct_delete, assert_safe_user_clean_dir};
+use super::validate::{
+    assert_safe_direct_delete, assert_safe_direct_delete_under, assert_safe_user_clean_dir,
+};
 use crate::core::error::{CleanerError, Result};
+#[cfg(unix)]
 use crate::core::sys::current_uid;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// Restores owner `rwx` (`0o700`) on non-symlink directories owned by the current user inside
 /// `root` so `fs::remove_dir_all` can delete read-only trees (such as Go module caches or trashed
 /// `0555` directories) without following symlinks.
+#[cfg(unix)]
 fn make_user_owned_dirs_writable(root: &Path) {
     let uid = current_uid();
     for entry_res in walkdir::WalkDir::new(root).follow_links(false) {
@@ -31,9 +36,18 @@ fn make_user_owned_dirs_writable(root: &Path) {
     }
 }
 
+#[cfg(not(unix))]
+fn make_user_owned_dirs_writable(_root: &Path) {}
+
 /// Safely removes a single file or symlink after verifying [`assert_safe_direct_delete`].
 pub fn safe_remove_file(path: &Path) -> Result<()> {
     assert_safe_direct_delete(path)?;
+    fs::remove_file(path).map_err(|e| CleanerError::io(path, e))
+}
+
+/// Safely removes a single file or symlink after verifying [`assert_safe_direct_delete_under`].
+pub fn safe_remove_file_under(path: &Path, allowed_base: &Path) -> Result<()> {
+    assert_safe_direct_delete_under(path, allowed_base)?;
     fs::remove_file(path).map_err(|e| CleanerError::io(path, e))
 }
 
@@ -41,6 +55,20 @@ pub fn safe_remove_file(path: &Path) -> Result<()> {
 /// read-only user-owned directories (e.g. Go module caches) without following symlinks.
 pub fn safe_remove_dir_all(path: &Path) -> Result<()> {
     assert_safe_direct_delete(path)?;
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            make_user_owned_dirs_writable(path);
+            fs::remove_dir_all(path).map_err(|e| CleanerError::io(path, e))
+        }
+        Err(err) => Err(CleanerError::io(path, err)),
+    }
+}
+
+/// Safely removes a directory tree after verifying [`assert_safe_direct_delete_under`], handling
+/// read-only user-owned directories without following symlinks.
+pub fn safe_remove_dir_all_under(path: &Path, allowed_base: &Path) -> Result<()> {
+    assert_safe_direct_delete_under(path, allowed_base)?;
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
@@ -92,8 +120,8 @@ fn remove_dir_tree_ignoring_missing(path: &Path) -> Result<bool> {
     }
 }
 
-fn remove_validated_child(child: &Path) -> Result<u64> {
-    assert_safe_direct_delete(child)?;
+fn remove_validated_child(child: &Path, parent_dir: &Path) -> Result<u64> {
+    assert_safe_direct_delete_under(child, parent_dir)?;
     let child_meta = match fs::symlink_metadata(child) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
@@ -132,7 +160,7 @@ pub fn safe_remove_dir_contents_filtered(
         if keep_name(&entry.file_name()) {
             continue;
         }
-        freed = freed.saturating_add(remove_validated_child(&entry.path())?);
+        freed = freed.saturating_add(remove_validated_child(&entry.path(), dir)?);
     }
 
     Ok(freed)

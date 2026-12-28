@@ -4,7 +4,7 @@ use crate::core::command::CommandSpec;
 use crate::core::error::Result;
 use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
 use crate::core::session::{ModuleCleanSession, PendingAction};
-use crate::core::types::{CleanContext, CleanReport, CleanerModule, ScanContext, ScanItem};
+use crate::core::types::{CleanContext, CleanReport, ScanContext, ScanItem};
 
 type SelectedGen = (u64, ScanItem);
 
@@ -13,8 +13,7 @@ pub(super) fn clean_generations(
     ctx: &CleanContext,
     dry_run: bool,
 ) -> Result<CleanReport> {
-    let report = module.scan(&ctx.scan)?;
-    let mut session = ModuleCleanSession::new(module, ctx, dry_run);
+    let (report, mut session) = ModuleCleanSession::start(module, ctx, dry_run)?;
 
     if !report.available {
         return Ok(session.finish());
@@ -200,13 +199,7 @@ fn submit_system_generations(
         })
         .collect();
 
-    session.submit_privileged(
-        "generations:system:batch",
-        task_desc,
-        cmds,
-        pending,
-        Some(queue_log),
-    );
+    session.submit_privileged(task_desc, cmds, pending, Some(queue_log));
 }
 
 fn build_system_commands(ctx: &ScanContext, gen_numbers: &[u64]) -> Vec<CommandSpec> {

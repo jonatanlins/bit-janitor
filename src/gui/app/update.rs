@@ -2,7 +2,7 @@ use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::core::selection::CleanupSelection;
-use crate::core::types::CleanReport;
+use crate::core::types::{CleanReport, ItemSelection};
 use crate::gui::state::{App, AppPhase, CleanSummary, LogCategory, Message, ScanTaskResult};
 use iced::Task;
 use iced::event::Event;
@@ -79,10 +79,8 @@ impl App {
         Task::none()
     }
 
-    fn handle_start_scan(&mut self) -> Task<Message> {
-        if self.is_busy() {
-            return Task::none();
-        }
+    fn begin_scan(&mut self, log_message: String) -> Task<Message> {
+        self.cancel_active_scan();
         self.phase = AppPhase::Scanning;
         self.last_frame = None;
         self.last_error = None;
@@ -93,21 +91,29 @@ impl App {
             "modules"
         };
         self.status_message = format!("Scanning {module_count} active {mod_noun}...");
+        self.push_log(LogCategory::Scan, false, log_message);
+        let cancel = CancelToken::new();
+        self.active_scan_cancel = Some(cancel.clone());
+        self.spawn_scan_task(cancel)
+    }
+
+    fn scan_log_message(&self) -> String {
         let age_note = match self.older_than_days {
             Some(d) => format!(", min age {d}d"),
             None => String::new(),
         };
-        self.push_log(
-            LogCategory::Scan,
-            false,
-            format!(
-                "[scan] Starting smart scan (keep newest {}{age_note})...",
-                self.keep_generations
-            ),
-        );
-        let cancel = CancelToken::new();
-        self.active_scan_cancel = Some(cancel.clone());
-        self.spawn_scan_task(cancel)
+        format!(
+            "[scan] Starting smart scan (keep newest {}{age_note})...",
+            self.keep_generations
+        )
+    }
+
+    fn handle_start_scan(&mut self) -> Task<Message> {
+        if self.is_busy() {
+            return Task::none();
+        }
+        let log_msg = self.scan_log_message();
+        self.begin_scan(log_msg)
     }
 
     fn handle_scan_finished(&mut self, id: u64, result: ScanTaskResult) -> Task<Message> {
@@ -122,7 +128,10 @@ impl App {
             ScanTaskResult::Completed(outcome) => {
                 self.disk_usage = outcome.disk_usage;
                 self.volume_info = outcome.volume_info;
-                self.selection = CleanupSelection::from_reports(outcome.reports);
+                self.selection = CleanupSelection::from_reports_with_selection(
+                    outcome.reports,
+                    &ItemSelection::default(),
+                );
                 let summary = self.selection.summary();
                 self.status_message = format!(
                     "Scan complete: ~{} detected, ~{} selected across {} item(s).",
@@ -155,25 +164,27 @@ impl App {
     }
 
     fn handle_adjust_keep(&mut self, delta: isize) -> Task<Message> {
-        if self.is_busy() {
+        if self.phase == AppPhase::Cleaning {
             return Task::none();
         }
         let updated = (self.keep_generations as isize + delta)
             .clamp(MIN_KEEP_GENERATIONS, MAX_KEEP_GENERATIONS) as usize;
         if updated != self.keep_generations {
             self.keep_generations = updated;
-            return Task::done(Message::StartScan);
+            let log_msg = self.scan_log_message();
+            return self.begin_scan(log_msg);
         }
         Task::none()
     }
 
     fn handle_adjust_age(&mut self, days: Option<u64>) -> Task<Message> {
-        if self.is_busy() {
+        if self.phase == AppPhase::Cleaning {
             return Task::none();
         }
         if self.older_than_days != days {
             self.older_than_days = days;
-            return Task::done(Message::StartScan);
+            let log_msg = self.scan_log_message();
+            return self.begin_scan(log_msg);
         }
         Task::none()
     }
@@ -186,12 +197,11 @@ impl App {
     }
 
     fn handle_confirm_clean(&mut self) -> Task<Message> {
+        self.show_confirm_modal = false;
         let summary = self.selection.summary();
         if self.is_busy() || summary.selected_item_count == 0 {
-            self.show_confirm_modal = false;
             return Task::none();
         }
-        self.show_confirm_modal = false;
         self.scan_id = self.scan_id.wrapping_add(1);
         self.phase = AppPhase::Cleaning;
         self.last_frame = None;
@@ -236,10 +246,7 @@ impl App {
                 self.push_log(log_cat, false, format!("[clean] {}", self.status_message));
 
                 // Refresh scan results and disk usage after clean
-                self.phase = AppPhase::Scanning;
-                let cancel = CancelToken::new();
-                self.active_scan_cancel = Some(cancel.clone());
-                self.spawn_scan_task(cancel)
+                self.begin_scan("[scan] Refreshing scan after cleanup...".to_string())
             }
             Err(err) => {
                 self.last_error = Some(format!("Clean failed: {err}"));

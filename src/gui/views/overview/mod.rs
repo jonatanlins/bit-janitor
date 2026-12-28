@@ -1,8 +1,6 @@
 mod card;
 mod hero;
 
-pub use super::components::{category_badge, privilege_badge, risk_badge};
-
 use super::components::top_bar;
 use crate::gui::state::{App, AppPhase, Message};
 use crate::gui::theme;

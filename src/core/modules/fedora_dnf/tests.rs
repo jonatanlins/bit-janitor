@@ -143,7 +143,8 @@ fn silverblue_protects_booted_pinned_staged_deployments_and_allows_unpinned_roll
         &["status", "--json"],
         Ok(CommandOutput::ok(status_protected_only)),
     ));
-    let ctx_prot = ScanContext::for_home(runner_protected, home.clone());
+    let mut ctx_prot = ScanContext::for_home(runner_protected, home.clone());
+    ctx_prot.capabilities.is_ostree = true;
     let scan_prot = FedoraDnfModule::new().scan(&ctx_prot).expect("scan");
     assert!(
         scan_prot
@@ -169,7 +170,8 @@ fn silverblue_protects_booted_pinned_staged_deployments_and_allows_unpinned_roll
         &["status", "--json"],
         Ok(CommandOutput::ok(status_with_rollback)),
     ));
-    let ctx_rb = ScanContext::for_home(runner_rb.clone(), home);
+    let mut ctx_rb = ScanContext::for_home(runner_rb.clone(), home);
+    ctx_rb.capabilities.is_ostree = true;
     let module = FedoraDnfModule::new();
     let scan_rb = module.scan(&ctx_rb).expect("scan");
     let rb_item = scan_rb
@@ -229,5 +231,40 @@ libstdc++\t8192
             ("plain-pkg".to_string(), 0),
             ("libstdc++".to_string(), 8192),
         ]
+    );
+}
+
+#[test]
+fn does_not_offer_ostree_cleanup_on_non_ostree_host_with_binary_present() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("dnf5")
+            .with_available("rpm-ostree")
+            .on_command(
+                "rpm-ostree",
+                &["status", "--json"],
+                Ok(CommandOutput::ok(
+                    r#"{"deployments":[{"booted":true,"version":"41.1"},{"booted":false,"version":"41.0"}]}"#,
+                )),
+            ),
+    );
+    let mut ctx = ScanContext::for_home(runner.clone(), dir.path().join("home"));
+    ctx.paths.ostree_booted_path = dir.path().join("missing-ostree-booted");
+    ctx.capabilities.is_ostree = false;
+
+    let scan = FedoraDnfModule::new().scan(&ctx).expect("scan");
+    assert!(scan.available);
+    assert!(
+        !scan
+            .items
+            .iter()
+            .any(|i| i.id.starts_with("fedora_dnf:ostree_"))
+    );
+    assert!(
+        !runner
+            .recorded_commands()
+            .iter()
+            .any(|(p, _)| p == "rpm-ostree")
     );
 }

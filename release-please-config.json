@@ -9,10 +9,6 @@
       "extra-files": [
         {
           "type": "generic",
-          "path": "flake.nix"
-        },
-        {
-          "type": "generic",
           "path": "packaging/homebrew/Casks/bit-janitor.rb"
         },
         {

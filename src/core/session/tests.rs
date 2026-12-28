@@ -64,7 +64,6 @@ fn standalone_session_reconciles_partial_failures_without_rewriting_genuine_skip
     let mut session = ModuleCleanSession::new(&DummyModule("dummy"), &clean_ctx, false);
     session.record_skipped("dummy:skipped", "genuinely skipped", false, None);
     session.submit_privileged(
-        "dummy:t0",
         "task 0",
         vec![CommandSpec::new("cmd0", ["--ok"], true)],
         vec![PendingAction {
@@ -76,7 +75,6 @@ fn standalone_session_reconciles_partial_failures_without_rewriting_genuine_skip
         None,
     );
     session.submit_privileged(
-        "dummy:t1",
         "task 1",
         vec![CommandSpec::new("cmd1", ["--fail"], true)],
         vec![PendingAction {
@@ -121,7 +119,6 @@ fn shared_batch_deduplicates_nix_gc_and_preserves_skipped_on_escalation_error() 
     let mut s1 = ModuleCleanSession::new(&DummyModule("mod1"), &clean_ctx, false);
     s1.record_skipped("mod1:keep_skipped", "skipped", false, None);
     s1.submit_privileged(
-        "mod1:gc",
         "gc1",
         vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
         vec![PendingAction {
@@ -134,7 +131,6 @@ fn shared_batch_deduplicates_nix_gc_and_preserves_skipped_on_escalation_error() 
     );
     let mut s2 = ModuleCleanSession::new(&DummyModule("mod2"), &clean_ctx, false);
     s2.submit_privileged(
-        "mod2:gc",
         "gc2",
         vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
         vec![PendingAction {
@@ -189,7 +185,6 @@ fn deduplicated_nix_gc_propagates_failure_instead_of_falsely_reporting_cleaned()
 
     let mut s1 = ModuleCleanSession::new(&DummyModule("mod1"), &clean_ctx, false);
     s1.submit_privileged(
-        "mod1:gc",
         "gc1",
         vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
         vec![PendingAction {
@@ -202,7 +197,6 @@ fn deduplicated_nix_gc_propagates_failure_instead_of_falsely_reporting_cleaned()
     );
     let mut s2 = ModuleCleanSession::new(&DummyModule("mod2"), &clean_ctx, false);
     s2.submit_privileged(
-        "mod2:gc",
         "gc2",
         vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
         vec![PendingAction {

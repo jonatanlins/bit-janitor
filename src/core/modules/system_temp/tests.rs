@@ -1,5 +1,7 @@
 use super::*;
+use crate::core::command::{CommandOutput, MockCommandRunner};
 use std::fs;
+use std::sync::Arc;
 
 #[test]
 fn parses_journal_disk_usage_line() {
@@ -142,4 +144,51 @@ fn skips_tmp_dir_with_recent_nested_file_or_socket_and_handles_extreme_tmp_days(
     ctx.policy.tmp_min_age_days = u64::MAX;
     let overflow_scan = SystemTempModule::new().scan(&ctx).expect("overflow scan");
     assert!(overflow_scan.items.is_empty());
+}
+
+#[test]
+fn invalid_journal_vacuum_size_warns_and_does_not_fall_back_or_pass_raw_arg() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("journalctl")
+            .on_command(
+                "journalctl",
+                &["--disk-usage"],
+                Ok(CommandOutput::ok(
+                    "Archived and active journals take up 500.0M in the file system.\n",
+                )),
+            ),
+    );
+    let mut ctx = ScanContext::for_home(runner.clone(), home);
+    ctx.policy.journal_vacuum_size = "--bad-flag".to_string();
+
+    let module = SystemTempModule::new();
+    let scan = module.scan(&ctx).expect("scan");
+    assert!(!scan.items.iter().any(|i| i.id == "system_temp:journal"));
+    assert!(
+        scan.warnings
+            .iter()
+            .any(|w| w.contains("invalid journal_vacuum_size"))
+    );
+
+    // If a cached journal item is supplied with invalid policy size, clean fails loudly without invoking journalctl.
+    let cached = ScanReport::for_module(
+        &module,
+        true,
+        None,
+        vec![
+            ScanItem::new("system_temp:journal", "Journal", "Journal", 1024)
+                .with_estimated(true)
+                .with_requires_root(true),
+        ],
+        Vec::new(),
+    );
+    let clean_ctx = CleanContext::new(ctx).with_cached_scans(vec![cached]);
+    let report = module.clean(&clean_ctx, false).expect("clean");
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("invalid journal_vacuum_size"));
+    assert!(runner.recorded_privileged_batches().is_empty());
 }

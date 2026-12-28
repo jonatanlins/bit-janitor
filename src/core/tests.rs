@@ -1,6 +1,7 @@
 use super::*;
-use crate::core::command::{CommandOutput, MockCommandRunner, PrivilegedTaskOutcome};
+use crate::core::command::{CommandOutput, MockCommandRunner};
 use crate::core::platform::LinuxDistro;
+use crate::core::privilege::PrivilegedTaskOutcome;
 use crate::core::types::ActionStatus;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -325,7 +326,6 @@ fn scan_all_and_clean_all_isolate_single_module_errors_and_preserve_queued_batch
         fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
             let mut session = ModuleCleanSession::new(self, ctx, dry_run);
             session.submit_privileged(
-                "healthy:task",
                 "healthy task",
                 vec![CommandSpec::new("echo", ["ok"], true)],
                 vec![PendingAction {

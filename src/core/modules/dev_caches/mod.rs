@@ -4,9 +4,7 @@ mod tests;
 
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
-use crate::core::safety::{
-    measure_path_bytes, measure_path_bytes_cancellable, safe_remove_user_dir_contents,
-};
+use crate::core::safety::{measure_path_bytes_cancellable, safe_remove_user_dir_contents};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -57,7 +55,7 @@ impl DevCachesModule {
         target: &TargetClean<'_>,
         cmd: (&str, &[&str]),
         session: &mut ModuleCleanSession,
-    ) {
+    ) -> Result<()> {
         let (prog, args) = cmd;
         let item = target.item;
         let spec = CommandSpec::new(prog, args.iter().copied(), false);
@@ -72,21 +70,22 @@ impl DevCachesModule {
                 Some(cmd_display.clone()),
                 format!("[dry-run] Would execute: {cmd_display}"),
             );
-            return;
+            return Ok(());
         }
 
         match ctx.scan.runner.run(prog, args) {
             Ok(out) => {
-                let remaining: u64 = target
-                    .dirs
-                    .iter()
-                    .fold(0u64, |acc, d| acc.saturating_add(measure_path_bytes(d)));
+                let mut remaining = 0u64;
+                for d in target.dirs {
+                    remaining = remaining
+                        .saturating_add(measure_path_bytes_cancellable(d, &ctx.scan.cancel)?);
+                }
                 let freed = item.size_bytes.saturating_sub(remaining);
                 session.record_cleaned(
                     item.id.clone(),
                     item.title.clone(),
                     freed,
-                    false,
+                    true,
                     Some(cmd_display.clone()),
                     format!("Executed: {cmd_display}"),
                 );
@@ -94,16 +93,20 @@ impl DevCachesModule {
                     session.log(out.stdout.trim().to_string());
                 }
             }
+            Err(crate::core::error::CleanerError::Cancelled) => {
+                return Err(crate::core::error::CleanerError::Cancelled);
+            }
             Err(err) => {
                 session.record_failed(
                     item.id.clone(),
                     item.title.clone(),
-                    false,
+                    true,
                     Some(cmd_display),
                     err.to_string(),
                 );
             }
         }
+        Ok(())
     }
 
     fn clean_via_dir_removal(
@@ -180,6 +183,10 @@ impl CleanerModule for DevCachesModule {
         Self::platform_description(HostPlatform::current())
     }
 
+    fn description_for(&self, platform: HostPlatform) -> &'static str {
+        Self::platform_description(platform)
+    }
+
     fn category(&self) -> ModuleCategory {
         ModuleCategory::Developer
     }
@@ -197,7 +204,7 @@ impl CleanerModule for DevCachesModule {
         let mut warnings = Vec::new();
 
         for target in CACHE_TARGETS {
-            ctx.check_cancelled()?;
+            ctx.cancel.check()?;
             let dirs = resolve_target_dirs(ctx, target, &mut warnings);
             if dirs.is_empty() {
                 continue;
@@ -211,28 +218,29 @@ impl CleanerModule for DevCachesModule {
                 continue;
             }
 
-            items.push(ScanItem {
-                id: format!("dev_caches:{}", target.id_suffix),
-                title: target.title.to_string(),
-                description: target.description.to_string(),
-                path: dirs.first().cloned(),
-                size_bytes: total_size,
-                size_estimated: false,
-                risk_level: RiskLevel::Safe,
-                selected_by_default: true,
-                opt_in: None,
-                requires_root: false,
-            });
+            items.push(
+                ScanItem::new(
+                    format!("dev_caches:{}", target.id_suffix),
+                    target.title,
+                    target.description,
+                    total_size,
+                )
+                .with_optional_path(dirs.first().cloned()),
+            );
         }
 
-        let mut report = ScanReport::for_module(self, true, None, items, warnings);
-        report.module_description = Self::platform_description(ctx.platform).to_string();
-        Ok(report)
+        Ok(ScanReport::for_module_on(
+            self,
+            ctx.platform,
+            true,
+            None,
+            items,
+            warnings,
+        ))
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         for item in &scan_report.items {
             if !ctx.is_selected(item) {
@@ -245,17 +253,18 @@ impl CleanerModule for DevCachesModule {
                 continue;
             };
 
-            // TODO(audit): `resolve_warnings` collected during `clean()` are silently discarded
-            // instead of logged to `session`.
             let mut resolve_warnings = Vec::new();
             let dirs = resolve_target_dirs(&ctx.scan, target, &mut resolve_warnings);
+            for w in resolve_warnings {
+                session.log(w);
+            }
             if dirs.is_empty() {
                 continue;
             }
 
             let clean_target = TargetClean { item, dirs: &dirs };
             if let Some(cmd) = Self::resolve_native_cmd(&ctx.scan, target) {
-                Self::clean_via_native_cmd(ctx, &clean_target, cmd, &mut session);
+                Self::clean_via_native_cmd(ctx, &clean_target, cmd, &mut session)?;
             } else {
                 Self::clean_via_dir_removal(ctx, &clean_target, &mut session);
             }

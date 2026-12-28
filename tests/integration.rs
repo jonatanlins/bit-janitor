@@ -1251,7 +1251,8 @@ fn fedora_workstation_and_silverblue_end_to_end_cleanup() {
     sb_caps.is_ostree = true;
     sb_caps.has_rpm_ostree = true;
     let sb_engine = Engine::for_capabilities(&sb_caps);
-    let sb_ctx = ScanContext::for_home(sb_runner.clone(), sb_home);
+    let mut sb_ctx = ScanContext::for_home(sb_runner.clone(), sb_home);
+    sb_ctx.capabilities = sb_caps;
     let sb_live = sb_engine
         .clean_all(&CleanContext::new(sb_ctx), None, false)
         .expect("silverblue clean");

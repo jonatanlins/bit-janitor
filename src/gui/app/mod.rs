@@ -12,7 +12,7 @@ use crate::gui::theme;
 use crate::gui::views;
 use iced::event;
 use iced::widget::{container, row, stack};
-use iced::{Element, Fill, Subscription, Task, Theme, window};
+use iced::{Element, Fill, Subscription, Task, window};
 use std::sync::Arc;
 
 pub use crate::gui::state::{
@@ -88,14 +88,6 @@ impl App {
         (state, Task::done(Message::StartScan))
     }
 
-    pub fn title(&self) -> String {
-        "BitJanitor".to_string()
-    }
-
-    pub fn theme(&self) -> Theme {
-        Theme::Dark
-    }
-
     pub fn subscription(&self) -> Subscription<Message> {
         let events = event::listen().map(Message::Event);
         let close = window::close_requests().map(Message::CloseRequested);
@@ -135,7 +127,7 @@ impl App {
         if self.show_close_during_clean_modal {
             modal_overlay(
                 base,
-                views::modal::close_during_clean_view(self),
+                views::modal::close_during_clean_view(),
                 Message::DismissCloseModal,
             )
         } else if self.show_confirm_modal {

@@ -126,7 +126,7 @@ Download the matching archive from [GitHub Releases](https://github.com/jonatanl
 
 ### Build from source
 
-Install Rust 1.85+ and Xcode Command Line Tools (`xcode-select --install`):
+Install Rust 1.90+ (headless CLI builds with `--no-default-features` require 1.85+) and Xcode Command Line Tools (`xcode-select --install`):
 
 ```sh
 cargo build --release --locked
@@ -134,7 +134,7 @@ cargo build --release --locked
 cargo build --release --locked --no-default-features
 ```
 
-To assemble `BitJanitor.app` locally, install `librsvg` (`brew install librsvg`) and use [`packaging/macos/make-icns.sh`](../packaging/macos/make-icns.sh) with [`packaging/macos/Info.plist`](../packaging/macos/Info.plist).
+To assemble `BitJanitor.app` locally, install `librsvg` (`brew install librsvg`) and use [`packaging/macos/package-app.sh`](../packaging/macos/package-app.sh) (which invokes [`packaging/macos/make-icns.sh`](../packaging/macos/make-icns.sh) with [`packaging/macos/Info.plist`](../packaging/macos/Info.plist)).
 
 ## Linux (non-NixOS)
 
@@ -176,7 +176,7 @@ rpmbuild -ba --without gui packaging/rpm/bit-janitor.spec  # Headless CLI
 
 ### Build from source
 
-Install Rust 1.85+ and, for GUI builds, Wayland/X11/OpenGL/Vulkan development headers:
+Install Rust 1.90+ (headless CLI builds with `--no-default-features` require 1.85+) and, for GUI builds, Wayland/X11/OpenGL/Vulkan development headers:
 
 - **Fedora:** `sudo dnf install cargo rust pkgconf-pkg-config wayland-devel libxkbcommon-devel libX11-devel libXcursor-devel libXrandr-devel libXi-devel libxcb-devel mesa-libGL-devel vulkan-loader-devel fontconfig-devel freetype-devel expat-devel`
 - **openSUSE Tumbleweed:** `sudo zypper install cargo rust pkg-config wayland-devel libxkbcommon-devel libX11-devel libXcursor-devel libXrandr-devel libXi-devel libxcb-devel Mesa-libGL-devel vulkan-devel fontconfig-devel freetype2-devel libexpat-devel`

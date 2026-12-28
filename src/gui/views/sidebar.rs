@@ -154,7 +154,7 @@ fn volume_card(app: &App) -> Element<'_, Message> {
     container(volume_col)
         .padding(12)
         .width(Fill)
-        .style(theme::volume_card_style)
+        .style(theme::card_style)
         .into()
 }
 

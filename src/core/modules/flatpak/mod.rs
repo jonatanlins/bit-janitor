@@ -2,7 +2,7 @@ mod parse;
 #[cfg(test)]
 mod tests;
 
-use crate::core::command::{CommandSpec, HostPlatform};
+use crate::core::command::{CommandOutput, CommandSpec, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostCapabilities;
 use crate::core::session::ModuleCleanSession;
@@ -39,6 +39,8 @@ impl FlatpakModule {
         scope: FlatpakScope,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<(String, String)>> {
+        // Flatpak provides no `--dry-run` flag for `--unused`; running with `LC_ALL=C` and
+        // `Stdio::null()` lists candidates before exiting at the interactive confirmation prompt.
         let out = match ctx
             .runner
             .run_allow_nonzero("flatpak", &["uninstall", scope.flag(), "--unused"])
@@ -54,11 +56,11 @@ impl FlatpakModule {
             }
         };
 
-        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        let combined = out.combined();
         let unused_refs = Self::parse_flatpak_unused_output(&combined);
         if unused_refs.is_empty() && !out.success() && !parse::is_prompt_or_empty_output(&combined)
         {
-            let snippet = combined.lines().next().unwrap_or("").trim();
+            let snippet = CommandOutput::first_line(&combined);
             warnings.push(format!(
                 "Flatpak ({}) check returned status {}: {}",
                 scope.label(),
@@ -113,7 +115,7 @@ impl FlatpakModule {
         items: &mut Vec<ScanItem>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
-        ctx.check_cancelled()?;
+        ctx.cancel.check()?;
         let unused_refs = Self::query_unused_refs(ctx, scope, warnings)?;
         if unused_refs.is_empty() {
             return Ok(());
@@ -122,22 +124,20 @@ impl FlatpakModule {
         let size_map = Self::query_runtime_sizes(ctx, scope, warnings)?;
         let total_bytes = parse::sum_unused_runtime_bytes(&unused_refs, &size_map);
 
-        items.push(ScanItem {
-            id: scope.item_id().to_string(),
-            title: format!(
-                "Unused Flatpak {} runtimes ({})",
-                scope.label(),
-                unused_refs.len()
-            ),
-            description: parse::format_ref_sample(&unused_refs),
-            path: None,
-            size_bytes: total_bytes,
-            size_estimated: true,
-            risk_level: RiskLevel::Safe,
-            selected_by_default: true,
-            opt_in: None,
-            requires_root: scope.requires_root(),
-        });
+        items.push(
+            ScanItem::new(
+                scope.item_id(),
+                format!(
+                    "Unused Flatpak {} runtimes ({})",
+                    scope.label(),
+                    unused_refs.len()
+                ),
+                parse::format_ref_sample(&unused_refs),
+                total_bytes,
+            )
+            .with_estimated(true)
+            .with_requires_root(scope.requires_root()),
+        );
         Ok(())
     }
 
@@ -249,15 +249,14 @@ impl CleanerModule for FlatpakModule {
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let scan_report = self.scan(&ctx.scan)?;
-        let mut session = ModuleCleanSession::new(self, ctx, dry_run);
+        let (scan_report, mut session) = ModuleCleanSession::start(self, ctx, dry_run)?;
 
         if !scan_report.available {
             return Ok(session.finish());
         }
 
         for item in &scan_report.items {
-            ctx.scan.check_cancelled()?;
+            ctx.scan.cancel.check()?;
             if !ctx.is_selected(item) {
                 continue;
             }

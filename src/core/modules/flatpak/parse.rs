@@ -96,29 +96,22 @@ pub(super) fn parse_flatpak_runtime_sizes(output: &str) -> HashMap<(String, Stri
 }
 
 fn parse_runtime_size_line(line: &str) -> Option<(String, String, u64)> {
-    if line.contains('\t') {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 3 {
+    let (app_id, branch, size_str) = if line.contains('\t') {
+        let mut cols = line.split('\t').map(str::trim);
+        (cols.next()?, cols.next()?, cols.next()?.to_string())
+    } else {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
             return None;
         }
-        let app_id = cols[0].trim();
-        let branch = cols[1].trim();
-        let size_str = cols[2].trim();
-        if app_id.eq_ignore_ascii_case("application") && size_str.eq_ignore_ascii_case("size") {
-            return None;
-        }
-        let bytes = parse_human_size(size_str)?;
-        return Some((app_id.to_string(), branch.to_string(), bytes));
-    }
-
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 3 {
+        // `size` may be `"642.5 MB"` (two tokens) or `"642.5MB"` (one token)
+        (parts[0], parts[1], parts[2..].join(" "))
+    };
+    if app_id.eq_ignore_ascii_case("application") && size_str.eq_ignore_ascii_case("size") {
         return None;
     }
-    // `size` may be `"642.5 MB"` (two tokens) or `"642.5MB"` (one token)
-    let joined_size = parts[2..].join(" ");
-    let bytes = parse_human_size(&joined_size)?;
-    Some((parts[0].to_string(), parts[1].to_string(), bytes))
+    let bytes = parse_human_size(&size_str)?;
+    Some((app_id.to_string(), branch.to_string(), bytes))
 }
 
 pub(super) fn format_ref_sample(refs: &[(String, String)]) -> String {
@@ -156,9 +149,10 @@ pub(super) fn sum_unused_runtime_bytes(
 }
 
 pub(super) fn is_prompt_or_empty_output(combined: &str) -> bool {
+    let lower = combined.to_ascii_lowercase();
     combined.contains("Nothing unused to uninstall")
         || combined.contains("Proceed with")
-        || combined.contains("[y/n]")
-        || combined.contains("[Y/n]")
+        || lower.contains("[y/n]")
+        || lower.contains("aborted")
         || combined.trim().is_empty()
 }

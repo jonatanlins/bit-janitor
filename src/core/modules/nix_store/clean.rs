@@ -3,9 +3,9 @@ use super::gc_roots::parse_nix_freed_bytes;
 use crate::core::command::CommandSpec;
 use crate::core::error::{CleanerError, Result};
 use crate::core::modules::nix_common::{append_daemon_hint_if_needed, resolve_nix_bin};
-use crate::core::safety::safe_remove_file;
+use crate::core::safety::safe_remove_file_under;
 use crate::core::session::ModuleCleanSession;
-use crate::core::types::{CleanContext, CleanReport, CleanerModule, ScanItem};
+use crate::core::types::{CleanContext, CleanReport, ScanItem};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -21,8 +21,7 @@ pub(super) fn clean_nix_store(
     ctx: &CleanContext,
     dry_run: bool,
 ) -> Result<CleanReport> {
-    let report = module.scan(&ctx.scan)?;
-    let mut session = ModuleCleanSession::new(module, ctx, dry_run);
+    let (report, mut session) = ModuleCleanSession::start(module, ctx, dry_run)?;
 
     if !report.available {
         return Ok(session.finish());
@@ -35,7 +34,12 @@ pub(super) fn clean_nix_store(
     let gc_will_run_live = !dry_run && selected.gc_item.is_some();
 
     for item in &selected.gc_root_items {
-        clean_gc_root_item(item, gc_will_run_live, &mut session);
+        clean_gc_root_item(
+            item,
+            &ctx.scan.paths.home_dir,
+            gc_will_run_live,
+            &mut session,
+        );
     }
 
     if let Some(gc_item) = selected.gc_item {
@@ -97,7 +101,12 @@ fn partition_selected_items(ctx: &CleanContext, items: &[ScanItem]) -> SelectedN
     selected
 }
 
-fn clean_gc_root_item(item: &ScanItem, gc_will_run_live: bool, session: &mut ModuleCleanSession) {
+fn clean_gc_root_item(
+    item: &ScanItem,
+    home_dir: &Path,
+    gc_will_run_live: bool,
+    session: &mut ModuleCleanSession,
+) {
     let Some(link_path) = &item.path else {
         return;
     };
@@ -121,17 +130,18 @@ fn clean_gc_root_item(item: &ScanItem, gc_will_run_live: bool, session: &mut Mod
         return;
     }
 
-    remove_gc_root_live(link_path, item, gc_will_run_live, session);
+    remove_gc_root_live(link_path, home_dir, item, gc_will_run_live, session);
 }
 
 fn remove_gc_root_live(
     link_path: &Path,
+    home_dir: &Path,
     item: &ScanItem,
     gc_will_run_live: bool,
     session: &mut ModuleCleanSession,
 ) {
     let rm_cmd = format!("rm {}", link_path.display());
-    match safe_remove_file(link_path) {
+    match safe_remove_file_under(link_path, home_dir) {
         Ok(()) => {
             let reported_bytes = if gc_will_run_live { 0 } else { item.size_bytes };
             session.record_cleaned(
@@ -243,7 +253,7 @@ fn run_nix_command_item(
     let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
     match ctx.scan.runner.run(&spec.program, &arg_refs) {
         Ok(out) => {
-            let combined = format!("{}\n{}", out.stdout, out.stderr);
+            let combined = out.combined();
             let freed = parse_nix_freed_bytes(&combined);
             session.record_cleaned(
                 item.id,

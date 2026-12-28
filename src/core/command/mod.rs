@@ -6,10 +6,9 @@ mod system;
 mod tests;
 
 use crate::core::error::{CleanerError, Result};
+use crate::core::privilege::PrivilegedTaskOutcome;
 use crate::core::privilege::shell_quote;
-pub use crate::core::privilege::{
-    EffectiveEscalator, PkexecStatus, PrivilegeEscalator, PrivilegedTaskOutcome,
-};
+pub use crate::core::privilege::{EffectiveEscalator, PkexecStatus, PrivilegeEscalator};
 use crate::core::types::PrivilegedTask;
 pub use mock::MockCommandRunner;
 use serde::{Deserialize, Serialize};
@@ -70,6 +69,16 @@ impl CommandOutput {
     pub fn success(&self) -> bool {
         self.status_code == 0
     }
+
+    /// Combines `stdout` and `stderr` with a newline separator.
+    pub fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+
+    /// Returns the first trimmed line of `text`, or an empty string if none.
+    pub fn first_line(text: &str) -> &str {
+        text.lines().next().unwrap_or("").trim()
+    }
 }
 
 /// Host operating system category used to select platform conventions across core, CLI, and GUI.
@@ -125,7 +134,7 @@ pub trait CommandRunner: Send + Sync {
         if cfg!(target_os = "macos") {
             "osascript"
         } else {
-            "pkexec"
+            "Polkit"
         }
     }
 }
