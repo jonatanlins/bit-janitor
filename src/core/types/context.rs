@@ -120,7 +120,7 @@ pub struct CleanContext {
     /// Selection mode governing which scanned items are cleaned.
     pub selection: ItemSelection,
     /// Optional cached scan reports reused by modules to avoid re-scanning during clean.
-    pub(crate) cached_scans: Option<Arc<HashMap<String, ScanReport>>>,
+    pub(crate) cached_scans: Option<Arc<HashMap<String, Arc<ScanReport>>>>,
     /// Optional shared batch used by `Engine::clean_all` to execute privileged tasks in one prompt.
     pub(crate) shared_batch: Option<SharedPrivilegedBatch>,
 }
@@ -137,32 +137,31 @@ impl CleanContext {
     }
 
     /// Attaches a crate-internal [`SharedPrivilegedBatch`] collector for `Engine::clean_all`.
-    pub(crate) fn with_shared_batch(&self, batch: SharedPrivilegedBatch) -> Self {
-        let mut cloned = self.clone();
-        cloned.shared_batch = Some(batch);
-        cloned
+    pub(crate) fn with_shared_batch(mut self, batch: SharedPrivilegedBatch) -> Self {
+        self.shared_batch = Some(batch);
+        self
     }
 
     /// Attaches prior [`ScanReport`]s so `clean()` can reuse them without re-scanning.
     pub fn with_cached_scans(mut self, reports: impl IntoIterator<Item = ScanReport>) -> Self {
-        let map: HashMap<String, ScanReport> = reports
+        let map: HashMap<String, Arc<ScanReport>> = reports
             .into_iter()
-            .map(|r| (r.module_id.clone(), r))
+            .map(|r| (r.module_id.clone(), Arc::new(r)))
             .collect();
         self.cached_scans = Some(Arc::new(map));
         self
     }
 
     /// Returns a cached [`ScanReport`] for `module` when present, otherwise runs `module.scan`.
-    pub fn scan_or_reuse(&self, module: &dyn CleanerModule) -> Result<ScanReport> {
+    pub fn scan_or_reuse(&self, module: &dyn CleanerModule) -> Result<Arc<ScanReport>> {
         if let Some(report) = self
             .cached_scans
             .as_ref()
             .and_then(|map| map.get(module.id()))
         {
-            return Ok(report.clone());
+            return Ok(Arc::clone(report));
         }
-        module.scan(&self.scan)
+        module.scan(&self.scan).map(Arc::new)
     }
 
     /// Replaces the [`ItemSelection`] mode on this context.

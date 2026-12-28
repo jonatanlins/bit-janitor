@@ -14,6 +14,7 @@ use crate::core::types::{
 };
 use scan::{AUR_TARGETS, OrphanQueryOutcome};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Cleaner module for Arch Linux Pacman (`paccache`, opt-in orphans) and AUR helper caches (`yay`, `paru`).
 #[derive(Debug, Default)]
@@ -195,16 +196,13 @@ impl CleanerModule for ArchPacmanModule {
     }
 
     fn clean(&self, ctx: &CleanContext, dry_run: bool) -> Result<CleanReport> {
-        let (scan_report, scanned_orphans) = if ctx
-            .cached_scans
-            .as_ref()
-            .is_some_and(|m| m.contains_key(self.id()))
-        {
-            (ctx.scan_or_reuse(self)?, None)
-        } else {
-            let out = scan::scan_arch_pacman(self, &ctx.scan)?;
-            (out.report, out.orphans)
-        };
+        let (scan_report, scanned_orphans) =
+            if let Some(cached) = ctx.cached_scans.as_ref().and_then(|m| m.get(self.id())) {
+                (Arc::clone(cached), None)
+            } else {
+                let out = scan::scan_arch_pacman(self, &ctx.scan)?;
+                (Arc::new(out.report), out.orphans)
+            };
         let mut session = ModuleCleanSession::new(self, ctx, dry_run);
 
         if !scan_report.available {

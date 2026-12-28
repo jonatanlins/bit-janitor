@@ -179,7 +179,7 @@ impl Engine {
     ) -> Result<Vec<CleanReport>> {
         let selected = self.select_modules(filter_modules)?;
         let batch = SharedPrivilegedBatch::new();
-        let module_ctx = ctx.with_shared_batch(batch.clone());
+        let module_ctx = ctx.clone().with_shared_batch(batch.clone());
 
         let mut reports = Vec::with_capacity(selected.len());
         for module in selected {
