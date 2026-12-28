@@ -38,8 +38,9 @@ impl SharedPrivilegedBatch {
     }
 }
 
-struct PreparedEntry {
-    entry: QueuedPrivilegedEntry,
+struct PreparedMeta {
+    module_id: String,
+    action_indices: Vec<usize>,
     dedup_deps: Vec<usize>,
 }
 
@@ -55,8 +56,7 @@ pub(crate) fn execute_shared_privileged_batch(
         return;
     }
 
-    let prepared = deduplicate_nix_gc_entries(entries);
-    let tasks: Vec<PrivilegedTask> = prepared.iter().map(|p| p.entry.task.clone()).collect();
+    let (tasks, metas) = deduplicate_nix_gc_entries(entries);
     let opts = ReconcileOptions {
         backend: runner.privilege_backend_label(),
         success_verb: "Executed single privileged batch",
@@ -64,73 +64,76 @@ pub(crate) fn execute_shared_privileged_batch(
 
     match runner.run_privileged_tasks(&tasks) {
         Ok(outcomes) => {
-            reconcile_shared_outcomes(&prepared, &outcomes, reports, opts);
+            reconcile_shared_outcomes(&tasks, &metas, &outcomes, reports, opts);
         }
         Err(err) => {
-            fail_batch_reports(&prepared, reports, &err.to_string());
+            fail_batch_reports(&metas, reports, &err.to_string());
         }
     }
 }
 
 fn reconcile_shared_outcomes(
-    prepared: &[PreparedEntry],
+    tasks: &[PrivilegedTask],
+    metas: &[PreparedMeta],
     outcomes: &[PrivilegedTaskOutcome],
     reports: &mut [CleanReport],
     opts: ReconcileOptions<'_>,
 ) {
-    for (idx, item) in prepared.iter().enumerate() {
-        let Some(report) = reports
-            .iter_mut()
-            .find(|r| r.module_id == item.entry.module_id)
-        else {
+    for (idx, (task, meta)) in tasks.iter().zip(metas.iter()).enumerate() {
+        let Some(report) = reports.iter_mut().find(|r| r.module_id == meta.module_id) else {
             continue;
         };
-        let effective_outcome = resolve_effective_outcome(outcomes, idx, &item.dedup_deps);
+        let effective_outcome = resolve_effective_outcome(outcomes, idx, &meta.dedup_deps);
         let binding = TaskBinding {
-            task: &item.entry.task,
-            action_indices: &item.entry.action_indices,
+            task,
+            action_indices: &meta.action_indices,
         };
         reconcile_task_outcome(report, binding, effective_outcome.as_ref(), opts);
     }
 }
 
-fn fail_batch_reports(prepared: &[PreparedEntry], reports: &mut [CleanReport], error_msg: &str) {
-    for item in prepared {
-        let Some(report) = reports
-            .iter_mut()
-            .find(|r| r.module_id == item.entry.module_id)
-        else {
+fn fail_batch_reports(metas: &[PreparedMeta], reports: &mut [CleanReport], error_msg: &str) {
+    for meta in metas {
+        let Some(report) = reports.iter_mut().find(|r| r.module_id == meta.module_id) else {
             continue;
         };
-        mark_actions_failed(report, &item.entry.action_indices, error_msg);
+        mark_actions_failed(report, &meta.action_indices, error_msg);
     }
 }
 
 // Avoid running redundant identical `nix-collect-garbage` invocations inside one batch,
 // but only deduplicate against an earlier single-command GC task (so its outcome reflects
 // GC itself and it is guaranteed to run), propagating any failure to dependent tasks.
-fn deduplicate_nix_gc_entries(entries: Vec<QueuedPrivilegedEntry>) -> Vec<PreparedEntry> {
+fn deduplicate_nix_gc_entries(
+    entries: Vec<QueuedPrivilegedEntry>,
+) -> (Vec<PrivilegedTask>, Vec<PreparedMeta>) {
     let mut gc_sources = HashMap::<String, usize>::new();
-    entries
-        .into_iter()
-        .enumerate()
-        .map(|(entry_idx, mut entry)| {
-            let dedup_deps = deduplicate_entry_commands(entry_idx, &mut entry, &mut gc_sources);
-            PreparedEntry { entry, dedup_deps }
-        })
-        .collect()
+    let mut tasks = Vec::with_capacity(entries.len());
+    let mut metas = Vec::with_capacity(entries.len());
+
+    for (entry_idx, mut entry) in entries.into_iter().enumerate() {
+        let dedup_deps = deduplicate_task_commands(entry_idx, &mut entry.task, &mut gc_sources);
+        tasks.push(entry.task);
+        metas.push(PreparedMeta {
+            module_id: entry.module_id,
+            action_indices: entry.action_indices,
+            dedup_deps,
+        });
+    }
+
+    (tasks, metas)
 }
 
-fn deduplicate_entry_commands(
+fn deduplicate_task_commands(
     entry_idx: usize,
-    entry: &mut QueuedPrivilegedEntry,
+    task: &mut PrivilegedTask,
     gc_sources: &mut HashMap<String, usize>,
 ) -> Vec<usize> {
-    let is_single_cmd = entry.task.commands.len() == 1;
-    let mut retained = Vec::with_capacity(entry.task.commands.len());
+    let is_single_cmd = task.commands.len() == 1;
+    let mut retained = Vec::with_capacity(task.commands.len());
     let mut deps = Vec::new();
 
-    for (cmd_idx, cmd) in entry.task.commands.drain(..).enumerate() {
+    for (cmd_idx, cmd) in task.commands.drain(..).enumerate() {
         if is_nix_collect_garbage(&cmd) {
             let disp = cmd.display_command();
             if let Some(&source_idx) = gc_sources.get(&disp) {
@@ -146,7 +149,7 @@ fn deduplicate_entry_commands(
         retained.push(cmd);
     }
 
-    entry.task.commands = retained;
+    task.commands = retained;
     deps
 }
 

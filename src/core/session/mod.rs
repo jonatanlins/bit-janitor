@@ -287,7 +287,7 @@ impl ModuleCleanSession {
             execute_local_privileged_tasks(
                 self.runner.as_ref(),
                 &mut self.report,
-                &self.local_tasks,
+                self.local_tasks,
             );
         }
 
