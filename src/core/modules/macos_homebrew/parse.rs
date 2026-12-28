@@ -69,9 +69,9 @@ pub(super) fn parse_freed_line(line: &str) -> Option<u64> {
         let mut tokens = size_slice.split_whitespace();
         let first = tokens.next()?.trim_end_matches(['.', ',', ';']);
         let second = tokens.next().map(|s| s.trim_end_matches(['.', ',', ';']));
-        match second {
-            Some(unit) => parse_human_size(&format!("{first} {unit}")),
-            None => parse_human_size(first),
-        }
+        second.map_or_else(
+            || parse_human_size(first),
+            |unit| parse_human_size(&format!("{first} {unit}")),
+        )
     })
 }

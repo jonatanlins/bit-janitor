@@ -91,16 +91,12 @@ impl GenerationsModule {
             }
         };
 
-        let hm_gens = match discovery::resolve_hm_dir(ctx) {
-            Some(dir) => match Self::list_generations(&dir, "home-manager") {
-                Ok(gens) => gens,
-                Err(err) => {
-                    warnings.push(format!("Could not read Home Manager profiles: {err}"));
-                    Vec::new()
-                }
-            },
-            None => Vec::new(),
-        };
+        let hm_gens = discovery::resolve_hm_dir(ctx).map_or_else(Vec::new, |dir| {
+            Self::list_generations(&dir, "home-manager").unwrap_or_else(|err| {
+                warnings.push(format!("Could not read Home Manager profiles: {err}"));
+                Vec::new()
+            })
+        });
 
         (sys_gens, hm_gens)
     }

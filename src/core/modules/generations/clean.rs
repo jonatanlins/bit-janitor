@@ -70,7 +70,7 @@ fn clean_hm_generations(
     let nix_gc_bin = resolve_nix_bin_or_default(ctx, "nix-collect-garbage");
     let delete_args = build_delete_args(&hm_profile, &hm_nums);
 
-    let delete_cmd = CommandSpec::new(nix_env_bin.clone(), delete_args, false);
+    let delete_cmd = CommandSpec::new(nix_env_bin, delete_args, false);
     let gc_cmd = CommandSpec::new(nix_gc_bin, Vec::<String>::new(), false);
     let cmd_summary = format!(
         "{}; {}",

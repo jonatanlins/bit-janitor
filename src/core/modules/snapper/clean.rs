@@ -25,7 +25,7 @@ pub(super) fn clean_snapper(
 
     let per_config = collect_config_deletions(ctx, &scan_report.items, &mut session)?;
     for (config, batch) in per_config {
-        submit_config_batch(config, batch, &mut session);
+        submit_config_batch(&config, batch, &mut session);
     }
 
     Ok(session.finish())
@@ -64,7 +64,7 @@ fn collect_config_deletions(
 }
 
 fn submit_config_batch(
-    config: String,
+    config: &str,
     mut batch: ConfigDeletionBatch,
     session: &mut ModuleCleanSession,
 ) {
@@ -76,7 +76,7 @@ fn submit_config_batch(
 
     let mut args = vec![
         "-c".to_string(),
-        config.clone(),
+        config.to_string(),
         "delete".to_string(),
         "--sync".to_string(),
     ];

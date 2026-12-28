@@ -58,7 +58,7 @@ impl ApfsSnapshotsModule {
         tokens
     }
 
-    fn snapshot_token_to_item(token: String) -> ScanItem {
+    fn snapshot_token_to_item(token: &str) -> ScanItem {
         ScanItem::new(
             format!("apfs_snapshots:tm:{token}"),
             format!("Local Time Machine snapshot ({token})"),
@@ -132,7 +132,8 @@ impl CleanerModule for ApfsSnapshotsModule {
             Ok(out) if out.success() => {
                 items.extend(
                     Self::parse_tmutil_local_snapshots(&out.stdout)
-                        .into_iter()
+                        .iter()
+                        .map(String::as_str)
                         .map(Self::snapshot_token_to_item),
                 );
             }

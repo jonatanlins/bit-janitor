@@ -21,13 +21,14 @@ pub(super) fn parse_paccache_dry_run(output: &str) -> Option<(usize, u64)> {
         let count_str = trimmed.split_whitespace().next()?;
         let count = count_str.parse::<usize>().ok()?;
 
-        let saved_bytes = if let Some(saved_idx) = trimmed.to_ascii_lowercase().find("saved:") {
-            let rest = &trimmed[saved_idx + "saved:".len()..];
-            let size_part = rest.split(')').next().unwrap_or(rest).trim();
-            parse_human_size(size_part).unwrap_or(0)
-        } else {
-            0
-        };
+        let saved_bytes = trimmed
+            .to_ascii_lowercase()
+            .find("saved:")
+            .map_or(0, |saved_idx| {
+                let rest = &trimmed[saved_idx + "saved:".len()..];
+                let size_part = rest.split(')').next().unwrap_or(rest).trim();
+                parse_human_size(size_part).unwrap_or(0)
+            });
 
         return Some((count, saved_bytes));
     }

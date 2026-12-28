@@ -86,7 +86,7 @@ fn inspect_subdir(
     warnings: &mut Vec<String>,
 ) -> Result<(usize, u64)> {
     cancel.check()?;
-    let Some(entries) = TrashModule::check_trash_dir(sub, warnings)? else {
+    let Some(entries) = TrashModule::check_trash_dir(sub, warnings) else {
         return Ok((0, 0));
     };
     TrashModule::measure_dir_entries(entries, cancel, |_| false)

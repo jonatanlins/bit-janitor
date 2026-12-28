@@ -109,8 +109,7 @@ fn parse_generation_entry(
     // conservative for `--days` retention but non-deterministic on `stat` failure.
     let created_at = meta
         .modified()
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(|_| Utc::now());
+        .map_or_else(|_| Utc::now(), DateTime::<Utc>::from);
     let is_current = active_targets.matches(&name, &path);
 
     Some(Generation {
@@ -280,7 +279,7 @@ pub(super) fn estimate_exclusive_bytes(
     let base = exclusive_total / count;
     let rem = exclusive_total % count;
     for (idx, g) in removable.iter().enumerate() {
-        let share = base + if (idx as u64) < rem { 1 } else { 0 };
+        let share = base + u64::from((idx as u64) < rem);
         result.insert(g.number, share);
     }
     Ok(result)

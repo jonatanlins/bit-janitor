@@ -151,9 +151,10 @@ fn build_snapshot_item(
     fallback_desc: &str,
     bytes: u64,
 ) -> ScanItem {
-    let date_str = date
-        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "unknown date".to_string());
+    let date_str = date.map_or_else(
+        || "unknown date".to_string(),
+        |d| d.format("%Y-%m-%d %H:%M UTC").to_string(),
+    );
     let label = if raw_desc.is_empty() {
         fallback_desc
     } else {

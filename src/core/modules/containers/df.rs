@@ -61,13 +61,10 @@ fn parse_df_size_value(val: Option<&serde_json::Value>, warnings: &mut Vec<Strin
             if s.trim().is_empty() {
                 return 0;
             }
-            match parse_human_size(s) {
-                Some(bytes) => bytes,
-                None => {
-                    warnings.push(format!("Could not parse container df size value `{s}`"));
-                    0
-                }
-            }
+            parse_human_size(s).unwrap_or_else(|| {
+                warnings.push(format!("Could not parse container df size value `{s}`"));
+                0
+            })
         }
         Some(serde_json::Value::Number(n)) => n
             .as_u64()
@@ -84,10 +81,9 @@ fn parse_df_size_value(val: Option<&serde_json::Value>, warnings: &mut Vec<Strin
 fn format_df_size_value(val: Option<&serde_json::Value>) -> String {
     match val {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
-        Some(serde_json::Value::Number(n)) => n
-            .as_u64()
-            .map(format_bytes)
-            .unwrap_or_else(|| n.to_string()),
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64().map_or_else(|| n.to_string(), format_bytes)
+        }
         _ => "0B".to_string(),
     }
 }

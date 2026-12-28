@@ -221,26 +221,23 @@ pub(super) fn can_execute(path: &Path) -> bool {
 #[cfg(unix)]
 pub(super) fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0) && can_execute(path))
-        .unwrap_or(false)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0) && can_execute(path))
 }
 
 #[cfg(not(unix))]
 pub(super) fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
 #[cfg(unix)]
 pub(super) fn is_setuid_root_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| {
-            m.is_file()
-                && (m.permissions().mode() & 0o111 != 0)
-                && m.uid() == 0
-                && (m.permissions().mode() & 0o4000 != 0)
-                && can_execute(path)
-        })
-        .unwrap_or(false)
+    fs::metadata(path).is_ok_and(|m| {
+        m.is_file()
+            && (m.permissions().mode() & 0o111 != 0)
+            && m.uid() == 0
+            && (m.permissions().mode() & 0o4000 != 0)
+            && can_execute(path)
+    })
 }
 
 #[cfg(not(unix))]
