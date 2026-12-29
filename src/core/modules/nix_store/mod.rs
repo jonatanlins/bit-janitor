@@ -52,8 +52,7 @@ impl NixStoreModule {
             .parent()
             .is_some_and(Path::is_dir);
         let root_owned_store = fs::metadata(&ctx.paths.nix_store_dir)
-            .map(|m| m.uid() == 0 && current_uid() != 0)
-            .unwrap_or(false);
+            .is_ok_and(|m| m.uid() == 0 && current_uid() != 0);
         (daemon_dir_exists || root_owned_store)
             && fs::symlink_metadata(&ctx.paths.nix_daemon_socket).is_err()
     }

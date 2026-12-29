@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::core::types::{ItemSelection, RiskLevel, ScanReport};
+use crate::core::types::{ItemSelection, RiskLevel, ScanItem, ScanReport};
 use std::collections::{HashMap, HashSet};
 
 /// Aggregated summary across all scanned modules and currently selected items.
@@ -123,20 +123,18 @@ impl CleanupSelection {
         }
     }
 
-    /// Computes the overall [`SelectionSummary`] across all scanned modules.
-    pub fn summary(&self) -> SelectionSummary {
+    fn accumulate_summary(
+        reports: &[ScanReport],
+        mut is_selected: impl FnMut(&str, &ScanItem) -> bool,
+    ) -> SelectionSummary {
         let mut out = SelectionSummary::default();
-        for report in &self.reports {
+        for report in reports {
             out.total_reclaimable_bytes = out
                 .total_reclaimable_bytes
                 .saturating_add(report.total_bytes());
 
-            let Some(ids) = self.selected.get(&report.module_id) else {
-                continue;
-            };
-
             for item in &report.items {
-                if ids.contains(&item.id) {
+                if is_selected(&report.module_id, item) {
                     out.selected_item_count += 1;
                     out.selected_bytes = out.selected_bytes.saturating_add(item.size_bytes);
                     if item.requires_root {
@@ -150,6 +148,22 @@ impl CleanupSelection {
             }
         }
         out
+    }
+
+    /// Computes the overall [`SelectionSummary`] directly from borrowed `reports` and a declarative
+    /// [`ItemSelection`] without cloning the reports into a [`CleanupSelection`].
+    pub fn summarize_reports(
+        reports: &[ScanReport],
+        selection: &ItemSelection,
+    ) -> SelectionSummary {
+        Self::accumulate_summary(reports, |_, item| selection.is_selected(item))
+    }
+
+    /// Computes the overall [`SelectionSummary`] across all scanned modules.
+    pub fn summary(&self) -> SelectionSummary {
+        Self::accumulate_summary(&self.reports, |module_id, item| {
+            self.is_item_selected(module_id, &item.id)
+        })
     }
 
     /// Converts the selected items into an explicit [`ItemSelection`] for `CleanContext`.

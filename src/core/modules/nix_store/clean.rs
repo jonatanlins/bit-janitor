@@ -210,9 +210,7 @@ fn verify_gc_root_symlink(
     };
 
     let valid_gc_root = meta.file_type().is_symlink()
-        && fs::read_link(link_path)
-            .map(|t| t.starts_with("/nix/store"))
-            .unwrap_or(false);
+        && fs::read_link(link_path).is_ok_and(|t| t.starts_with("/nix/store"));
 
     if !valid_gc_root {
         session.record_failed(

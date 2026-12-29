@@ -140,9 +140,7 @@ fn confirm_interactive_clean<R: BufRead, W: Write>(
     let preview = preview_req
         .engine
         .scan_all(preview_req.scan_ctx, preview_req.filter)?;
-    let summary =
-        CleanupSelection::from_reports_with_selection(preview.clone(), preview_req.selection)
-            .summary();
+    let summary = CleanupSelection::summarize_reports(&preview, preview_req.selection);
     if summary.selected_item_count == 0 {
         writeln!(stdout, "Nothing to clean.").map_err(|e| CleanerError::io("stdout", e))?;
         return Ok(None);

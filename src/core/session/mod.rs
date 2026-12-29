@@ -60,7 +60,7 @@ impl ModuleCleanSession {
         module: &dyn CleanerModule,
         ctx: &CleanContext,
         dry_run: bool,
-    ) -> crate::core::error::Result<(ScanReport, Self)> {
+    ) -> crate::core::error::Result<(Arc<ScanReport>, Self)> {
         let report = ctx.scan_or_reuse(module)?;
         let session = Self::new(module, ctx, dry_run);
         Ok((report, session))
@@ -287,7 +287,7 @@ impl ModuleCleanSession {
             execute_local_privileged_tasks(
                 self.runner.as_ref(),
                 &mut self.report,
-                &self.local_tasks,
+                self.local_tasks,
             );
         }
 

@@ -78,13 +78,15 @@ fn widen_u64(value: impl Into<u64>) -> u64 {
 /// counting purgeable snapshots/OS caches as free space.
 #[cfg(target_os = "macos")]
 pub fn disk_usage(path: &Path) -> Result<DiskUsage> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| CleanerError::InvalidConfig(format!("interior NUL byte in path: {path:?}")))?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        CleanerError::InvalidConfig(format!("interior NUL byte in path: {}", path.display()))
+    })?;
 
     // SAFETY: `stat` is a plain C struct zero-initialized before passing to `libc::statfs`.
     // On x86_64-darwin, `libc` links this to `statfs$INODE64` with 64-bit block counts.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `&raw mut stat` points to a valid writable `libc::statfs`.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut stat) };
     if rc != 0 {
         return Err(CleanerError::io(path, std::io::Error::last_os_error()));
     }
@@ -105,12 +107,14 @@ pub fn disk_usage(path: &Path) -> Result<DiskUsage> {
 /// Queries filesystem usage for `path` via `statvfs(2)`.
 #[cfg(not(target_os = "macos"))]
 pub fn disk_usage(path: &Path) -> Result<DiskUsage> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| CleanerError::InvalidConfig(format!("interior NUL byte in path: {path:?}")))?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        CleanerError::InvalidConfig(format!("interior NUL byte in path: {}", path.display()))
+    })?;
 
     // SAFETY: `stat` is a plain C struct zero-initialized before passing to `libc::statvfs`.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `&raw mut stat` points to a valid writable `libc::statvfs`.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
     if rc != 0 {
         return Err(CleanerError::io(path, std::io::Error::last_os_error()));
     }
@@ -171,17 +175,21 @@ pub fn primary_volume_info() -> VolumeInfo {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return VolumeInfo::default();
     };
+    // SAFETY: `libc::statfs` is a plain C struct for which an all-zero representation is valid.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `&raw mut stat` points to a valid writable `libc::statfs`.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut stat) };
     if rc != 0 {
         return VolumeInfo::default();
     }
+    // SAFETY: `libc::statfs` succeeded (`rc == 0`), so the kernel populated `f_mntfromname` as a NUL-terminated C string.
     let device = unsafe { std::ffi::CStr::from_ptr(stat.f_mntfromname.as_ptr()) }
         .to_string_lossy()
         .trim()
         .strip_prefix("/dev/")
         .map(str::to_string)
         .filter(|s| !s.is_empty());
+    // SAFETY: `libc::statfs` succeeded (`rc == 0`), so the kernel populated `f_fstypename` as a NUL-terminated C string.
     let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) }
         .to_string_lossy()
         .trim()

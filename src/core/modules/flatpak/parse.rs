@@ -1,5 +1,6 @@
 use crate::core::format::{format_sample_list, parse_human_size};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FlatpakScope {
@@ -115,33 +116,42 @@ fn parse_runtime_size_line(line: &str) -> Option<(String, String, u64)> {
 }
 
 pub(super) fn format_ref_sample(refs: &[(String, String)]) -> String {
-    let formatted: Vec<String> = refs
+    let formatted: Vec<Cow<'_, str>> = refs
         .iter()
         .map(|(id, branch)| {
             if branch.is_empty() {
-                id.clone()
+                Cow::Borrowed(id.as_str())
             } else {
-                format!("{id}/{branch}")
+                Cow::Owned(format!("{id}/{branch}"))
             }
         })
         .collect();
-    let slices: Vec<&str> = formatted.iter().map(String::as_str).collect();
-    format_sample_list(&slices, 4)
+    format_sample_list(&formatted, 4)
 }
 
 pub(super) fn sum_unused_runtime_bytes(
     unused_refs: &[(String, String)],
     size_map: &HashMap<(String, String), u64>,
 ) -> u64 {
+    if unused_refs.is_empty() || size_map.is_empty() {
+        return 0;
+    }
+
+    let mut by_app: HashMap<&str, BTreeMap<&str, u64>> = HashMap::new();
+    for ((app, branch), &bytes) in size_map {
+        by_app
+            .entry(app.as_str())
+            .or_default()
+            .insert(branch.as_str(), bytes);
+    }
+
     let mut total_bytes = 0u64;
     for (app_id, branch) in unused_refs {
-        if let Some(&b) = size_map.get(&(app_id.clone(), branch.clone())) {
-            total_bytes = total_bytes.saturating_add(b);
-        } else if let Some((_, &b)) = size_map
-            .iter()
-            .filter(|((id, _), _)| id == app_id)
-            .min_by_key(|((_, br), _)| br.as_str())
-        {
+        if let Some(&b) = by_app.get(app_id.as_str()).and_then(|branches| {
+            branches
+                .get(branch.as_str())
+                .or_else(|| branches.values().next())
+        }) {
             total_bytes = total_bytes.saturating_add(b);
         }
     }

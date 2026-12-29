@@ -7,6 +7,7 @@ use crate::gui::widgets::ring;
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, space, stack, text};
 use iced::{Alignment, Element, Fill};
+use std::borrow::Cow;
 
 fn hero_labels(app: &App, summary: &SelectionSummary) -> (String, &'static str) {
     match app.phase {
@@ -76,18 +77,21 @@ fn hero_button<'a>(app: &'a App, summary: &SelectionSummary) -> Element<'a, Mess
     btn.into()
 }
 
-fn hero_subtitle(app: &App, summary: &SelectionSummary) -> String {
+fn hero_subtitle<'a>(app: &'a App, summary: &SelectionSummary) -> Cow<'a, str> {
     if app.is_busy() {
-        app.status_message.clone()
+        Cow::Borrowed(app.status_message.as_str())
     } else if app.selection.is_empty() {
-        "No scan results loaded. Click Smart Scan or Rescan to inspect.".to_string()
+        Cow::Borrowed("No scan results loaded. Click Smart Scan or Rescan to inspect.")
     } else {
         let suffix = if summary.requires_root {
             crate::gui::copy::privilege_required_suffix(HostPlatform::current())
         } else {
             ""
         };
-        format!("Selected: {} item(s){suffix}", summary.selected_item_count)
+        Cow::Owned(format!(
+            "Selected: {} item(s){suffix}",
+            summary.selected_item_count
+        ))
     }
 }
 

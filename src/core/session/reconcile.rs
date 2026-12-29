@@ -74,27 +74,30 @@ pub(super) fn append_pending_placeholders(
 pub(super) fn execute_local_privileged_tasks(
     runner: &dyn CommandRunner,
     report: &mut CleanReport,
-    local_tasks: &[LocalPrivilegedEntry],
+    local_tasks: Vec<LocalPrivilegedEntry>,
 ) {
-    let tasks: Vec<PrivilegedTask> = local_tasks.iter().map(|e| e.task.clone()).collect();
+    let (tasks, action_indices): (Vec<PrivilegedTask>, Vec<Vec<usize>>) = local_tasks
+        .into_iter()
+        .map(|e| (e.task, e.action_indices))
+        .unzip();
     let opts = ReconcileOptions {
         backend: runner.privilege_backend_label(),
         success_verb: "Executed",
     };
     match runner.run_privileged_tasks(&tasks) {
         Ok(outcomes) => {
-            for (idx, entry) in local_tasks.iter().enumerate() {
+            for (idx, (task, indices)) in tasks.iter().zip(action_indices.iter()).enumerate() {
                 let binding = TaskBinding {
-                    task: &entry.task,
-                    action_indices: &entry.action_indices,
+                    task,
+                    action_indices: indices,
                 };
                 reconcile_task_outcome(report, binding, outcomes.get(idx), opts);
             }
         }
         Err(err) => {
             let msg = err.to_string();
-            for entry in local_tasks {
-                mark_actions_failed(report, &entry.action_indices, &msg);
+            for indices in &action_indices {
+                mark_actions_failed(report, indices, &msg);
             }
         }
     }

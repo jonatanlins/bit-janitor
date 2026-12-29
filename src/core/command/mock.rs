@@ -7,20 +7,22 @@ use std::sync::{Arc, Mutex};
 
 type TasksBatchHandler =
     Arc<dyn Fn(&[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> + Send + Sync>;
-type ExactResponseMap =
-    Arc<Mutex<HashMap<(String, Vec<String>), std::result::Result<CommandOutput, String>>>>;
-type ProgramResponseMap = Arc<Mutex<HashMap<String, std::result::Result<CommandOutput, String>>>>;
-type RecordedCommandList = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+type MockResponse = std::result::Result<CommandOutput, String>;
+
+#[derive(Default)]
+struct MockState {
+    available: HashSet<String>,
+    exact_responses: HashMap<String, Vec<(Vec<String>, MockResponse)>>,
+    program_responses: HashMap<String, MockResponse>,
+    recorded_commands: Vec<(String, Vec<String>)>,
+    recorded_privileged_batches: Vec<Vec<CommandSpec>>,
+    privileged_tasks_handler: Option<TasksBatchHandler>,
+}
 
 /// In-memory mock [`CommandRunner`] for deterministic unit and integration testing.
 #[derive(Clone, Default)]
 pub struct MockCommandRunner {
-    available: Arc<Mutex<HashSet<String>>>,
-    exact_responses: ExactResponseMap,
-    program_responses: ProgramResponseMap,
-    recorded_commands: RecordedCommandList,
-    recorded_privileged_batches: Arc<Mutex<Vec<Vec<CommandSpec>>>>,
-    privileged_tasks_handler: Arc<Mutex<Option<TasksBatchHandler>>>,
+    state: Arc<Mutex<MockState>>,
 }
 
 impl MockCommandRunner {
@@ -29,12 +31,13 @@ impl MockCommandRunner {
         Self::default()
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MockState> {
+        self.state.lock().expect("lock mock runner state")
+    }
+
     /// Marks `program` as available via [`CommandRunner::command_exists`].
     pub fn with_available(self, program: impl Into<String>) -> Self {
-        self.available
-            .lock()
-            .expect("lock available")
-            .insert(program.into());
+        self.lock_state().available.insert(program.into());
         self
     }
 
@@ -45,9 +48,9 @@ impl MockCommandRunner {
         S: Into<String>,
     {
         {
-            let mut set = self.available.lock().expect("lock available");
+            let mut state = self.lock_state();
             for prog in programs {
-                set.insert(prog.into());
+                state.available.insert(prog.into());
             }
         }
         self
@@ -58,17 +61,20 @@ impl MockCommandRunner {
         self,
         program: impl Into<String>,
         args: &[&str],
-        output: std::result::Result<CommandOutput, String>,
+        output: MockResponse,
     ) -> Self {
         let prog = program.into();
-        self.available
-            .lock()
-            .expect("lock available")
-            .insert(prog.clone());
-        self.exact_responses.lock().expect("lock exact").insert(
-            (prog, args.iter().map(|s| (*s).to_string()).collect()),
-            output,
-        );
+        let args_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        {
+            let mut state = self.lock_state();
+            state.available.insert(prog.clone());
+            let entries = state.exact_responses.entry(prog).or_default();
+            if let Some((_, existing)) = entries.iter_mut().find(|(a, _)| a == &args_vec) {
+                *existing = output;
+            } else {
+                entries.push((args_vec, output));
+            }
+        }
         self
     }
 
@@ -83,20 +89,13 @@ impl MockCommandRunner {
     }
 
     /// Registers a fallback response for any invocation of `program`.
-    pub fn on_program(
-        self,
-        program: impl Into<String>,
-        output: std::result::Result<CommandOutput, String>,
-    ) -> Self {
+    pub fn on_program(self, program: impl Into<String>, output: MockResponse) -> Self {
         let prog = program.into();
-        self.available
-            .lock()
-            .expect("lock available")
-            .insert(prog.clone());
-        self.program_responses
-            .lock()
-            .expect("lock program")
-            .insert(prog, output);
+        {
+            let mut state = self.lock_state();
+            state.available.insert(prog.clone());
+            state.program_responses.insert(prog, output);
+        }
         self
     }
 
@@ -105,39 +104,31 @@ impl MockCommandRunner {
     where
         F: Fn(&[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> + Send + Sync + 'static,
     {
-        *self
-            .privileged_tasks_handler
-            .lock()
-            .expect("lock tasks handler") = Some(Arc::new(handler));
+        self.lock_state().privileged_tasks_handler = Some(Arc::new(handler));
         self
     }
 
     /// Returns all unprivileged commands executed so far.
     pub fn recorded_commands(&self) -> Vec<(String, Vec<String>)> {
-        self.recorded_commands
-            .lock()
-            .expect("lock recorded")
-            .clone()
+        self.lock_state().recorded_commands.clone()
     }
 
     /// Returns all privileged command batches executed so far.
     pub fn recorded_privileged_batches(&self) -> Vec<Vec<CommandSpec>> {
-        self.recorded_privileged_batches
-            .lock()
-            .expect("lock batches")
-            .clone()
+        self.lock_state().recorded_privileged_batches.clone()
     }
 
     fn resolve_mock_result(
         program: &str,
-        owned_args: Vec<String>,
+        args: &[&str],
         allow_nonzero: bool,
-        res: std::result::Result<CommandOutput, String>,
+        res: MockResponse,
     ) -> Result<CommandOutput> {
+        let owned_args = || args.iter().map(|s| (*s).to_string()).collect();
         match res {
             Ok(out) if !allow_nonzero && !out.success() => Err(CleanerError::CommandFailed {
                 program: program.to_string(),
-                args: owned_args,
+                args: owned_args(),
                 status: Some(out.status_code),
                 stderr: if out.stderr.trim().is_empty() {
                     out.stdout.trim().to_string()
@@ -153,7 +144,7 @@ impl MockCommandRunner {
             }),
             Err(stderr) => Err(CleanerError::CommandFailed {
                 program: program.to_string(),
-                args: owned_args,
+                args: owned_args(),
                 status: Some(1),
                 stderr,
             }),
@@ -166,33 +157,34 @@ impl MockCommandRunner {
         args: &[&str],
         allow_nonzero: bool,
     ) -> Result<CommandOutput> {
-        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        self.recorded_commands
-            .lock()
-            .expect("lock recorded")
-            .push((program.to_string(), owned_args.clone()));
+        let (response, exists) = {
+            let mut state = self.lock_state();
+            state.recorded_commands.push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            let exact = state.exact_responses.get(program).and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(stored_args, _)| {
+                        stored_args.len() == args.len()
+                            && stored_args
+                                .iter()
+                                .zip(args.iter())
+                                .all(|(stored, actual)| stored == *actual)
+                    })
+                    .map(|(_, res)| res.clone())
+            });
+            let response = exact.or_else(|| state.program_responses.get(program).cloned());
+            let exists = response.is_some() || state.available.contains(program);
+            (response, exists)
+        };
 
-        let exact = self
-            .exact_responses
-            .lock()
-            .expect("lock exact")
-            .get(&(program.to_string(), owned_args.clone()))
-            .cloned();
-        if let Some(res) = exact {
-            return Self::resolve_mock_result(program, owned_args, allow_nonzero, res);
+        if let Some(res) = response {
+            return Self::resolve_mock_result(program, args, allow_nonzero, res);
         }
 
-        let fallback = self
-            .program_responses
-            .lock()
-            .expect("lock program")
-            .get(program)
-            .cloned();
-        if let Some(res) = fallback {
-            return Self::resolve_mock_result(program, owned_args, allow_nonzero, res);
-        }
-
-        if self.command_exists(program) {
+        if exists {
             Ok(CommandOutput::ok(""))
         } else {
             Err(CleanerError::CommandNotFound {
@@ -220,17 +212,13 @@ impl CommandRunner for MockCommandRunner {
             .iter()
             .flat_map(|t| t.commands.iter().cloned())
             .collect();
-        self.recorded_privileged_batches
-            .lock()
-            .expect("lock batches")
-            .push(flattened);
+        let handler = {
+            let mut state = self.lock_state();
+            state.recorded_privileged_batches.push(flattened);
+            state.privileged_tasks_handler.clone()
+        };
 
-        if let Some(handler) = self
-            .privileged_tasks_handler
-            .lock()
-            .expect("lock tasks handler")
-            .as_ref()
-        {
+        if let Some(handler) = handler {
             return handler(tasks);
         }
 
@@ -244,9 +232,6 @@ impl CommandRunner for MockCommandRunner {
     }
 
     fn command_exists(&self, program: &str) -> bool {
-        self.available
-            .lock()
-            .expect("lock available")
-            .contains(program)
+        self.lock_state().available.contains(program)
     }
 }

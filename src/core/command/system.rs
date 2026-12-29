@@ -178,10 +178,10 @@ impl SystemCommandRunner {
                 )
                 .map_err(classify_run0_failure),
             EffectiveEscalator::Pkexec => {
-                let pkexec_bin = resolve_pkexec_binary()
-                    .1
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "pkexec".to_string());
+                let pkexec_bin = resolve_pkexec_binary().1.map_or_else(
+                    || "pkexec".to_string(),
+                    |p| p.to_string_lossy().into_owned(),
+                );
                 self.run_capture(&pkexec_bin, &["sh", "-u", "-c", &script], no_cancel)
                     .map_err(classify_pkexec_failure)
             }

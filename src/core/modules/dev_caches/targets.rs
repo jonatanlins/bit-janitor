@@ -54,13 +54,15 @@ impl CacheDir {
             Self::CargoHome(rel) => vec![ctx.paths.cargo_home.join(rel)],
             Self::GoCache => vec![ctx.paths.go_cache.clone()],
             Self::GoModCache => vec![ctx.paths.go_path.join("pkg/mod/cache")],
-            Self::NpmCache => match &ctx.paths.npm_cache {
-                Some(custom) => vec![custom.clone()],
-                None => vec![
-                    ctx.paths.home_dir.join(".npm"),
-                    ctx.paths.xdg_cache_home.join("npm"),
-                ],
-            },
+            Self::NpmCache => ctx.paths.npm_cache.as_ref().map_or_else(
+                || {
+                    vec![
+                        ctx.paths.home_dir.join(".npm"),
+                        ctx.paths.xdg_cache_home.join("npm"),
+                    ]
+                },
+                |custom| vec![custom.clone()],
+            ),
         }
     }
 }

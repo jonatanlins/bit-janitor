@@ -102,14 +102,16 @@ impl HomebrewModule {
                 }
 
                 let combined = out.combined();
-                let (reported, estimated) = if let Some(parsed) = parse::parse_freed_line(&combined)
-                {
-                    (parsed, true)
-                } else if before_valid && after_valid {
-                    (before_bytes.saturating_sub(remaining), false)
-                } else {
-                    (0, true)
-                };
+                let (reported, estimated) = parse::parse_freed_line(&combined).map_or_else(
+                    || {
+                        if before_valid && after_valid {
+                            (before_bytes.saturating_sub(remaining), false)
+                        } else {
+                            (0, true)
+                        }
+                    },
+                    |parsed| (parsed, true),
+                );
                 session.record_cleaned(
                     item.id.clone(),
                     item.title.clone(),

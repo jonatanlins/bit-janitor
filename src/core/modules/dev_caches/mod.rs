@@ -4,6 +4,7 @@ mod tests;
 
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
+use crate::core::format::join_display_paths;
 use crate::core::safety::{measure_path_bytes_cancellable, safe_remove_user_dir_contents};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
@@ -115,12 +116,7 @@ impl DevCachesModule {
         session: &mut ModuleCleanSession,
     ) {
         let item = target.item;
-        let dir_list = target
-            .dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let dir_list = join_display_paths(target.dirs);
         let cmd_note = format!("clear contents of {dir_list}");
 
         if session.dry_run() {

@@ -89,10 +89,7 @@ impl TrashModule {
         Ok((count, total_bytes))
     }
 
-    pub(super) fn check_trash_dir(
-        dir: &Path,
-        warnings: &mut Vec<String>,
-    ) -> Result<Option<ReadDir>> {
+    pub(super) fn check_trash_dir(dir: &Path, warnings: &mut Vec<String>) -> Option<ReadDir> {
         match fs::symlink_metadata(dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
             Ok(_) => {
@@ -100,19 +97,19 @@ impl TrashModule {
                     "Skipping {} because it is a symlink or not a directory",
                     dir.display()
                 ));
-                return Ok(None);
+                return None;
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
             Err(err) => {
                 warnings.push(format!("Cannot inspect {}: {err}", dir.display()));
-                return Ok(None);
+                return None;
             }
         }
         match fs::read_dir(dir) {
-            Ok(rd) => Ok(Some(rd)),
+            Ok(rd) => Some(rd),
             Err(err) => {
                 warnings.push(format!("Cannot read {}: {err}", dir.display()));
-                Ok(None)
+                None
             }
         }
     }
