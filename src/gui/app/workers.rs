@@ -1,17 +1,17 @@
 use crate::core::Engine;
 use crate::core::cancel::CancelToken;
-use crate::core::command::{PrivilegeEscalator, SystemCommandRunner};
+use crate::core::command::{CommandRunner, PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::CleanerError;
 use crate::core::platform::HostCapabilities;
 use crate::core::schedule::{
-    ScheduleConfig, ScheduleRuntime, ScheduleStatus, ScheduleTrigger, ScheduledRunResult,
-    clear_history, inspect_status, run_scheduled_clean, save_and_apply,
+    ScheduleRuntime, ScheduleStatus, ScheduleTrigger, ScheduledRunResult, clear_history,
+    inspect_status, run_scheduled_clean, update_and_apply,
 };
 use crate::core::sys::{primary_disk_usage, primary_volume_info};
 use crate::core::types::{
     CleanContext, CleanReport, ItemSelection, RetentionPolicy, ScanContext, ScanReport,
 };
-use crate::gui::schedule_state::ScheduleBackendMode;
+use crate::gui::schedule_state::{ScheduleBackendMode, ScheduleEdit};
 use crate::gui::state::{App, Message, ScanOutcome, ScanTaskResult, ScheduleMessage};
 use iced::Task;
 use std::any::Any;
@@ -131,13 +131,26 @@ fn execute_load_schedule(capabilities: HostCapabilities) -> Result<ScheduleStatu
     inspect_status(&runtime, runner.as_ref()).map_err(|e| e.to_string())
 }
 
+pub(crate) fn apply_schedule_edits(
+    runtime: &ScheduleRuntime,
+    runner: &dyn CommandRunner,
+    edits: &[ScheduleEdit],
+) -> crate::core::error::Result<ScheduleStatus> {
+    update_and_apply(runtime, runner, |config| {
+        for edit in edits {
+            let _ = edit.apply(config);
+        }
+        Ok(())
+    })
+}
+
 fn execute_save_schedule(
     capabilities: HostCapabilities,
-    config: ScheduleConfig,
+    edits: Vec<ScheduleEdit>,
 ) -> Result<ScheduleStatus, String> {
     let runtime = ScheduleRuntime::from_host(capabilities).map_err(|e| e.to_string())?;
     let runner = schedule_runner();
-    save_and_apply(&runtime, runner.as_ref(), config).map_err(|e| e.to_string())
+    apply_schedule_edits(&runtime, runner.as_ref(), &edits).map_err(|e| e.to_string())
 }
 
 fn execute_run_scheduled_clean(
@@ -220,7 +233,7 @@ impl App {
 
     pub(super) fn spawn_save_schedule_task(
         &self,
-        config: ScheduleConfig,
+        edits: Vec<ScheduleEdit>,
         revision: u64,
     ) -> Task<Message> {
         if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
@@ -230,7 +243,7 @@ impl App {
         spawn_worker(
             "bit-janitor-schedule-save",
             "Schedule save task",
-            move || execute_save_schedule(capabilities, config),
+            move || execute_save_schedule(capabilities, edits),
             Err,
             move |result| Message::Schedule(ScheduleMessage::Saved { revision, result }),
         )

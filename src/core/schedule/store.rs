@@ -94,6 +94,14 @@ impl SchedulePaths {
             log_file: log_dir.join("scheduled-clean.log"),
         })
     }
+
+    /// Returns the advisory lock file path used to serialize schedule configuration mutations.
+    ///
+    /// Kept separate from `lock_file` (`schedule.lock`) so an active cleanup run never blocks
+    /// config edits or disables.
+    pub fn config_lock_file(&self) -> PathBuf {
+        self.lock_file.with_file_name("schedule-config.lock")
+    }
 }
 
 /// Atomically writes `contents` to `path` via a unique sibling temp file + `rename`.
@@ -289,22 +297,31 @@ pub struct ScheduleRunLock {
     _file: File,
 }
 
-/// Acquires a non-blocking exclusive advisory lock at `lock_path` using safe [`File::try_lock`].
-///
-/// Returns [`CleanerError::ScheduleLocked`] immediately if another scheduled clean process holds
-/// the lock.
-pub fn acquire_run_lock(lock_path: &Path) -> Result<ScheduleRunLock> {
+/// RAII guard holding an exclusive blocking advisory lock on `schedule-config.lock`.
+#[derive(Debug)]
+pub struct ScheduleConfigLock {
+    _file: File,
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<File> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
     }
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(lock_path)
-        .map_err(|e| CleanerError::io(lock_path, e))?;
+        .map_err(|e| CleanerError::io(lock_path, e))
+}
 
+/// Acquires a non-blocking exclusive advisory lock at `lock_path` using safe [`File::try_lock`].
+///
+/// Returns [`CleanerError::ScheduleLocked`] immediately if another scheduled clean process holds
+/// the lock.
+pub fn acquire_run_lock(lock_path: &Path) -> Result<ScheduleRunLock> {
+    let file = open_lock_file(lock_path)?;
     match file.try_lock() {
         Ok(()) => Ok(ScheduleRunLock { _file: file }),
         Err(TryLockError::WouldBlock) => Err(CleanerError::ScheduleLocked(
@@ -312,4 +329,15 @@ pub fn acquire_run_lock(lock_path: &Path) -> Result<ScheduleRunLock> {
         )),
         Err(TryLockError::Error(err)) => Err(CleanerError::io(lock_path, err)),
     }
+}
+
+/// Acquires a blocking exclusive advisory lock at `lock_path` using safe [`File::lock`].
+///
+/// Serializes schedule configuration mutations without blocking on an in-flight cleanup run's
+/// `schedule.lock`.
+pub fn acquire_config_lock(lock_path: &Path) -> Result<ScheduleConfigLock> {
+    let file = open_lock_file(lock_path)?;
+    file.lock()
+        .map_err(|err| CleanerError::io(lock_path, err))?;
+    Ok(ScheduleConfigLock { _file: file })
 }

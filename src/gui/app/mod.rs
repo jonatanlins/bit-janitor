@@ -134,9 +134,12 @@ impl App {
         .into();
 
         if self.show_close_during_clean_modal {
+            let is_saving_schedule_only = self.schedule.close_after_save
+                && self.phase != AppPhase::Cleaning
+                && !self.schedule.is_running_now;
             modal_overlay(
                 base,
-                views::modal::close_during_clean_view(),
+                views::modal::close_during_clean_view(is_saving_schedule_only),
                 Message::DismissCloseModal,
             )
         } else if self.show_confirm_modal {

@@ -126,7 +126,7 @@ bit-janitor clean --dry-run --keep 3 --days 14
 bit-janitor clean -m dev_caches -m trash --yes
 
 # Enable a weekly unattended safe clean on Sundays at 03:00
-bit-janitor schedule set --enabled true --frequency weekly --weekday sun --time 03:00
+bit-janitor schedule set --enabled true --frequency weekly --weekday sun --time 03:00 --profile safe
 ```
 
 See the [CLI reference](docs/cli.md) for JSON output, opt-in flags, scheduled clean commands, and privilege escalation options.

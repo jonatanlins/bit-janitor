@@ -1,4 +1,4 @@
-use super::{read_optional_file, restore_or_remove, validate_scheduler_path};
+use super::{BackendRollback, read_optional_file, restore_or_remove, validate_scheduler_path};
 use crate::core::command::{CommandOutput, CommandRunner};
 use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
@@ -109,6 +109,16 @@ pub fn apply(
     uid: u32,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
+    apply_with_rollback(paths, config, executable, uid, runner).map(|_| ())
+}
+
+pub(crate) fn apply_with_rollback(
+    paths: &SchedulePaths,
+    config: &ScheduleConfig,
+    executable: &Path,
+    uid: u32,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
     let plist_path = plist_path(paths)?;
     let plist_xml = render_plist(config, executable, &paths.log_file)?;
     if let Some(log_parent) = paths.log_file.parent() {
@@ -145,7 +155,12 @@ pub fn apply(
         }
         return Err(err);
     }
-    Ok(())
+    Ok(BackendRollback::Launchd {
+        plist_path,
+        prev_plist,
+        uid,
+        was_loaded: booted_out,
+    })
 }
 
 /// Unloads the LaunchAgent from `gui/<uid>` and removes the plist file if present.
@@ -153,7 +168,16 @@ pub fn apply(
 /// Propagates real `launchctl bootout` failures instead of deleting the plist while the agent
 /// remains loaded; only tolerates exit codes/messages indicating the agent is not loaded.
 pub fn disable(paths: &SchedulePaths, uid: u32, runner: &dyn CommandRunner) -> Result<()> {
+    disable_with_rollback(paths, uid, runner).map(|_| ())
+}
+
+pub(crate) fn disable_with_rollback(
+    paths: &SchedulePaths,
+    uid: u32,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
     let plist_path = plist_path(paths)?;
+    let prev_plist = read_optional_file(&plist_path)?;
     let service = format!("gui/{uid}/{LAUNCHD_LABEL}");
 
     let out = runner.run_allow_nonzero("launchctl", &["bootout", service.as_str()])?;
@@ -165,11 +189,21 @@ pub fn disable(paths: &SchedulePaths, uid: u32, runner: &dyn CommandRunner) -> R
             stderr: out.combined().trim().to_string(),
         });
     }
+    let was_loaded = out.success();
     match fs::remove_file(&plist_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(CleanerError::io(&plist_path, err)),
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(CleanerError::io(&plist_path, err)),
     }
+    if prev_plist.is_none() && !was_loaded {
+        return Ok(BackendRollback::NoOp);
+    }
+    Ok(BackendRollback::Launchd {
+        plist_path,
+        prev_plist,
+        uid,
+        was_loaded,
+    })
 }
 
 fn is_launchd_not_loaded(out: &CommandOutput) -> bool {

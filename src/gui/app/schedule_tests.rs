@@ -1,12 +1,18 @@
+use super::workers::apply_schedule_edits;
 use super::*;
-use crate::core::platform::HostCapabilities;
+use crate::core::command::{CommandOutput, HostPlatform, MockCommandRunner};
+use crate::core::platform::{HostCapabilities, HostPaths, LinuxDistro};
+use crate::core::schedule::backend::systemd;
 use crate::core::schedule::{
     BackendStatus, EligibleModuleInfo, ModuleRunSummary, RunOutcome, ScheduleConfig,
-    ScheduleFrequency, ScheduleHistoryEntry, ScheduleProfile, ScheduleStatus, ScheduleTrigger,
-    ScheduledRunResult, SchedulerBackendKind, TimeOfDay, Weekday, compute_next_run,
+    ScheduleFrequency, ScheduleHistoryEntry, ScheduleProfile, ScheduleRuntime, ScheduleStatus,
+    ScheduleTrigger, ScheduledRunResult, SchedulerBackendKind, TimeOfDay, Weekday,
+    compute_next_run, disable, load_config, save_config,
 };
 use crate::core::types::{OptInKind, RiskLevel};
+use crate::gui::schedule_state::ScheduleEdit;
 use chrono::{Local, Utc};
+use std::path::PathBuf;
 
 fn make_test_app() -> App {
     let caps = HostCapabilities::nixos();
@@ -424,6 +430,16 @@ fn edits_are_ignored_while_loading_or_running_now() {
 }
 
 #[test]
+fn run_now_is_ignored_while_loading() {
+    let mut app = make_test_app();
+    app.schedule.is_loading = true;
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNow));
+    assert!(!app.schedule.is_running_now);
+    assert!(app.execution_logs.is_empty());
+}
+
+#[test]
 fn non_enabled_save_failure_rolls_back_and_recovers_on_retry_or_dismiss() {
     let mut app = make_test_app();
     let original_last_run = Utc::now() - chrono::TimeDelta::hours(6);
@@ -604,6 +620,56 @@ fn clear_history_clears_entries_and_handles_errors() {
 }
 
 #[test]
+fn clear_history_tracks_in_flight_state_and_blocks_concurrent_actions() {
+    let mut app = make_test_app();
+    app.schedule
+        .history
+        .push(sample_entry("run-1", RunOutcome::Success, 2048, vec![]));
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(app.schedule.is_clearing_history);
+
+    // Concurrent RunNow, Refresh, and duplicate ClearHistory are ignored while clearing.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNow));
+    assert!(!app.schedule.is_running_now);
+    assert!(app.execution_logs.is_empty());
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::Refresh));
+    assert!(!app.schedule.is_loading);
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(app.schedule.is_clearing_history);
+    assert_eq!(app.schedule.history.len(), 1);
+    assert!(app.execution_logs.is_empty());
+
+    // Error completion clears in-flight flag, preserves history, and records last_error.
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Err(
+        "io error".into(),
+    ))));
+    assert!(!app.schedule.is_clearing_history);
+    assert_eq!(app.schedule.history.len(), 1);
+    assert!(
+        app.schedule
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("io error"))
+    );
+
+    // Retry ClearHistory then succeed: clears in-flight flag, empties history, clears error.
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(app.schedule.is_clearing_history);
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert!(!app.schedule.is_clearing_history);
+    assert!(app.schedule.history.is_empty());
+    assert!(app.schedule.last_error.is_none());
+
+    // Empty history does not enter clearing state.
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(!app.schedule.is_clearing_history);
+}
+
+#[test]
 fn scheduled_view_builds_cleanly_across_states() {
     let mut app = make_test_app();
     // Paused empty state
@@ -651,4 +717,386 @@ fn scheduled_view_builds_cleanly_across_states() {
     app.schedule.save_status = ScheduleSaveStatus::Error("backend unavailable".into());
     app.schedule.last_error = Some("backend unavailable".into());
     let _ = app.view();
+}
+
+#[test]
+fn adjust_keep_generations_preserves_high_values_and_avoids_overflow() {
+    let cases = [
+        (Some(100), -1, Some(99), true),
+        (Some(100), 1, Some(100), false),
+        (Some(1), -1, Some(1), false),
+        (Some(50), 1, Some(50), false),
+        (Some(usize::MAX), -1, Some(usize::MAX - 1), true),
+        (Some(0), 0, Some(1), true),
+    ];
+
+    for (initial, delta, expected, should_save) in cases {
+        let mut app = make_test_app();
+        app.schedule.config.retention.keep_generations = initial;
+        let _ = app.update(Message::Schedule(ScheduleMessage::AdjustKeepGenerations(
+            delta,
+        )));
+        assert_eq!(
+            app.schedule.config.retention.keep_generations, expected,
+            "initial={initial:?}, delta={delta}"
+        );
+        assert_eq!(
+            app.schedule.save_revision,
+            u64::from(should_save),
+            "save_revision mismatch for initial={initial:?}, delta={delta}"
+        );
+        assert_eq!(
+            app.schedule.save_in_flight, should_save,
+            "save_in_flight mismatch for initial={initial:?}, delta={delta}"
+        );
+    }
+}
+
+fn mock_systemd_runner() -> MockCommandRunner {
+    MockCommandRunner::new()
+        .on_command(
+            "systemctl",
+            &["--user", "show-environment"],
+            Ok(CommandOutput::ok("PATH=/usr/bin")),
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "daemon-reload"],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "is-enabled", systemd::SYSTEMD_TIMER_NAME],
+            Ok(CommandOutput::ok("disabled\n")),
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME],
+            Ok(CommandOutput::ok("inactive\n")),
+        )
+}
+
+#[test]
+fn apply_schedule_edits_preserves_cli_disable_and_does_not_reenable_backend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let caps = HostCapabilities::linux(LinuxDistro::Other);
+    let rt = ScheduleRuntime::for_test(caps, host_paths, PathBuf::from("/usr/bin/bit-janitor"))
+        .unwrap()
+        .with_systemd_runtime(true);
+
+    // Seed an enabled Safe schedule on disk and load it into the open GUI.
+    let initial = ScheduleConfig {
+        enabled: true,
+        profile: ScheduleProfile::Safe,
+        ..ScheduleConfig::default()
+    };
+    save_config(&rt.paths.config_file, &initial).unwrap();
+
+    let mut app = make_test_app();
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(initial, vec![]),
+    ))));
+    assert!(app.schedule.config.enabled);
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Safe);
+
+    // User runs `bit-janitor schedule disable` via CLI while the GUI stays open.
+    let cli_runner = mock_systemd_runner();
+    let disabled = disable(&rt, &cli_runner).unwrap();
+    assert!(!disabled.config.enabled);
+
+    // Editing only the profile in the open GUI sends a patch edit, not the stale snapshot.
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Complete,
+    )));
+    assert_eq!(
+        app.schedule.in_flight_edits,
+        vec![ScheduleEdit::SetProfile(ScheduleProfile::Complete)]
+    );
+    let rev = app.schedule.save_revision;
+
+    let gui_runner = mock_systemd_runner();
+    let saved_status =
+        apply_schedule_edits(&rt, &gui_runner, &app.schedule.in_flight_edits).unwrap();
+
+    assert!(!saved_status.config.enabled);
+    assert_eq!(saved_status.config.profile, ScheduleProfile::Complete);
+
+    let persisted = load_config(&rt.paths.config_file).unwrap().unwrap();
+    assert!(!persisted.enabled);
+    assert_eq!(persisted.profile, ScheduleProfile::Complete);
+
+    let cmds = gui_runner.recorded_commands();
+    assert!(
+        !cmds.iter().any(|(prog, args)| {
+            prog == "systemctl"
+                && args == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        }),
+        "patch save must NOT re-enable the OS timer after CLI disable"
+    );
+    assert!(cmds.iter().any(|(prog, args)| {
+        prog == "systemctl" && args == &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    }));
+
+    // Applying the returned status reconciles the open GUI with enabled = false.
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev,
+        result: Ok(saved_status),
+    }));
+    assert!(!app.schedule.config.enabled);
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Complete);
+    assert!(!app.schedule.last_persisted_config.enabled);
+    assert_eq!(
+        app.schedule.last_persisted_config.profile,
+        ScheduleProfile::Complete
+    );
+}
+
+#[test]
+fn coalesced_failed_save_retains_in_flight_and_queued_edits_for_retry() {
+    let mut app = make_test_app();
+    let initial = ScheduleConfig {
+        enabled: true,
+        frequency: ScheduleFrequency::Weekly,
+        profile: ScheduleProfile::Safe,
+        ..ScheduleConfig::default()
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(initial, vec![]),
+    ))));
+
+    // Edit #1 starts save #1 in flight.
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Complete,
+    )));
+    let rev1 = app.schedule.save_revision;
+    assert_eq!(
+        app.schedule.in_flight_edits,
+        vec![ScheduleEdit::SetProfile(ScheduleProfile::Complete)]
+    );
+    assert!(app.schedule.queued_edits.is_empty());
+
+    // Edit #2 arrives while save #1 is in flight and queues behind it.
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetFrequency(
+        ScheduleFrequency::Daily,
+    )));
+    let rev2 = app.schedule.save_revision;
+    assert!(app.schedule.pending_save);
+    assert_eq!(
+        app.schedule.in_flight_edits,
+        vec![ScheduleEdit::SetProfile(ScheduleProfile::Complete)]
+    );
+    assert_eq!(
+        app.schedule.queued_edits,
+        vec![ScheduleEdit::SetFrequency(ScheduleFrequency::Daily)]
+    );
+
+    // Save #1 fails -> failed in-flight edit MUST be preserved before queued edit #2.
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev1,
+        result: Err("transient failure".into()),
+    }));
+    assert!(!app.schedule.pending_save);
+    assert!(app.schedule.save_in_flight);
+    assert!(app.schedule.queued_edits.is_empty());
+    assert_eq!(
+        app.schedule.in_flight_edits,
+        vec![
+            ScheduleEdit::SetProfile(ScheduleProfile::Complete),
+            ScheduleEdit::SetFrequency(ScheduleFrequency::Daily),
+        ]
+    );
+
+    // Combined save #2 also fails -> BOTH edits are retained in pending_retry_edits.
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev2,
+        result: Err("disk full".into()),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert!(app.schedule.in_flight_edits.is_empty());
+    assert_eq!(
+        app.schedule.pending_retry_edits,
+        Some(vec![
+            ScheduleEdit::SetProfile(ScheduleProfile::Complete),
+            ScheduleEdit::SetFrequency(ScheduleFrequency::Daily),
+        ])
+    );
+
+    // Retry replays BOTH edits in order.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RetrySave));
+    let retry_rev = app.schedule.save_revision;
+    assert!(app.schedule.pending_retry_edits.is_none());
+    assert!(app.schedule.save_in_flight);
+    assert_eq!(
+        app.schedule.in_flight_edits,
+        vec![
+            ScheduleEdit::SetProfile(ScheduleProfile::Complete),
+            ScheduleEdit::SetFrequency(ScheduleFrequency::Daily),
+        ]
+    );
+
+    let expected_cfg = app.schedule.config.clone();
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: retry_rev,
+        result: Ok(sample_status(expected_cfg, vec![])),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert!(app.schedule.in_flight_edits.is_empty());
+    assert!(app.schedule.pending_retry_edits.is_none());
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+}
+
+#[test]
+fn close_request_waits_for_queued_schedule_saves_before_clearing() {
+    let mut app = make_test_app();
+    let initial = ScheduleConfig {
+        enabled: true,
+        frequency: ScheduleFrequency::Weekly,
+        profile: ScheduleProfile::Safe,
+        ..ScheduleConfig::default()
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(initial, vec![]),
+    ))));
+
+    // Start save #1 and queue save #2 behind it.
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Complete,
+    )));
+    let rev1 = app.schedule.save_revision;
+    let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(false)));
+    let rev2 = app.schedule.save_revision;
+    assert!(app.schedule.save_in_flight);
+    assert!(app.schedule.pending_save);
+
+    // Close request while saving defers exit and opens the modal.
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+    // Rendering the schedule-saving modal variant must succeed cleanly.
+    let _ = app.view();
+
+    // First save finishing dispatches the queued disable; must NOT clear close flags yet.
+    let mut after_first = app.schedule.last_persisted_config.clone();
+    after_first.profile = ScheduleProfile::Complete;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev1,
+        result: Ok(sample_status(after_first, vec![])),
+    }));
+    assert!(app.schedule.save_in_flight);
+    assert!(!app.schedule.pending_save);
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+
+    // Final queued save succeeds -> clears close flags and settles to Saved.
+    let final_cfg = app.schedule.config.clone();
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev2,
+        result: Ok(sample_status(final_cfg, vec![])),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+    assert!(!app.schedule.last_persisted_config.enabled);
+}
+
+#[test]
+fn close_after_save_failure_clears_close_flags_and_preserves_error() {
+    let mut app = make_test_app();
+    let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(true)));
+    let rev = app.schedule.save_revision;
+
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+
+    // Save failure must cancel auto-close and dismiss the modal so the user sees the error banner.
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev,
+        result: Err("systemd --user unavailable".into()),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+    assert_eq!(
+        app.schedule.last_error.as_deref(),
+        Some("systemd --user unavailable")
+    );
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("systemd --user unavailable".into())
+    );
+}
+
+#[test]
+fn dismiss_and_force_close_clear_close_after_save_during_in_flight_save() {
+    let mut app = make_test_app();
+    let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(true)));
+    let rev = app.schedule.save_revision;
+
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+
+    // Dismissing the modal cancels deferred close; finishing the save leaves state clean.
+    let _ = app.update(Message::DismissCloseModal);
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+    assert!(app.schedule.save_in_flight);
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev,
+        result: Ok(sample_status(app.schedule.config.clone(), vec![])),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert!(!app.schedule.close_after_save);
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+
+    // Escape / dismiss_active_modal also clears close_after_save.
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Complete,
+    )));
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+    app.dismiss_active_modal();
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+
+    // ForceClose clears both close flags even while a save is still in flight.
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.save_in_flight);
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+
+    let _ = app.update(Message::ForceClose);
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+}
+
+#[test]
+fn run_now_finished_keeps_close_modal_open_when_close_after_save_is_pending() {
+    let mut app = make_test_app();
+    app.schedule.save_in_flight = true;
+    app.schedule.close_after_save = true;
+    app.show_close_during_clean_modal = true;
+    app.schedule.is_running_now = true;
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Ok(
+        ScheduledRunResult::SkippedNotEnabled,
+    ))));
+    assert!(!app.schedule.is_running_now);
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
 }

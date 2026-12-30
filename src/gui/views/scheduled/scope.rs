@@ -226,6 +226,15 @@ fn keep_stepper<'a>(keep: usize, interactive: bool) -> Element<'a, Message> {
     .into()
 }
 
+fn custom_age_label(current: Option<u64>) -> Option<String> {
+    let days = current?;
+    if AGE_PRESETS.iter().any(|&(preset, _)| preset == current) {
+        None
+    } else {
+        Some(format!("{days}d (custom)"))
+    }
+}
+
 fn age_preset_buttons(app: &App, interactive: bool) -> Element<'_, Message> {
     let current = app.schedule.config.retention.older_than_days;
     let mut buttons = row![].spacing(6).align_y(Alignment::Center);
@@ -238,6 +247,12 @@ fn age_preset_buttons(app: &App, interactive: bool) -> Element<'_, Message> {
             btn = btn.on_press(Message::Schedule(ScheduleMessage::SetOlderThanDays(preset)));
         }
         buttons = buttons.push(btn);
+    }
+    if let Some(label) = custom_age_label(current) {
+        let custom = button(text(label).size(12).font(theme::FONT_SANS_MEDIUM))
+            .padding([4, 10])
+            .style(theme::pill_filter_button(true));
+        buttons = buttons.push(custom);
     }
     buttons.into()
 }
@@ -435,4 +450,28 @@ fn safety_footer<'a>() -> Element<'a, Message> {
     .align_y(Alignment::Start)
     .width(Fill)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::custom_age_label;
+
+    #[test]
+    fn custom_age_label_none_for_presets_and_off() {
+        assert_eq!(custom_age_label(None), None);
+        assert_eq!(custom_age_label(Some(7)), None);
+        assert_eq!(custom_age_label(Some(14)), None);
+        assert_eq!(custom_age_label(Some(30)), None);
+        assert_eq!(custom_age_label(Some(90)), None);
+    }
+
+    #[test]
+    fn custom_age_label_formats_non_preset_days() {
+        assert_eq!(custom_age_label(Some(60)).as_deref(), Some("60d (custom)"));
+        assert_eq!(custom_age_label(Some(1)).as_deref(), Some("1d (custom)"));
+        assert_eq!(
+            custom_age_label(Some(365)).as_deref(),
+            Some("365d (custom)")
+        );
+    }
 }

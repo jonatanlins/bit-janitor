@@ -45,9 +45,13 @@ impl App {
             Message::SetLogFilter(filter) => self.log_filter = filter,
             Message::ClearLogs => self.execution_logs.clear(),
             Message::DismissBanner => self.banner_dismissed = true,
-            Message::DismissCloseModal => self.show_close_during_clean_modal = false,
+            Message::DismissCloseModal => {
+                self.show_close_during_clean_modal = false;
+                self.schedule.close_after_save = false;
+            }
             Message::ForceClose => {
                 self.show_close_during_clean_modal = false;
+                self.schedule.close_after_save = false;
                 self.cancel_active_scan();
                 return iced::exit();
             }
@@ -284,6 +288,12 @@ impl App {
 
     fn handle_close_requested(&mut self) -> Task<Message> {
         if self.phase == AppPhase::Cleaning || self.schedule.is_running_now {
+            self.show_close_during_clean_modal = true;
+            return Task::none();
+        }
+        if self.schedule.save_in_flight || self.schedule.pending_save {
+            self.cancel_active_scan();
+            self.schedule.close_after_save = true;
             self.show_close_during_clean_modal = true;
             return Task::none();
         }

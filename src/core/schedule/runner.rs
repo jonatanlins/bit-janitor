@@ -1,5 +1,6 @@
 use super::backend::{
-    apply_backend, detect_backend, disable_backend, inspect_backend, resolve_executable_path,
+    apply_backend_with_rollback, cleanup_alternate_backend_with_rollback, detect_backend,
+    disable_backend_with_rollback, inspect_backend, resolve_executable_path,
 };
 use super::calc::{compute_next_run, is_due, local_datetime_on};
 use super::model::{
@@ -7,8 +8,8 @@ use super::model::{
     ScheduleProfile, ScheduleStatus, ScheduleTrigger, ScheduledRunResult, SchedulerBackendKind,
 };
 use super::store::{
-    SchedulePaths, acquire_run_lock, append_history_entry, clear_history as clear_history_file,
-    load_config, load_history, save_config,
+    SchedulePaths, acquire_config_lock, acquire_run_lock, append_history_entry,
+    clear_history as clear_history_file, load_config, load_history, save_config,
 };
 use crate::core::Engine;
 use crate::core::cancel::CancelToken;
@@ -158,8 +159,9 @@ pub fn inspect_status(
 
 /// Validates, reconciles, applies to the OS scheduler backend, and persists `config`.
 ///
-/// Applies (or disables) the OS scheduler backend BEFORE writing `schedule.json` so a backend
-/// error never leaves persisted config falsely claiming `enabled: true`.
+/// Acquires the config lock so concurrent schedule mutations serialize cleanly, and applies (or
+/// disables) the OS scheduler backend BEFORE writing `schedule.json` so a backend error never
+/// leaves persisted config falsely claiming `enabled: true`.
 pub fn save_and_apply(
     runtime: &ScheduleRuntime,
     runner: &dyn CommandRunner,
@@ -168,15 +170,53 @@ pub fn save_and_apply(
     config.normalize();
     config.validate()?;
 
+    let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
     let existing = load_config(&runtime.paths.config_file)?;
     let now = runtime.now();
-    let reset_timer_state = reconcile_schedule_timestamps(&mut config, existing.as_ref(), now);
+    commit_config_under_lock(runtime, runner, config, existing.as_ref(), now)
+}
+
+/// Atomically loads the latest config under the config lock, applies `mutate`, validates,
+/// reconciles timestamps, updates the OS scheduler backend, and persists the result.
+///
+/// Serializes against concurrent `save_and_apply`, `update_and_apply`, `disable`, and post-run
+/// timestamp updates so partial edits never overwrite a concurrent disable with stale state.
+pub fn update_and_apply<F>(
+    runtime: &ScheduleRuntime,
+    runner: &dyn CommandRunner,
+    mutate: F,
+) -> Result<ScheduleStatus>
+where
+    F: FnOnce(&mut ScheduleConfig) -> Result<()>,
+{
+    let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
+    let existing = load_config(&runtime.paths.config_file)?;
+    let now = runtime.now();
+    let mut config = existing
+        .clone()
+        .unwrap_or_else(|| ScheduleConfig::default_at(now));
+    mutate(&mut config)?;
+    commit_config_under_lock(runtime, runner, config, existing.as_ref(), now)
+}
+
+fn commit_config_under_lock(
+    runtime: &ScheduleRuntime,
+    runner: &dyn CommandRunner,
+    mut config: ScheduleConfig,
+    existing: Option<&ScheduleConfig>,
+    now: DateTime<Local>,
+) -> Result<ScheduleStatus> {
+    config.normalize();
+    config.validate()?;
+    let history = load_history(&runtime.paths.history_file)?;
+
+    let reset_timer_state = reconcile_schedule_timestamps(&mut config, existing, now);
 
     let backend_kind = runtime.detect_backend(runner);
-    if config.enabled {
+    let primary_rollback = if config.enabled {
         let exe =
             resolve_executable_path(&runtime.host_paths, runtime.executable_override.as_deref())?;
-        apply_backend(
+        apply_backend_with_rollback(
             backend_kind,
             &runtime.paths,
             &config,
@@ -184,27 +224,66 @@ pub fn save_and_apply(
             runtime.uid,
             reset_timer_state,
             runner,
-        )?;
+        )?
     } else {
-        disable_backend(backend_kind, &runtime.paths, runtime.uid, runner)?;
+        disable_backend_with_rollback(backend_kind, &runtime.paths, runtime.uid, runner)?
+    };
+    let alt_rollback =
+        match cleanup_alternate_backend_with_rollback(backend_kind, &runtime.paths, runner) {
+            Ok(rb) => rb,
+            Err(err) => {
+                primary_rollback.restore(runner);
+                return Err(err);
+            }
+        };
+    if let Err(err) = save_config(&runtime.paths.config_file, &config) {
+        alt_rollback.restore(runner);
+        primary_rollback.restore(runner);
+        return Err(err);
     }
 
-    save_config(&runtime.paths.config_file, &config)?;
-    build_status(runtime, runner, config, backend_kind)
+    Ok(build_status_with_history(
+        runtime,
+        runner,
+        config,
+        backend_kind,
+        history,
+    ))
 }
 
 /// Disables the active schedule, unregisters it from the OS scheduler, and persists `enabled = false`.
 pub fn disable(runtime: &ScheduleRuntime, runner: &dyn CommandRunner) -> Result<ScheduleStatus> {
+    let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
     let now = runtime.now();
     let mut config =
         load_config(&runtime.paths.config_file)?.unwrap_or_else(|| ScheduleConfig::default_at(now));
+    let history = load_history(&runtime.paths.history_file)?;
     config.enabled = false;
     config.updated_at = now.with_timezone(&Utc);
 
     let backend_kind = runtime.detect_backend(runner);
-    disable_backend(backend_kind, &runtime.paths, runtime.uid, runner)?;
-    save_config(&runtime.paths.config_file, &config)?;
-    build_status(runtime, runner, config, backend_kind)
+    let primary_rollback =
+        disable_backend_with_rollback(backend_kind, &runtime.paths, runtime.uid, runner)?;
+    let alt_rollback =
+        match cleanup_alternate_backend_with_rollback(backend_kind, &runtime.paths, runner) {
+            Ok(rb) => rb,
+            Err(err) => {
+                primary_rollback.restore(runner);
+                return Err(err);
+            }
+        };
+    if let Err(err) = save_config(&runtime.paths.config_file, &config) {
+        alt_rollback.restore(runner);
+        primary_rollback.restore(runner);
+        return Err(err);
+    }
+    Ok(build_status_with_history(
+        runtime,
+        runner,
+        config,
+        backend_kind,
+        history,
+    ))
 }
 
 /// Clears all persisted run history entries.
@@ -265,10 +344,14 @@ pub fn run_scheduled_clean_cancellable(
     });
 
     if !dry_run {
-        append_history_entry(&runtime.paths.history_file, entry.clone())?;
-        if trigger == ScheduleTrigger::Scheduled {
-            persist_post_run_timestamps(runtime, &config, now, started_at, finished_at)?;
-        }
+        let history_res = append_history_entry(&runtime.paths.history_file, entry.clone());
+        let timestamp_res = if trigger == ScheduleTrigger::Scheduled {
+            persist_post_run_timestamps(runtime, &config, now, started_at, finished_at)
+        } else {
+            Ok(())
+        };
+        history_res?;
+        timestamp_res?;
     }
 
     Ok(ScheduledRunResult::Executed {
@@ -699,15 +782,17 @@ fn persist_post_run_timestamps(
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
 ) -> Result<()> {
+    let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
     let Some(mut latest) = load_config(&runtime.paths.config_file)? else {
         return Ok(());
     };
+    if cadence_changed(snapshot, &latest) {
+        return Ok(());
+    }
     let (run_anchor_time, run_anchor_date) =
         resolve_scheduled_run_anchor(snapshot, started_local, started_at);
     latest.last_scheduled_run_at = Some(run_anchor_time);
-    if !cadence_changed(snapshot, &latest) {
-        latest.anchor_date = run_anchor_date;
-    }
+    latest.anchor_date = run_anchor_date;
     latest.updated_at = finished_at;
     save_config(&runtime.paths.config_file, &latest)
 }
@@ -744,14 +829,30 @@ fn build_status(
     backend_kind: SchedulerBackendKind,
 ) -> Result<ScheduleStatus> {
     let history = load_history(&runtime.paths.history_file)?;
+    Ok(build_status_with_history(
+        runtime,
+        runner,
+        config,
+        backend_kind,
+        history,
+    ))
+}
+
+fn build_status_with_history(
+    runtime: &ScheduleRuntime,
+    runner: &dyn CommandRunner,
+    config: ScheduleConfig,
+    backend_kind: SchedulerBackendKind,
+    history: Vec<ScheduleHistoryEntry>,
+) -> ScheduleStatus {
     let backend = inspect_backend(backend_kind, &runtime.paths, runtime.uid, runner);
     let next_run_at = compute_next_run(&config, runtime.now());
     let eligible_modules = eligible_modules_for(&runtime.capabilities);
-    Ok(ScheduleStatus {
+    ScheduleStatus {
         config,
         backend,
         next_run_at,
         history,
         eligible_modules,
-    })
+    }
 }

@@ -145,7 +145,7 @@ bit-janitor clean --elevator sudo
 bit-janitor clean --elevator run0
 
 # Configure a weekly safe scheduled clean on Sundays at 03:00
-bit-janitor schedule set --enabled true --frequency weekly --weekday sun --time 03:00
+bit-janitor schedule set --enabled true --frequency weekly --weekday sun --time 03:00 --profile safe
 
 # Configure a complete clean every 2 days, keeping 5 generations and excluding trash
 bit-janitor schedule set --enabled true --frequency every-2-days --profile complete --keep 5 --exclude-module trash

@@ -6,6 +6,7 @@ use crate::core::schedule::*;
 use chrono::{NaiveDate, TimeZone, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicU64;
 
 fn sample_config(freq: ScheduleFrequency) -> ScheduleConfig {
@@ -392,10 +393,16 @@ fn systemd_clean_state_is_active_detection_and_rollback_work() {
     assert!(inspected.detail.contains("enabled but timer is inactive"));
     assert!(inspected.detail.contains("inactive"));
 
-    // 4. Rollback restores previous unit files when `enable --now` fails
+    // 4. Rollback restores previous unit files when `enable --now` fails,
+    //    and restarts the timer only if it was active before stopping it.
     let prior_service = fs::read_to_string(&service_path).unwrap();
     let prior_timer = fs::read_to_string(&timer_path).unwrap();
     let fail_enable = MockCommandRunner::new()
+        .on_command(
+            "systemctl",
+            &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME],
+            Ok(CommandOutput::ok("active\n")),
+        )
         .on_command(
             "systemctl",
             &["--user", "daemon-reload"],
@@ -418,6 +425,74 @@ fn systemd_clean_state_is_active_detection_and_rollback_work() {
     );
     assert_eq!(fs::read_to_string(&service_path).unwrap(), prior_service);
     assert_eq!(fs::read_to_string(&timer_path).unwrap(), prior_timer);
+    let rcmds = fail_enable.recorded_commands();
+    let is_active_idx = rcmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("is-active queried before stopping timer");
+    let stop_idx = rcmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "stop", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("stop called before daemon-reload");
+    let rollback_reload_idx = rcmds
+        .iter()
+        .rposition(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("rollback daemon-reload called");
+    let start_idx = rcmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "start", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("start called during rollback for previously active timer");
+    assert!(is_active_idx < stop_idx);
+    assert!(rollback_reload_idx < start_idx);
+
+    let fail_enable_inactive = MockCommandRunner::new()
+        .on_command_status(
+            "systemctl",
+            &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME],
+            CommandOutput {
+                status_code: 3,
+                stdout: "inactive\n".to_string(),
+                stderr: String::new(),
+            },
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "daemon-reload"],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command(
+            "systemctl",
+            &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME],
+            Err("Failed to enable unit".to_string()),
+        );
+    assert!(
+        systemd::apply(
+            &sched_paths,
+            &sample_config(ScheduleFrequency::Monthly),
+            Path::new("/usr/local/bin/bit-janitor"),
+            true,
+            &fail_enable_inactive,
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&service_path).unwrap(), prior_service);
+    assert_eq!(fs::read_to_string(&timer_path).unwrap(), prior_timer);
+    let icmds = fail_enable_inactive.recorded_commands();
+    assert!(icmds.iter().any(|(p, a)| {
+        p == "systemctl" && a == &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME]
+    }));
+    assert!(
+        !icmds.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "start", systemd::SYSTEMD_TIMER_NAME]
+        }),
+        "rollback must NOT start a timer that was inactive before stopping"
+    );
 
     // 5. disable runs `clean --what=state` AFTER `disable --now` and BEFORE `daemon-reload`
     let disable_runner = MockCommandRunner::new().with_available("systemctl");
@@ -486,15 +561,23 @@ fn cron_backend_preserves_user_entries_and_installs_via_temp_file() {
         "15 3 12 * *"
     );
 
+    let custom_paths = SchedulePaths {
+        config_file: PathBuf::from("/home/o'brien/.config/bit-janitor/schedule.json"),
+        history_file: PathBuf::from("/home/o'brien/.local/state/bit-janitor/schedule-history.json"),
+        lock_file: PathBuf::from("/home/o'brien/.local/state/bit-janitor/schedule.lock"),
+        systemd_user_dir: None,
+        launch_agents_dir: None,
+        log_file: PathBuf::from("/home/o'brien/.local/state/bit-janitor/scheduled-clean.log"),
+    };
     let line = cron::render_cron_command_line(
         &sample_config(ScheduleFrequency::Weekly),
         Path::new("/opt/my 100%/bit-janitor"),
-        Path::new("/home/o'brien/.local/state/bit-janitor/scheduled-clean.log"),
+        &custom_paths,
     )
     .unwrap();
     assert_eq!(
         line,
-        "15 3 * * 4 PATH=\"/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-/usr/bin:/bin}\" '/opt/my 100\\%/bit-janitor' schedule run --scheduled >> '/home/o'\\''brien/.local/state/bit-janitor/scheduled-clean.log' 2>&1"
+        "15 3 * * 4 PATH=\"/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-/usr/bin:/bin}\" XDG_CONFIG_HOME='/home/o'\\''brien/.config' XDG_STATE_HOME='/home/o'\\''brien/.local/state' '/opt/my 100'\\%'/bit-janitor' schedule run --scheduled >> '/home/o'\\''brien/.local/state/bit-janitor/scheduled-clean.log' 2>&1"
     );
 
     let existing = "0 1 * * * /usr/local/bin/backup.sh\n";
@@ -640,6 +723,186 @@ fn cron_rejects_unterminated_marker_handles_busybox_and_uses_crontab_r_when_empt
             .any(|(p, a)| p == "crontab" && a == &["-r"]),
         "expected `crontab -r` when disabling sole managed block"
     );
+}
+
+#[test]
+fn cron_shell_quote_escapes_percent_outside_single_quotes_for_busybox_and_cronie() {
+    let cases = [
+        ("/opt/100%/bit-janitor", r"'/opt/100'\%'/bit-janitor'"),
+        ("/tmp/a'b%c/log", r"'/tmp/a'\''b'\%'c/log'"),
+        ("%leading", r"''\%'leading'"),
+        ("trailing%", r"'trailing'\%''"),
+        ("/opt/100%%/bin", r"'/opt/100'\%''\%'/bin'"),
+        ("'%", r"''\'''\%''"),
+    ];
+
+    for (raw, expected) in cases {
+        let quoted = cron::cron_shell_quote(raw);
+        assert_eq!(quoted, expected, "unexpected cron quoting for {raw:?}");
+
+        // BusyBox cron passes the command directly to `/bin/sh` without unescaping `\%`.
+        let busybox_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s' {quoted}"))
+            .output()
+            .expect("invoke /bin/sh for BusyBox cron simulation");
+        assert!(
+            busybox_out.status.success(),
+            "BusyBox /bin/sh failed for {raw:?}: {}",
+            String::from_utf8_lossy(&busybox_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&busybox_out.stdout),
+            raw,
+            "BusyBox /bin/sh mismatch for {raw:?} (quoted: {quoted})"
+        );
+
+        // Cronie/Vixie cron unescapes `\%` to `%` before invoking `/bin/sh`.
+        let cronie_quoted = quoted.replace(r"\%", "%");
+        let cronie_out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s' {cronie_quoted}"))
+            .output()
+            .expect("invoke /bin/sh for Cronie cron simulation");
+        assert!(
+            cronie_out.status.success(),
+            "Cronie /bin/sh failed for {raw:?}: {}",
+            String::from_utf8_lossy(&cronie_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&cronie_out.stdout),
+            raw,
+            "Cronie /bin/sh mismatch for {raw:?} (cronie_quoted: {cronie_quoted})"
+        );
+    }
+}
+
+#[test]
+fn cron_render_preserves_custom_xdg_dirs_for_busybox_and_cronie() {
+    let cfg_home = "/home/o'brien/my 100% config";
+    let state_home = "/var/tmp/a'b 50% state";
+    let paths = SchedulePaths {
+        config_file: PathBuf::from(cfg_home).join("bit-janitor/schedule.json"),
+        history_file: PathBuf::from(state_home).join("bit-janitor/schedule-history.json"),
+        lock_file: PathBuf::from(state_home).join("bit-janitor/schedule.lock"),
+        systemd_user_dir: None,
+        launch_agents_dir: None,
+        log_file: PathBuf::from(state_home).join("bit-janitor/scheduled-clean.log"),
+    };
+    let line = cron::render_cron_command_line(
+        &sample_config(ScheduleFrequency::Daily),
+        Path::new("/opt/bin/bit-janitor"),
+        &paths,
+    )
+    .unwrap();
+
+    // Isolate the environment assignments prefix passed before the executable so `/bin/sh`
+    // evaluates the exact quoting emitted for BusyBox and Cronie cron.
+    let (assignments, _) = line
+        .split_once(" '/opt/bin/bit-janitor' schedule run --scheduled")
+        .expect("cron line must contain executable invocation");
+    let assignments = assignments
+        .strip_prefix("15 3 * * * ")
+        .expect("cron line must start with schedule expression");
+
+    for (variant, shell_prefix) in [
+        ("BusyBox", assignments.to_string()),
+        ("Cronie", assignments.replace(r"\%", "%")),
+    ] {
+        let out = Command::new("/bin/sh")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .arg("-c")
+            .arg(format!(
+                "{shell_prefix} /bin/sh -c 'printf \"%s\\n%s\" \"$XDG_CONFIG_HOME\" \"$XDG_STATE_HOME\"'"
+            ))
+            .output()
+            .expect("invoke /bin/sh for cron env simulation");
+        assert!(
+            out.status.success(),
+            "{variant} /bin/sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (got_cfg, got_state) = stdout
+            .split_once('\n')
+            .expect("expected two newline-separated env values");
+        assert_eq!(got_cfg, cfg_home, "{variant} XDG_CONFIG_HOME mismatch");
+        assert_eq!(got_state, state_home, "{variant} XDG_STATE_HOME mismatch");
+    }
+}
+
+#[test]
+fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
+    let begin = cron::CRON_BEGIN_MARKER;
+    let end = cron::CRON_END_MARKER;
+    let entry = "15 3 * * * '/usr/bin/bit-janitor' schedule run --scheduled";
+
+    // 1. Active unquoted CRON_TZ=UTC wraps entry with CRON_TZ= and restores CRON_TZ=UTC;
+    //    removal restores the exact original crontab.
+    let utc_crontab = "CRON_TZ=UTC\n0 1 * * * /usr/local/bin/backup.sh\n";
+    let utc_updated = cron::upsert_managed_cron_block(utc_crontab, entry).unwrap();
+    let expected_utc = format!("{utc_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ=UTC\n{end}\n");
+    assert_eq!(utc_updated, expected_utc);
+    let (restored, was_present) = cron::remove_managed_cron_block(&utc_updated).unwrap();
+    assert!(was_present);
+    assert_eq!(restored, utc_crontab);
+
+    // 2. Re-upserting an already CRON_TZ-isolated block is idempotent.
+    let reupserted = cron::upsert_managed_cron_block(&utc_updated, entry).unwrap();
+    assert_eq!(reupserted, expected_utc);
+    assert_eq!(reupserted.matches(begin).count(), 1);
+    assert_eq!(reupserted.matches(end).count(), 1);
+    assert_eq!(reupserted.lines().filter(|l| *l == "CRON_TZ=").count(), 1);
+    assert_eq!(
+        reupserted.lines().filter(|l| *l == "CRON_TZ=UTC").count(),
+        2
+    );
+
+    // 3. Quoted CRON_TZ value (and quoted name/whitespace around `=`) preserves raw RHS.
+    let quoted_crontab = "CRON_TZ=\"America/Sao_Paulo\"\n0 2 * * * /usr/local/bin/job.sh\n";
+    let quoted_updated = cron::upsert_managed_cron_block(quoted_crontab, entry).unwrap();
+    assert_eq!(
+        quoted_updated,
+        format!(
+            "{quoted_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ=\"America/Sao_Paulo\"\n{end}\n"
+        )
+    );
+
+    let quoted_lhs_crontab = "  \"CRON_TZ\" = 'Europe/Berlin'\n0 2 * * * /usr/local/bin/job.sh\n";
+    let quoted_lhs_updated = cron::upsert_managed_cron_block(quoted_lhs_crontab, entry).unwrap();
+    assert_eq!(
+        quoted_lhs_updated,
+        format!("{quoted_lhs_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ='Europe/Berlin'\n{end}\n")
+    );
+
+    // 4. CRON_TZ=UTC followed by clearing assignment emits NO CRON_TZ lines inside managed block.
+    for clear_line in [
+        "CRON_TZ=",
+        "CRON_TZ=   ",
+        "CRON_TZ=\"\"",
+        "CRON_TZ=''",
+        "CRON_TZ=\"  \"",
+    ] {
+        let cleared = format!("CRON_TZ=UTC\n0 1 * * * /bin/a\n{clear_line}\n0 2 * * * /bin/b\n");
+        let updated = cron::upsert_managed_cron_block(&cleared, entry).unwrap();
+        assert_eq!(
+            updated,
+            format!("{cleared}{begin}\n{entry}\n{end}\n"),
+            "clear assignment {clear_line:?} should suppress CRON_TZ isolation"
+        );
+    }
+
+    // 5. Crontab without CRON_TZ (including comments, job prefixes, and other vars) emits none.
+    let no_tz = "# CRON_TZ=UTC\nMY_CRON_TZ=UTC\n0 1 * * * CRON_TZ=UTC /usr/local/bin/job.sh\n";
+    let no_tz_updated = cron::upsert_managed_cron_block(no_tz, entry).unwrap();
+    assert_eq!(no_tz_updated, format!("{no_tz}{begin}\n{entry}\n{end}\n"));
+    let block_body = no_tz_updated
+        .split_once(begin)
+        .and_then(|(_, rest)| rest.split_once(end))
+        .map(|(body, _)| body)
+        .unwrap();
+    assert!(!block_body.contains("CRON_TZ"));
 }
 
 #[test]
@@ -831,6 +1094,15 @@ fn launchd_rolls_back_on_bootstrap_failure_and_propagates_real_bootout_errors() 
 fn validate_scheduler_path_rejects_relative_and_control_chars_and_nix_candidates_include_default() {
     let cfg = sample_config(ScheduleFrequency::Daily);
     let valid_log = Path::new("/var/log/bit-janitor.log");
+    let valid_exe = Path::new("/usr/bin/bit-janitor");
+    let valid_paths = SchedulePaths {
+        config_file: PathBuf::from("/home/alice/.config/bit-janitor/schedule.json"),
+        history_file: PathBuf::from("/home/alice/.local/state/bit-janitor/schedule-history.json"),
+        lock_file: PathBuf::from("/home/alice/.local/state/bit-janitor/schedule.lock"),
+        systemd_user_dir: None,
+        launch_agents_dir: None,
+        log_file: valid_log.to_path_buf(),
+    };
 
     for bad in [
         Path::new("bin/bit-janitor"),
@@ -849,17 +1121,52 @@ fn validate_scheduler_path_rejects_relative_and_control_chars_and_nix_candidates
         );
         assert!(
             matches!(
-                cron::render_cron_command_line(&cfg, bad, valid_log),
+                cron::render_cron_command_line(&cfg, bad, &valid_paths),
                 Err(CleanerError::InvalidConfig(_))
             ),
             "cron should reject exe {bad:?}"
         );
         assert!(
             matches!(
-                cron::render_cron_command_line(&cfg, Path::new("/usr/bin/bit-janitor"), bad),
+                cron::render_cron_command_line(
+                    &cfg,
+                    valid_exe,
+                    &SchedulePaths {
+                        log_file: bad.to_path_buf(),
+                        ..valid_paths.clone()
+                    }
+                ),
                 Err(CleanerError::InvalidConfig(_))
             ),
             "cron should reject log {bad:?}"
+        );
+        assert!(
+            matches!(
+                cron::render_cron_command_line(
+                    &cfg,
+                    valid_exe,
+                    &SchedulePaths {
+                        config_file: bad.join("bit-janitor/schedule.json"),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "cron should reject config_home {bad:?}"
+        );
+        assert!(
+            matches!(
+                cron::render_cron_command_line(
+                    &cfg,
+                    valid_exe,
+                    &SchedulePaths {
+                        history_file: bad.join("bit-janitor/schedule-history.json"),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "cron should reject state_home {bad:?}"
         );
         assert!(
             matches!(
@@ -867,6 +1174,37 @@ fn validate_scheduler_path_rejects_relative_and_control_chars_and_nix_candidates
                 Err(CleanerError::InvalidConfig(_))
             ),
             "launchd should reject {bad:?}"
+        );
+    }
+
+    for missing_parent in [Path::new("/schedule.json"), Path::new("schedule.json")] {
+        assert!(
+            matches!(
+                cron::render_cron_command_line(
+                    &cfg,
+                    valid_exe,
+                    &SchedulePaths {
+                        config_file: missing_parent.to_path_buf(),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "cron should reject config_file without config_home parent: {missing_parent:?}"
+        );
+        assert!(
+            matches!(
+                cron::render_cron_command_line(
+                    &cfg,
+                    valid_exe,
+                    &SchedulePaths {
+                        history_file: missing_parent.to_path_buf(),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "cron should reject history_file without state_home parent: {missing_parent:?}"
         );
     }
 

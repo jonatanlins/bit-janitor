@@ -1,4 +1,4 @@
-use super::validate_scheduler_path;
+use super::{BackendRollback, validate_scheduler_path};
 use crate::core::command::CommandRunner;
 use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
@@ -32,24 +32,52 @@ pub fn render_cron_expression(config: &ScheduleConfig) -> String {
     }
 }
 
-/// Renders the single cron entry line with safe system `PATH` and log redirection.
+/// Renders the single cron entry line with safe system `PATH`, XDG directories, and log redirection.
 pub fn render_cron_command_line(
     config: &ScheduleConfig,
     executable: &Path,
-    log_file: &Path,
+    paths: &SchedulePaths,
 ) -> Result<String> {
     let raw_exe = validate_scheduler_path(executable, "executable")?;
-    let raw_log = validate_scheduler_path(log_file, "log_file")?;
+    let raw_log = validate_scheduler_path(&paths.log_file, "log_file")?;
+    let config_home = paths
+        .config_file
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            CleanerError::InvalidConfig(format!(
+                "cannot resolve XDG_CONFIG_HOME from {}",
+                paths.config_file.display()
+            ))
+        })?;
+    let state_home = paths
+        .history_file
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            CleanerError::InvalidConfig(format!(
+                "cannot resolve XDG_STATE_HOME from {}",
+                paths.history_file.display()
+            ))
+        })?;
+    let raw_cfg_home = validate_scheduler_path(config_home, "config_home")?;
+    let raw_state_home = validate_scheduler_path(state_home, "state_home")?;
     let quoted_exe = cron_shell_quote(&raw_exe);
     let quoted_log = cron_shell_quote(&raw_log);
+    let quoted_cfg_home = cron_shell_quote(&raw_cfg_home);
+    let quoted_state_home = cron_shell_quote(&raw_state_home);
     let expr = render_cron_expression(config);
     Ok(format!(
-        "{expr} PATH=\"{CRON_SAFE_PATH}\" {quoted_exe} schedule run --scheduled >> {quoted_log} 2>&1"
+        "{expr} PATH=\"{CRON_SAFE_PATH}\" XDG_CONFIG_HOME={quoted_cfg_home} XDG_STATE_HOME={quoted_state_home} {quoted_exe} schedule run --scheduled >> {quoted_log} 2>&1"
     ))
 }
 
-fn cron_shell_quote(raw: &str) -> String {
-    let escaped = raw.replace('\'', "'\\''").replace('%', "\\%");
+/// Quotes a string for POSIX `/bin/sh` inside a crontab line.
+///
+/// Places `\%` outside single quotes so both BusyBox cron (which passes `\%` directly to
+/// `/bin/sh`) and Cronie/Vixie cron (which unescape `\%` to `%` first) yield the original value.
+pub(crate) fn cron_shell_quote(raw: &str) -> String {
+    let escaped = raw.replace('\'', "'\\''").replace('%', "'\\%'");
     format!("'{escaped}'")
 }
 
@@ -67,19 +95,69 @@ pub fn has_managed_cron_block(crontab: &str) -> bool {
     false
 }
 
+/// Returns the raw right-hand side of the last non-empty Cronie `CRON_TZ` assignment in `crontab`.
+///
+/// Returns `None` when no `CRON_TZ` assignment is present or when the last assignment clears it
+/// (empty, whitespace-only, `""`, or `''`).
+fn active_cron_tz_assignment(crontab: &str) -> Option<&str> {
+    let mut active = None;
+    for line in crontab.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, after_eq)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let is_cron_tz = matches!(lhs.trim_end(), "CRON_TZ" | "'CRON_TZ'" | "\"CRON_TZ\"");
+        if !is_cron_tz {
+            continue;
+        }
+        let raw_rhs = after_eq.trim();
+        let effective = raw_rhs
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                raw_rhs
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(raw_rhs);
+        active = if effective.trim().is_empty() {
+            None
+        } else {
+            Some(raw_rhs)
+        };
+    }
+    active
+}
+
 /// Inserts or idempotently replaces the managed cron block while preserving all other lines.
+///
+/// When the preceding crontab leaves a non-empty Cronie `CRON_TZ` assignment active, resets
+/// `CRON_TZ=` for BitJanitor's entry and restores the previous value afterward so BitJanitor always
+/// schedules in the host's local timezone without altering later user jobs.
 ///
 /// Fails loudly with [`CleanerError::ParseError`] if an existing `# BEGIN` marker is missing its
 /// closing `# END` marker.
 pub fn upsert_managed_cron_block(existing: &str, entry_line: &str) -> Result<String> {
     let (mut out, _) = remove_managed_cron_block(existing)?;
+    let prev_tz = active_cron_tz_assignment(&out).map(str::to_owned);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     out.push_str(CRON_BEGIN_MARKER);
     out.push('\n');
+    if prev_tz.is_some() {
+        out.push_str("CRON_TZ=\n");
+    }
     out.push_str(entry_line);
     out.push('\n');
+    if let Some(prev_tz_rhs) = prev_tz {
+        out.push_str("CRON_TZ=");
+        out.push_str(&prev_tz_rhs);
+        out.push('\n');
+    }
     out.push_str(CRON_END_MARKER);
     out.push('\n');
     Ok(out)
@@ -132,13 +210,27 @@ pub fn apply(
     executable: &Path,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
-    let entry_line = render_cron_command_line(config, executable, &paths.log_file)?;
+    apply_with_rollback(paths, config, executable, runner).map(|_| ())
+}
+
+pub(crate) fn apply_with_rollback(
+    paths: &SchedulePaths,
+    config: &ScheduleConfig,
+    executable: &Path,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
+    let entry_line = render_cron_command_line(config, executable, paths)?;
     if let Some(log_parent) = paths.log_file.parent() {
         fs::create_dir_all(log_parent).map_err(|e| CleanerError::io(log_parent, e))?;
     }
-    let existing = read_user_crontab(runner)?;
-    let updated = upsert_managed_cron_block(&existing, &entry_line)?;
-    install_user_crontab(paths, &updated, runner)
+    let (prev_crontab, had_crontab) = read_user_crontab_with_presence(runner)?;
+    let updated = upsert_managed_cron_block(&prev_crontab, &entry_line)?;
+    install_user_crontab(paths, &updated, runner)?;
+    Ok(BackendRollback::Cron {
+        paths: paths.clone(),
+        prev_crontab,
+        had_crontab,
+    })
 }
 
 /// Removes BitJanitor's managed block from the user crontab if present.
@@ -146,10 +238,17 @@ pub fn apply(
 /// When removing the managed block leaves no remaining crontab entries, removes the empty crontab
 /// cleanly via `crontab -r` instead of installing an empty file.
 pub fn disable(paths: &SchedulePaths, runner: &dyn CommandRunner) -> Result<()> {
-    let existing = read_user_crontab(runner)?;
-    let (updated, was_present) = remove_managed_cron_block(&existing)?;
+    disable_with_rollback(paths, runner).map(|_| ())
+}
+
+pub(crate) fn disable_with_rollback(
+    paths: &SchedulePaths,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
+    let (prev_crontab, had_crontab) = read_user_crontab_with_presence(runner)?;
+    let (updated, was_present) = remove_managed_cron_block(&prev_crontab)?;
     if !was_present {
-        return Ok(());
+        return Ok(BackendRollback::NoOp);
     }
     if updated.trim().is_empty() {
         let out = runner.run_allow_nonzero("crontab", &["-r"])?;
@@ -161,9 +260,18 @@ pub fn disable(paths: &SchedulePaths, runner: &dyn CommandRunner) -> Result<()> 
                 stderr: out.combined().trim().to_string(),
             });
         }
-        return Ok(());
+        return Ok(BackendRollback::Cron {
+            paths: paths.clone(),
+            prev_crontab,
+            had_crontab,
+        });
     }
-    install_user_crontab(paths, &updated, runner)
+    install_user_crontab(paths, &updated, runner)?;
+    Ok(BackendRollback::Cron {
+        paths: paths.clone(),
+        prev_crontab,
+        had_crontab,
+    })
 }
 
 /// Inspects whether BitJanitor's managed block is currently registered in user crontab.
@@ -192,13 +300,17 @@ pub fn inspect(runner: &dyn CommandRunner) -> BackendStatus {
 }
 
 fn read_user_crontab(runner: &dyn CommandRunner) -> Result<String> {
+    read_user_crontab_with_presence(runner).map(|(contents, _)| contents)
+}
+
+fn read_user_crontab_with_presence(runner: &dyn CommandRunner) -> Result<(String, bool)> {
     let out = runner.run_allow_nonzero("crontab", &["-l"])?;
     if out.success() {
-        return Ok(out.stdout);
+        return Ok((out.stdout, true));
     }
     let combined = out.combined();
     if is_missing_crontab_message(&combined) {
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
     Err(CleanerError::CommandFailed {
         program: "crontab".to_string(),
@@ -214,7 +326,7 @@ fn is_missing_crontab_message(combined: &str) -> bool {
         || (lower.contains("can't open") && lower.contains("no such file"))
 }
 
-fn install_user_crontab(
+pub(super) fn install_user_crontab(
     paths: &SchedulePaths,
     contents: &str,
     runner: &dyn CommandRunner,

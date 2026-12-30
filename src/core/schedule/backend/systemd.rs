@@ -1,4 +1,7 @@
-use super::{read_optional_file, restore_or_remove, validate_scheduler_path};
+use super::{
+    BackendRollback, read_optional_file, restore_or_remove, restore_symlink,
+    validate_scheduler_path,
+};
 use crate::core::command::CommandRunner;
 use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
@@ -101,12 +104,24 @@ pub fn apply(
     reset_timer_state: bool,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
-    let (service_path, timer_path) = unit_paths(paths)?;
+    apply_with_rollback(paths, config, executable, reset_timer_state, runner).map(|_| ())
+}
+
+pub(crate) fn apply_with_rollback(
+    paths: &SchedulePaths,
+    config: &ScheduleConfig,
+    executable: &Path,
+    reset_timer_state: bool,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
+    let (service_path, timer_path, wants_symlink_path) = unit_and_wants_paths(paths)?;
     let service_body = render_service_unit(executable)?;
     let timer_body = render_timer_unit(config);
 
     let prev_service = read_optional_file(&service_path)?;
     let prev_timer = read_optional_file(&timer_path)?;
+    let prev_wants_target = fs::read_link(&wants_symlink_path).ok();
+    let was_enabled = wants_symlink_path.symlink_metadata().is_ok();
     let had_previous_timer = prev_timer.is_some();
 
     write_atomic(&service_path, service_body.as_bytes())?;
@@ -115,8 +130,10 @@ pub fn apply(
         return Err(err);
     }
 
+    let mut was_active = false;
     let activate = (|| -> Result<()> {
         if reset_timer_state && had_previous_timer {
+            was_active = query_timer_active_state(runner).0;
             let _ = runner.run_allow_nonzero("systemctl", &["--user", "stop", SYSTEMD_TIMER_NAME]);
         }
         runner.run("systemctl", &["--user", "daemon-reload"])?;
@@ -137,16 +154,39 @@ pub fn apply(
         restore_or_remove(&service_path, prev_service.as_deref());
         restore_or_remove(&timer_path, prev_timer.as_deref());
         let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
+        if was_active {
+            let _ = runner.run_allow_nonzero("systemctl", &["--user", "start", SYSTEMD_TIMER_NAME]);
+        }
         return Err(err);
     }
-    Ok(())
+    Ok(BackendRollback::Systemd {
+        service_path,
+        timer_path,
+        wants_symlink_path,
+        prev_service,
+        prev_timer,
+        prev_wants_target,
+        was_enabled,
+        was_active,
+    })
 }
 
 /// Disables the systemd user timer, cleans persistent timer state, deletes managed unit files,
 /// and reloads systemd.
 pub fn disable(paths: &SchedulePaths, runner: &dyn CommandRunner) -> Result<()> {
-    let (service_path, timer_path) = unit_paths(paths)?;
-    let had_files = service_path.exists() || timer_path.exists();
+    disable_with_rollback(paths, runner).map(|_| ())
+}
+
+pub(crate) fn disable_with_rollback(
+    paths: &SchedulePaths,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
+    let (service_path, timer_path, wants_symlink_path) = unit_and_wants_paths(paths)?;
+    let prev_service = read_optional_file(&service_path)?;
+    let prev_timer = read_optional_file(&timer_path)?;
+    let prev_wants_target = fs::read_link(&wants_symlink_path).ok();
+    let was_enabled = wants_symlink_path.symlink_metadata().is_ok();
+    let had_files = prev_service.is_some() || prev_timer.is_some();
 
     let out = runner.run_allow_nonzero(
         "systemctl",
@@ -177,12 +217,59 @@ pub fn disable(paths: &SchedulePaths, runner: &dyn CommandRunner) -> Result<()> 
     if had_files || out.success() {
         runner.run("systemctl", &["--user", "daemon-reload"])?;
     }
-    Ok(())
+    if !had_files {
+        return Ok(BackendRollback::NoOp);
+    }
+    Ok(BackendRollback::Systemd {
+        service_path,
+        timer_path,
+        wants_symlink_path,
+        prev_service,
+        prev_timer,
+        prev_wants_target,
+        was_enabled,
+        was_active: false,
+    })
+}
+
+/// Removes stale managed unit files and the `timers.target.wants` enablement symlink without
+/// invoking `systemctl`.
+///
+/// Used when `detect_backend` selects `cron` because `systemd --user` is unavailable.
+pub(crate) fn cleanup_stale_unit_files_with_rollback(
+    paths: &SchedulePaths,
+) -> Result<BackendRollback> {
+    let (service_path, timer_path, wants_symlink_path) = unit_and_wants_paths(paths)?;
+    let prev_service = read_optional_file(&service_path)?;
+    let prev_timer = read_optional_file(&timer_path)?;
+    let prev_wants_target = fs::read_link(&wants_symlink_path).ok();
+    if prev_service.is_none() && prev_timer.is_none() && prev_wants_target.is_none() {
+        return Ok(BackendRollback::NoOp);
+    }
+    if let Err(err) = remove_if_present(&wants_symlink_path)
+        .and_then(|()| remove_if_present(&timer_path))
+        .and_then(|()| remove_if_present(&service_path))
+    {
+        restore_or_remove(&service_path, prev_service.as_deref());
+        restore_or_remove(&timer_path, prev_timer.as_deref());
+        if let Some(target) = prev_wants_target.as_deref() {
+            restore_symlink(&wants_symlink_path, target);
+        }
+        return Err(err);
+    }
+    Ok(BackendRollback::StaleSystemdFiles {
+        service_path,
+        timer_path,
+        wants_symlink_path,
+        prev_service,
+        prev_timer,
+        prev_wants_target,
+    })
 }
 
 /// Inspects unit installation plus `systemctl --user is-enabled` and `is-active` status.
 pub fn inspect(paths: &SchedulePaths, runner: &dyn CommandRunner) -> BackendStatus {
-    let Ok((service_path, timer_path)) = unit_paths(paths) else {
+    let Ok((service_path, timer_path, _)) = unit_and_wants_paths(paths) else {
         return BackendStatus {
             backend: SchedulerBackendKind::SystemdUser,
             installed: false,
@@ -262,13 +349,17 @@ fn format_inspect_detail(
     }
 }
 
-fn unit_paths(paths: &SchedulePaths) -> Result<(PathBuf, PathBuf)> {
+fn unit_and_wants_paths(paths: &SchedulePaths) -> Result<(PathBuf, PathBuf, PathBuf)> {
     let dir = paths.systemd_user_dir.as_deref().ok_or_else(|| {
         CleanerError::InvalidConfig(
             "systemd user unit directory is not configured for this platform".to_string(),
         )
     })?;
-    Ok((dir.join(SYSTEMD_SERVICE_NAME), dir.join(SYSTEMD_TIMER_NAME)))
+    Ok((
+        dir.join(SYSTEMD_SERVICE_NAME),
+        dir.join(SYSTEMD_TIMER_NAME),
+        dir.join("timers.target.wants").join(SYSTEMD_TIMER_NAME),
+    ))
 }
 
 fn is_missing_unit_message(combined: &str) -> bool {

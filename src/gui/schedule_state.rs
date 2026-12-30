@@ -7,6 +7,197 @@ use crate::core::schedule::{
 use crate::core::types::OptInKind;
 use chrono::{DateTime, Utc};
 
+const MIN_KEEP_GENERATIONS: usize = 1;
+const MAX_KEEP_GENERATIONS: usize = 50;
+const MIN_DAY_OF_MONTH: i16 = 1;
+const MAX_DAY_OF_MONTH: i16 = 28;
+
+/// Single user-initiated schedule mutation replayed onto the latest persisted config at save time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleEdit {
+    ToggleEnabled(bool),
+    SetFrequency(ScheduleFrequency),
+    SetWeekday(Weekday),
+    AdjustDayOfMonth(i8),
+    SetTime(TimeOfDay),
+    AdjustHour(i8),
+    AdjustMinute(i8),
+    SetProfile(ScheduleProfile),
+    AdjustKeepGenerations(isize),
+    SetOlderThanDays(Option<u64>),
+    ToggleModule { module_id: String, included: bool },
+    ToggleOptIn { kind: OptInKind, enabled: bool },
+}
+
+impl ScheduleEdit {
+    /// Extracts an interactive config edit from a [`ScheduleMessage`], if the message mutates config.
+    pub fn from_message(msg: ScheduleMessage) -> Option<Self> {
+        match msg {
+            ScheduleMessage::ToggleEnabled(enabled) => Some(Self::ToggleEnabled(enabled)),
+            ScheduleMessage::SetFrequency(freq) => Some(Self::SetFrequency(freq)),
+            ScheduleMessage::SetWeekday(day) => Some(Self::SetWeekday(day)),
+            ScheduleMessage::AdjustDayOfMonth(delta) => Some(Self::AdjustDayOfMonth(delta)),
+            ScheduleMessage::SetTime(time) => Some(Self::SetTime(time)),
+            ScheduleMessage::AdjustHour(delta) => Some(Self::AdjustHour(delta)),
+            ScheduleMessage::AdjustMinute(delta) => Some(Self::AdjustMinute(delta)),
+            ScheduleMessage::SetProfile(profile) => Some(Self::SetProfile(profile)),
+            ScheduleMessage::AdjustKeepGenerations(delta) => {
+                Some(Self::AdjustKeepGenerations(delta))
+            }
+            ScheduleMessage::SetOlderThanDays(days) => Some(Self::SetOlderThanDays(days)),
+            ScheduleMessage::ToggleModule {
+                module_id,
+                included,
+            } => Some(Self::ToggleModule {
+                module_id,
+                included,
+            }),
+            ScheduleMessage::ToggleOptIn { kind, enabled } => {
+                Some(Self::ToggleOptIn { kind, enabled })
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies this edit to `config`.
+    ///
+    /// Returns `Some(reanchor)` when the config changed (`reanchor == true` when cadence/time/enable
+    /// changed), or `None` when the edit was a no-op or rejected.
+    pub fn apply(&self, config: &mut ScheduleConfig) -> Option<bool> {
+        match self {
+            Self::ToggleEnabled(enabled) => toggle_enabled(config, *enabled),
+            Self::SetFrequency(freq) => set_frequency(config, *freq),
+            Self::SetWeekday(day) => set_weekday(config, *day),
+            Self::AdjustDayOfMonth(delta) => adjust_day_of_month(config, *delta),
+            Self::SetTime(time) => set_time(config, *time),
+            Self::AdjustHour(delta) => adjust_hour(config, *delta),
+            Self::AdjustMinute(delta) => adjust_minute(config, *delta),
+            Self::SetProfile(profile) => set_profile(config, *profile),
+            Self::AdjustKeepGenerations(delta) => adjust_keep_generations(config, *delta),
+            Self::SetOlderThanDays(days) => set_older_than_days(config, *days),
+            Self::ToggleModule {
+                module_id,
+                included,
+            } => toggle_module(config, module_id, *included),
+            Self::ToggleOptIn { kind, enabled } => toggle_opt_in(config, *kind, *enabled),
+        }
+    }
+}
+
+fn toggle_enabled(config: &mut ScheduleConfig, enabled: bool) -> Option<bool> {
+    (config.enabled != enabled).then(|| {
+        config.enabled = enabled;
+        enabled
+    })
+}
+
+fn set_frequency(config: &mut ScheduleConfig, freq: ScheduleFrequency) -> Option<bool> {
+    (config.frequency != freq).then(|| {
+        config.frequency = freq;
+        true
+    })
+}
+
+fn set_weekday(config: &mut ScheduleConfig, day: Weekday) -> Option<bool> {
+    (config.weekday != day).then(|| {
+        config.weekday = day;
+        true
+    })
+}
+
+fn adjust_day_of_month(config: &mut ScheduleConfig, delta: i8) -> Option<bool> {
+    let updated = (i16::from(config.day_of_month) + i16::from(delta))
+        .clamp(MIN_DAY_OF_MONTH, MAX_DAY_OF_MONTH) as u8;
+    (config.day_of_month != updated).then(|| {
+        config.day_of_month = updated;
+        true
+    })
+}
+
+fn set_time(config: &mut ScheduleConfig, time: TimeOfDay) -> Option<bool> {
+    (time.validate().is_ok() && config.time != time).then(|| {
+        config.time = time;
+        true
+    })
+}
+
+fn adjust_hour(config: &mut ScheduleConfig, delta: i8) -> Option<bool> {
+    let updated = (i16::from(config.time.hour) + i16::from(delta)).rem_euclid(24) as u8;
+    (config.time.hour != updated).then(|| {
+        config.time.hour = updated;
+        true
+    })
+}
+
+fn adjust_minute(config: &mut ScheduleConfig, delta: i8) -> Option<bool> {
+    let updated = (i16::from(config.time.minute) + i16::from(delta)).rem_euclid(60) as u8;
+    (config.time.minute != updated).then(|| {
+        config.time.minute = updated;
+        true
+    })
+}
+
+fn set_profile(config: &mut ScheduleConfig, profile: ScheduleProfile) -> Option<bool> {
+    (config.profile != profile).then(|| {
+        config.profile = profile;
+        false
+    })
+}
+
+fn adjust_keep_generations(config: &mut ScheduleConfig, delta: isize) -> Option<bool> {
+    let current = config.retention.keep_generations.unwrap_or(5);
+    let updated = if delta < 0 {
+        current
+            .saturating_sub(delta.unsigned_abs())
+            .max(MIN_KEEP_GENERATIONS)
+    } else {
+        current
+            .saturating_add(delta.unsigned_abs())
+            .min(current.max(MAX_KEEP_GENERATIONS))
+            .max(MIN_KEEP_GENERATIONS)
+    };
+    (config.retention.keep_generations != Some(updated)).then(|| {
+        config.retention.keep_generations = Some(updated);
+        false
+    })
+}
+
+fn set_older_than_days(config: &mut ScheduleConfig, days: Option<u64>) -> Option<bool> {
+    (config.retention.older_than_days != days).then(|| {
+        config.retention.older_than_days = days;
+        false
+    })
+}
+
+fn toggle_module(config: &mut ScheduleConfig, module_id: &str, included: bool) -> Option<bool> {
+    let currently_excluded = config.excluded_modules.iter().any(|id| id == module_id);
+    if included && currently_excluded {
+        config.excluded_modules.retain(|id| id != module_id);
+        Some(false)
+    } else if !included && !currently_excluded {
+        config.excluded_modules.push(module_id.to_string());
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn toggle_opt_in(config: &mut ScheduleConfig, kind: OptInKind, enabled: bool) -> Option<bool> {
+    if !kind.is_unprivileged() {
+        return None;
+    }
+    let present = config.opt_ins.contains(&kind);
+    if enabled && !present {
+        config.opt_ins.push(kind);
+        Some(false)
+    } else if !enabled && present {
+        config.opt_ins.retain(|&k| k != kind);
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ScheduleSaveStatus {
     #[default]
@@ -76,14 +267,19 @@ pub struct ScheduleUiState {
     pub eligible_modules: Vec<EligibleModuleInfo>,
     pub is_loading: bool,
     pub is_running_now: bool,
+    pub is_clearing_history: bool,
     pub save_revision: u64,
     pub save_in_flight: bool,
     pub pending_save: bool,
+    pub close_after_save: bool,
     pub save_status: ScheduleSaveStatus,
     pub last_error: Option<String>,
     pub last_run_banner: Option<ScheduleRunBanner>,
     pub last_persisted_config: ScheduleConfig,
     pub pending_retry_config: Option<ScheduleConfig>,
+    pub in_flight_edits: Vec<ScheduleEdit>,
+    pub queued_edits: Vec<ScheduleEdit>,
+    pub pending_retry_edits: Option<Vec<ScheduleEdit>>,
     pub backend_mode: ScheduleBackendMode,
 }
 
@@ -99,13 +295,18 @@ impl Default for ScheduleUiState {
             eligible_modules: Vec::new(),
             is_loading: false,
             is_running_now: false,
+            is_clearing_history: false,
             save_revision: 0,
             save_in_flight: false,
             pending_save: false,
+            close_after_save: false,
             save_status: ScheduleSaveStatus::Idle,
             last_error: None,
             last_run_banner: None,
             pending_retry_config: None,
+            in_flight_edits: Vec::new(),
+            queued_edits: Vec::new(),
+            pending_retry_edits: None,
             backend_mode: ScheduleBackendMode::LiveHost,
         }
     }
@@ -138,6 +339,7 @@ impl ScheduleUiState {
         self.eligible_modules = status.eligible_modules;
         self.last_error = None;
         self.pending_retry_config = None;
+        self.pending_retry_edits = None;
         self.save_status = ScheduleSaveStatus::Idle;
     }
 

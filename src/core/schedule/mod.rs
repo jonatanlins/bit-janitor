@@ -23,9 +23,9 @@ pub use model::{
 };
 pub use runner::{
     ScheduleRuntime, clear_history, disable, eligible_modules_for, inspect_status,
-    run_scheduled_clean, run_scheduled_clean_cancellable, save_and_apply,
+    run_scheduled_clean, run_scheduled_clean_cancellable, save_and_apply, update_and_apply,
 };
 pub use store::{
-    SchedulePaths, ScheduleRunLock, acquire_run_lock, append_history_entry, load_config,
-    load_history, save_config, write_atomic,
+    ScheduleConfigLock, SchedulePaths, ScheduleRunLock, acquire_config_lock, acquire_run_lock,
+    append_history_entry, load_config, load_history, save_config, write_atomic,
 };

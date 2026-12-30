@@ -68,23 +68,32 @@ fn history_header(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .width(Fill);
     if count > 0 {
-        header = header.push(clear_history_button(!app.schedule.is_running_now));
+        let enabled = !app.schedule.is_clearing_history
+            && !app.schedule.is_running_now
+            && !app.schedule.is_loading;
+        header = header.push(clear_history_button(
+            enabled,
+            app.schedule.is_clearing_history,
+        ));
     }
     header.into()
 }
 
-fn clear_history_button<'a>(enabled: bool) -> Element<'a, Message> {
+fn clear_history_button<'a>(enabled: bool, is_clearing: bool) -> Element<'a, Message> {
     let icon_color = if enabled {
         theme::ON_SURFACE
     } else {
         theme::OUTLINE
     };
+    let label = if is_clearing {
+        "Clearing..."
+    } else {
+        "Clear History"
+    };
     let mut btn = button(
         row![
             icons::icon(icons::DELETE, 13.0, icon_color),
-            text("Clear History")
-                .size(12)
-                .font(theme::FONT_SANS_SEMIBOLD),
+            text(label).size(12).font(theme::FONT_SANS_SEMIBOLD),
         ]
         .spacing(6)
         .align_y(Alignment::Center),

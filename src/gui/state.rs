@@ -209,6 +209,7 @@ impl App {
     pub(crate) fn dismiss_active_modal(&mut self) {
         if self.show_close_during_clean_modal {
             self.show_close_during_clean_modal = false;
+            self.schedule.close_after_save = false;
         } else if self.show_confirm_modal {
             self.show_confirm_modal = false;
         }

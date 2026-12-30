@@ -273,13 +273,11 @@ fn run_status<W: Write>(
 
 fn run_set<W: Write>(args: ScheduleSetArgs, runtime: &CliRuntime, stdout: &mut W) -> Result<()> {
     let sched_rt = runtime.resolve_schedule_runtime()?;
-    let now = sched_rt.now();
-    let mut config = schedule::load_config(&sched_rt.paths.config_file)?
-        .unwrap_or_else(|| ScheduleConfig::default_at(now));
-
-    apply_set_args(&mut config, &args, &sched_rt.capabilities)?;
-    let status = schedule::save_and_apply(&sched_rt, runtime.scan_ctx.runner.as_ref(), config)?;
-    write_status_output(stdout, &status, now, args.json)
+    let status =
+        schedule::update_and_apply(&sched_rt, runtime.scan_ctx.runner.as_ref(), |config| {
+            apply_set_args(config, &args, &sched_rt.capabilities)
+        })?;
+    write_status_output(stdout, &status, sched_rt.now(), args.json)
 }
 
 fn run_disable<W: Write>(

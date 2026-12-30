@@ -1,20 +1,15 @@
 use crate::core::format::format_bytes;
 use crate::core::schedule::{
-    RunOutcome, ScheduleConfig, ScheduleFrequency, ScheduleHistoryEntry, ScheduleProfile,
-    ScheduleStatus, ScheduledRunResult, TimeOfDay, Weekday, compute_next_run, local_datetime_on,
+    RunOutcome, ScheduleConfig, ScheduleHistoryEntry, ScheduleStatus, ScheduledRunResult,
+    compute_next_run, local_datetime_on,
 };
 use crate::core::sys::primary_disk_usage;
-use crate::core::types::OptInKind;
+use crate::gui::schedule_state::ScheduleEdit;
 use crate::gui::state::{
     App, AppPhase, LogCategory, Message, ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus,
 };
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use iced::Task;
-
-const MIN_KEEP_GENERATIONS: isize = 1;
-const MAX_KEEP_GENERATIONS: isize = 50;
-const MIN_DAY_OF_MONTH: i16 = 1;
-const MAX_DAY_OF_MONTH: i16 = 28;
 
 impl App {
     pub(super) fn handle_schedule_message(&mut self, msg: ScheduleMessage) -> Task<Message> {
@@ -45,13 +40,16 @@ impl App {
         if self.schedule.is_loading || self.schedule.is_running_now {
             return Task::none();
         }
-        let Some(reanchor) = apply_config_edit(&mut self.schedule.config, msg) else {
+        let Some(edit) = ScheduleEdit::from_message(msg) else {
             return Task::none();
         };
-        self.commit_schedule_edit(reanchor)
+        let Some(reanchor) = edit.apply(&mut self.schedule.config) else {
+            return Task::none();
+        };
+        self.commit_schedule_edit(edit, reanchor)
     }
 
-    fn commit_schedule_edit(&mut self, reanchor: bool) -> Task<Message> {
+    fn commit_schedule_edit(&mut self, edit: ScheduleEdit, reanchor: bool) -> Task<Message> {
         let now = Local::now();
         if reanchor {
             self.schedule.config.last_scheduled_run_at = None;
@@ -62,23 +60,29 @@ impl App {
         self.schedule.next_run_at = compute_next_run(&self.schedule.config, now);
         self.schedule.last_error = None;
         self.schedule.pending_retry_config = None;
-        self.dispatch_schedule_save()
+        self.schedule.pending_retry_edits = None;
+        self.dispatch_schedule_save(vec![edit])
     }
 
-    fn dispatch_schedule_save(&mut self) -> Task<Message> {
+    fn dispatch_schedule_save(&mut self, edits: Vec<ScheduleEdit>) -> Task<Message> {
         self.schedule.save_revision = self.schedule.save_revision.wrapping_add(1);
         self.schedule.save_status = ScheduleSaveStatus::Saving;
         if self.schedule.save_in_flight {
+            self.schedule.queued_edits.extend(edits);
             self.schedule.pending_save = true;
             return Task::none();
         }
         self.schedule.save_in_flight = true;
         self.schedule.pending_save = false;
-        self.spawn_save_schedule_task(self.schedule.config.clone(), self.schedule.save_revision)
+        self.schedule.in_flight_edits = edits.clone();
+        self.spawn_save_schedule_task(edits, self.schedule.save_revision)
     }
 
     fn handle_schedule_refresh(&mut self) -> Task<Message> {
-        if self.schedule.is_loading || self.schedule.save_in_flight {
+        if self.schedule.is_loading
+            || self.schedule.save_in_flight
+            || self.schedule.is_clearing_history
+        {
             return Task::none();
         }
         self.schedule.is_loading = true;
@@ -116,6 +120,9 @@ impl App {
         if self.schedule.is_loading || self.schedule.is_running_now {
             return Task::none();
         }
+        let Some(edits) = self.schedule.pending_retry_edits.take() else {
+            return Task::none();
+        };
         if let Some(cfg) = self.schedule.pending_retry_config.take() {
             self.schedule.config = cfg;
         }
@@ -123,7 +130,7 @@ impl App {
         self.schedule.config.updated_at = now.with_timezone(&Utc);
         self.schedule.next_run_at = compute_next_run(&self.schedule.config, now);
         self.schedule.last_error = None;
-        self.dispatch_schedule_save()
+        self.dispatch_schedule_save(edits)
     }
 
     fn handle_schedule_saved(
@@ -132,19 +139,22 @@ impl App {
         result: Result<ScheduleStatus, String>,
     ) -> Task<Message> {
         if self.schedule.pending_save {
-            if let Ok(status) = result {
+            let next_edits = if let Ok(status) = result {
                 self.schedule.last_persisted_config = status.config;
                 self.schedule.backend = Some(status.backend);
                 self.schedule.history = status.history;
                 self.schedule.eligible_modules = status.eligible_modules;
-            }
+                std::mem::take(&mut self.schedule.queued_edits)
+            } else {
+                let mut combined = std::mem::take(&mut self.schedule.in_flight_edits);
+                combined.extend(std::mem::take(&mut self.schedule.queued_edits));
+                combined
+            };
             self.schedule.pending_save = false;
             self.schedule.save_in_flight = true;
             self.schedule.save_status = ScheduleSaveStatus::Saving;
-            return self.spawn_save_schedule_task(
-                self.schedule.config.clone(),
-                self.schedule.save_revision,
-            );
+            self.schedule.in_flight_edits = next_edits.clone();
+            return self.spawn_save_schedule_task(next_edits, self.schedule.save_revision);
         }
 
         if revision != self.schedule.save_revision {
@@ -154,16 +164,32 @@ impl App {
         self.schedule.save_in_flight = false;
         match result {
             Ok(status) => {
+                self.schedule.in_flight_edits.clear();
                 self.schedule.apply_status(status);
                 self.schedule.save_status = ScheduleSaveStatus::Saved;
+                if self.schedule.close_after_save {
+                    self.schedule.close_after_save = false;
+                    if self.phase != AppPhase::Cleaning && !self.schedule.is_running_now {
+                        self.show_close_during_clean_modal = false;
+                        return iced::exit();
+                    }
+                }
             }
-            Err(err) => self.record_schedule_save_error(err),
+            Err(err) => {
+                self.record_schedule_save_error(err);
+                self.schedule.close_after_save = false;
+                if self.phase != AppPhase::Cleaning && !self.schedule.is_running_now {
+                    self.show_close_during_clean_modal = false;
+                }
+            }
         }
         Task::none()
     }
 
     fn record_schedule_save_error(&mut self, err: String) {
         self.schedule.pending_retry_config = Some(self.schedule.config.clone());
+        self.schedule.pending_retry_edits =
+            Some(std::mem::take(&mut self.schedule.in_flight_edits));
         self.schedule.config = self.schedule.last_persisted_config.clone();
         self.schedule.next_run_at = compute_next_run(&self.schedule.config, Local::now());
         self.schedule.save_status = ScheduleSaveStatus::Error(err.clone());
@@ -177,8 +203,10 @@ impl App {
 
     fn handle_schedule_run_now(&mut self) -> Task<Message> {
         if self.schedule.is_running_now
+            || self.schedule.is_loading
             || self.phase == AppPhase::Cleaning
             || self.schedule.save_in_flight
+            || self.schedule.is_clearing_history
         {
             return Task::none();
         }
@@ -198,7 +226,7 @@ impl App {
         result: Result<ScheduledRunResult, String>,
     ) -> Task<Message> {
         self.schedule.is_running_now = false;
-        if self.phase != AppPhase::Cleaning {
+        if self.phase != AppPhase::Cleaning && !self.schedule.close_after_save {
             self.show_close_during_clean_modal = false;
         }
         self.disk_usage = primary_disk_usage().ok().or(self.disk_usage);
@@ -255,13 +283,19 @@ impl App {
     }
 
     fn handle_schedule_clear_history(&mut self) -> Task<Message> {
-        if self.schedule.history.is_empty() || self.schedule.is_running_now {
+        if self.schedule.history.is_empty()
+            || self.schedule.is_running_now
+            || self.schedule.is_clearing_history
+            || self.schedule.is_loading
+        {
             return Task::none();
         }
+        self.schedule.is_clearing_history = true;
         self.spawn_clear_schedule_history_task()
     }
 
     fn handle_schedule_history_cleared(&mut self, result: Result<(), String>) -> Task<Message> {
+        self.schedule.is_clearing_history = false;
         match result {
             Ok(()) => {
                 self.schedule.history.clear();
@@ -282,6 +316,7 @@ impl App {
     fn dismiss_schedule_error(&mut self) {
         self.schedule.last_error = None;
         self.schedule.pending_retry_config = None;
+        self.schedule.pending_retry_edits = None;
         if matches!(self.schedule.save_status, ScheduleSaveStatus::Error(_)) {
             self.schedule.save_status = ScheduleSaveStatus::Idle;
         }
@@ -298,136 +333,5 @@ fn optimistic_anchor_date(config: &ScheduleConfig, now: DateTime<Local>) -> Naiv
         }
     } else {
         today
-    }
-}
-
-/// Applies an interactive schedule edit to `config`.
-///
-/// Returns `Some(reanchor)` when the config changed (`reanchor == true` when cadence/time/enable
-/// changed), or `None` when the edit was a no-op.
-fn apply_config_edit(config: &mut ScheduleConfig, msg: ScheduleMessage) -> Option<bool> {
-    match msg {
-        ScheduleMessage::ToggleEnabled(enabled) => toggle_enabled(config, enabled),
-        ScheduleMessage::SetFrequency(freq) => set_frequency(config, freq),
-        ScheduleMessage::SetWeekday(day) => set_weekday(config, day),
-        ScheduleMessage::AdjustDayOfMonth(delta) => adjust_day_of_month(config, delta),
-        ScheduleMessage::SetTime(time) => set_time(config, time),
-        ScheduleMessage::AdjustHour(delta) => adjust_hour(config, delta),
-        ScheduleMessage::AdjustMinute(delta) => adjust_minute(config, delta),
-        ScheduleMessage::SetProfile(profile) => set_profile(config, profile),
-        ScheduleMessage::AdjustKeepGenerations(delta) => adjust_keep_generations(config, delta),
-        ScheduleMessage::SetOlderThanDays(days) => set_older_than_days(config, days),
-        ScheduleMessage::ToggleModule {
-            module_id,
-            included,
-        } => toggle_module(config, &module_id, included),
-        ScheduleMessage::ToggleOptIn { kind, enabled } => toggle_opt_in(config, kind, enabled),
-        _ => None,
-    }
-}
-
-fn toggle_enabled(config: &mut ScheduleConfig, enabled: bool) -> Option<bool> {
-    (config.enabled != enabled).then(|| {
-        config.enabled = enabled;
-        enabled
-    })
-}
-
-fn set_frequency(config: &mut ScheduleConfig, freq: ScheduleFrequency) -> Option<bool> {
-    (config.frequency != freq).then(|| {
-        config.frequency = freq;
-        true
-    })
-}
-
-fn set_weekday(config: &mut ScheduleConfig, day: Weekday) -> Option<bool> {
-    (config.weekday != day).then(|| {
-        config.weekday = day;
-        true
-    })
-}
-
-fn adjust_day_of_month(config: &mut ScheduleConfig, delta: i8) -> Option<bool> {
-    let updated = (i16::from(config.day_of_month) + i16::from(delta))
-        .clamp(MIN_DAY_OF_MONTH, MAX_DAY_OF_MONTH) as u8;
-    (config.day_of_month != updated).then(|| {
-        config.day_of_month = updated;
-        true
-    })
-}
-
-fn set_time(config: &mut ScheduleConfig, time: TimeOfDay) -> Option<bool> {
-    (time.validate().is_ok() && config.time != time).then(|| {
-        config.time = time;
-        true
-    })
-}
-
-fn adjust_hour(config: &mut ScheduleConfig, delta: i8) -> Option<bool> {
-    let updated = (i16::from(config.time.hour) + i16::from(delta)).rem_euclid(24) as u8;
-    (config.time.hour != updated).then(|| {
-        config.time.hour = updated;
-        true
-    })
-}
-
-fn adjust_minute(config: &mut ScheduleConfig, delta: i8) -> Option<bool> {
-    let updated = (i16::from(config.time.minute) + i16::from(delta)).rem_euclid(60) as u8;
-    (config.time.minute != updated).then(|| {
-        config.time.minute = updated;
-        true
-    })
-}
-
-fn set_profile(config: &mut ScheduleConfig, profile: ScheduleProfile) -> Option<bool> {
-    (config.profile != profile).then(|| {
-        config.profile = profile;
-        false
-    })
-}
-
-fn adjust_keep_generations(config: &mut ScheduleConfig, delta: isize) -> Option<bool> {
-    let current = config.retention.keep_generations.unwrap_or(5);
-    let updated =
-        (current as isize + delta).clamp(MIN_KEEP_GENERATIONS, MAX_KEEP_GENERATIONS) as usize;
-    (config.retention.keep_generations != Some(updated)).then(|| {
-        config.retention.keep_generations = Some(updated);
-        false
-    })
-}
-
-fn set_older_than_days(config: &mut ScheduleConfig, days: Option<u64>) -> Option<bool> {
-    (config.retention.older_than_days != days).then(|| {
-        config.retention.older_than_days = days;
-        false
-    })
-}
-
-fn toggle_module(config: &mut ScheduleConfig, module_id: &str, included: bool) -> Option<bool> {
-    let currently_excluded = config.excluded_modules.iter().any(|id| id == module_id);
-    if included && currently_excluded {
-        config.excluded_modules.retain(|id| id != module_id);
-        Some(false)
-    } else if !included && !currently_excluded {
-        config.excluded_modules.push(module_id.to_string());
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn toggle_opt_in(config: &mut ScheduleConfig, kind: OptInKind, enabled: bool) -> Option<bool> {
-    if !kind.is_unprivileged() {
-        return None;
-    }
-    let present = config.opt_ins.contains(&kind);
-    if enabled && !present {
-        config.opt_ins.push(kind);
-        Some(false)
-    } else if !enabled && present {
-        config.opt_ins.retain(|&k| k != kind);
-        Some(false)
-    } else {
-        None
     }
 }

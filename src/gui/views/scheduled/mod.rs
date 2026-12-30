@@ -35,9 +35,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
 fn scheduled_top_bar(app: &App) -> Element<'_, Message> {
     let schedule = &app.schedule;
-    let can_refresh = !schedule.is_loading && !schedule.save_in_flight && !schedule.is_running_now;
-    let can_run_now =
-        !schedule.is_running_now && app.phase != AppPhase::Cleaning && !schedule.save_in_flight;
+    let can_refresh = !schedule.is_loading
+        && !schedule.save_in_flight
+        && !schedule.is_running_now
+        && !schedule.is_clearing_history;
+    let can_run_now = !schedule.is_loading
+        && !schedule.is_running_now
+        && app.phase != AppPhase::Cleaning
+        && !schedule.save_in_flight
+        && !schedule.is_clearing_history;
 
     let refresh_btn = action_button(
         icons::REFRESH,

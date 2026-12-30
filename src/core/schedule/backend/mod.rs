@@ -10,7 +10,139 @@ use crate::core::platform::HostPaths;
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+/// Captured prior OS scheduler state used to roll back a completed backend mutation if a
+/// subsequent step (alternate-backend cleanup or `save_config`) fails.
+#[derive(Debug)]
+pub(crate) enum BackendRollback {
+    Systemd {
+        service_path: PathBuf,
+        timer_path: PathBuf,
+        wants_symlink_path: PathBuf,
+        prev_service: Option<Vec<u8>>,
+        prev_timer: Option<Vec<u8>>,
+        prev_wants_target: Option<PathBuf>,
+        was_enabled: bool,
+        was_active: bool,
+    },
+    Cron {
+        paths: SchedulePaths,
+        prev_crontab: String,
+        had_crontab: bool,
+    },
+    Launchd {
+        plist_path: PathBuf,
+        prev_plist: Option<Vec<u8>>,
+        uid: u32,
+        was_loaded: bool,
+    },
+    StaleSystemdFiles {
+        service_path: PathBuf,
+        timer_path: PathBuf,
+        wants_symlink_path: PathBuf,
+        prev_service: Option<Vec<u8>>,
+        prev_timer: Option<Vec<u8>>,
+        prev_wants_target: Option<PathBuf>,
+    },
+    NoOp,
+}
+
+impl BackendRollback {
+    /// Best-effort restoration of the previously active OS scheduler state.
+    ///
+    /// Ignores rollback errors so callers always return the original failure.
+    pub(crate) fn restore(&self, runner: &dyn CommandRunner) {
+        match self {
+            Self::Systemd {
+                service_path,
+                timer_path,
+                wants_symlink_path,
+                prev_service,
+                prev_timer,
+                prev_wants_target,
+                was_enabled,
+                was_active,
+            } => {
+                if prev_timer.is_some() && *was_enabled {
+                    restore_or_remove(service_path, prev_service.as_deref());
+                    restore_or_remove(timer_path, prev_timer.as_deref());
+                    if let Some(target) = prev_wants_target.as_deref() {
+                        restore_symlink(wants_symlink_path, target);
+                    }
+                    let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
+                    let _ = runner.run_allow_nonzero(
+                        "systemctl",
+                        &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME],
+                    );
+                } else if prev_timer.is_some() && *was_active {
+                    restore_or_remove(service_path, prev_service.as_deref());
+                    restore_or_remove(timer_path, prev_timer.as_deref());
+                    restore_or_remove_symlink(wants_symlink_path, prev_wants_target.as_deref());
+                    let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
+                    let _ = runner.run_allow_nonzero(
+                        "systemctl",
+                        &["--user", "start", systemd::SYSTEMD_TIMER_NAME],
+                    );
+                } else {
+                    let _ = runner.run_allow_nonzero(
+                        "systemctl",
+                        &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME],
+                    );
+                    restore_or_remove(service_path, prev_service.as_deref());
+                    restore_or_remove(timer_path, prev_timer.as_deref());
+                    restore_or_remove_symlink(wants_symlink_path, prev_wants_target.as_deref());
+                    let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
+                }
+            }
+            Self::Cron {
+                paths,
+                prev_crontab,
+                had_crontab,
+            } => {
+                if !had_crontab && prev_crontab.trim().is_empty() {
+                    let _ = runner.run_allow_nonzero("crontab", &["-r"]);
+                } else {
+                    let _ = cron::install_user_crontab(paths, prev_crontab, runner);
+                }
+            }
+            Self::Launchd {
+                plist_path,
+                prev_plist,
+                uid,
+                was_loaded,
+            } => {
+                let domain = format!("gui/{uid}");
+                let service = format!("{domain}/{}", launchd::LAUNCHD_LABEL);
+                let plist_str = plist_path.to_string_lossy().into_owned();
+                let _ = runner.run_allow_nonzero("launchctl", &["bootout", service.as_str()]);
+                restore_or_remove(plist_path, prev_plist.as_deref());
+                if prev_plist.is_some() && *was_loaded {
+                    let _ = runner.run_allow_nonzero(
+                        "launchctl",
+                        &["bootstrap", domain.as_str(), plist_str.as_str()],
+                    );
+                }
+            }
+            Self::StaleSystemdFiles {
+                service_path,
+                timer_path,
+                wants_symlink_path,
+                prev_service,
+                prev_timer,
+                prev_wants_target,
+            } => {
+                restore_or_remove(service_path, prev_service.as_deref());
+                restore_or_remove(timer_path, prev_timer.as_deref());
+                if let Some(target) = prev_wants_target.as_deref() {
+                    restore_symlink(wants_symlink_path, target);
+                }
+            }
+            Self::NoOp => {}
+        }
+    }
+}
 
 /// Rejects empty, relative, non-UTF-8, or control-character paths that could inject syntax into
 /// unit files, crontabs, or plists.
@@ -157,12 +289,35 @@ pub fn apply_backend(
     reset_timer_state: bool,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
+    apply_backend_with_rollback(
+        kind,
+        paths,
+        config,
+        executable,
+        uid,
+        reset_timer_state,
+        runner,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn apply_backend_with_rollback(
+    kind: SchedulerBackendKind,
+    paths: &SchedulePaths,
+    config: &ScheduleConfig,
+    executable: &Path,
+    uid: u32,
+    reset_timer_state: bool,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
     match kind {
         SchedulerBackendKind::SystemdUser => {
-            systemd::apply(paths, config, executable, reset_timer_state, runner)
+            systemd::apply_with_rollback(paths, config, executable, reset_timer_state, runner)
         }
-        SchedulerBackendKind::Cron => cron::apply(paths, config, executable, runner),
-        SchedulerBackendKind::Launchd => launchd::apply(paths, config, executable, uid, runner),
+        SchedulerBackendKind::Cron => cron::apply_with_rollback(paths, config, executable, runner),
+        SchedulerBackendKind::Launchd => {
+            launchd::apply_with_rollback(paths, config, executable, uid, runner)
+        }
         SchedulerBackendKind::Unavailable => Err(CleanerError::SchedulerUnavailable(
             unavailable_detail(paths),
         )),
@@ -176,11 +331,53 @@ pub fn disable_backend(
     uid: u32,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
+    disable_backend_with_rollback(kind, paths, uid, runner).map(|_| ())
+}
+
+pub(crate) fn disable_backend_with_rollback(
+    kind: SchedulerBackendKind,
+    paths: &SchedulePaths,
+    uid: u32,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
     match kind {
-        SchedulerBackendKind::SystemdUser => systemd::disable(paths, runner),
-        SchedulerBackendKind::Cron => cron::disable(paths, runner),
-        SchedulerBackendKind::Launchd => launchd::disable(paths, uid, runner),
-        SchedulerBackendKind::Unavailable => Ok(()),
+        SchedulerBackendKind::SystemdUser => systemd::disable_with_rollback(paths, runner),
+        SchedulerBackendKind::Cron => cron::disable_with_rollback(paths, runner),
+        SchedulerBackendKind::Launchd => launchd::disable_with_rollback(paths, uid, runner),
+        SchedulerBackendKind::Unavailable => Ok(BackendRollback::NoOp),
+    }
+}
+
+/// Removes any stale BitJanitor-managed trigger left on the alternate Linux scheduler backend.
+///
+/// When `systemd --user` is active, removes any leftover managed cron block (if `crontab` is
+/// installed). When `cron` is active, deletes leftover systemd unit files and the
+/// `timers.target.wants` symlink without invoking `systemctl`.
+pub fn cleanup_alternate_backend(
+    active: SchedulerBackendKind,
+    paths: &SchedulePaths,
+    runner: &dyn CommandRunner,
+) -> Result<()> {
+    cleanup_alternate_backend_with_rollback(active, paths, runner).map(|_| ())
+}
+
+pub(crate) fn cleanup_alternate_backend_with_rollback(
+    active: SchedulerBackendKind,
+    paths: &SchedulePaths,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
+    match active {
+        SchedulerBackendKind::SystemdUser => {
+            if runner.command_exists("crontab") {
+                cron::disable_with_rollback(paths, runner)
+            } else {
+                Ok(BackendRollback::NoOp)
+            }
+        }
+        SchedulerBackendKind::Cron => systemd::cleanup_stale_unit_files_with_rollback(paths),
+        SchedulerBackendKind::Launchd | SchedulerBackendKind::Unavailable => {
+            Ok(BackendRollback::NoOp)
+        }
     }
 }
 
@@ -205,6 +402,23 @@ pub(super) fn restore_or_remove(path: &Path, previous: Option<&[u8]>) {
         Some(bytes) => {
             let _ = write_atomic(path, bytes);
         }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(super) fn restore_symlink(path: &Path, target: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(path);
+    let _ = symlink(target, path);
+}
+
+fn restore_or_remove_symlink(path: &Path, target: Option<&Path>) {
+    match target {
+        Some(t) => restore_symlink(path, t),
         None => {
             let _ = fs::remove_file(path);
         }
