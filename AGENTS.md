@@ -4,9 +4,9 @@
 
 **BitJanitor (`bit-janitor`)** is an open-source (MIT) Nix-first disk-cleaning and maintenance application for NixOS, Linux, and macOS, written 100% in Rust with an Iced GUI and a built-in `clap` CLI.
 
-- **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md); cross-distro extensions in [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md); macOS support in [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md); capability-aware multi-OS registry and resilient batching in [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md); systemd `run0` and setuid `pkexec` validation in [ADR-0005](./docs/adr/0005-systemd-run0-privilege-escalation.md)) with strict internal module boundaries:
-  - `src/core/` — Core cleaning engine (`HostCapabilities`, `CleanerModule`, `CommandRunner`, safety guards, and modular cleaners), decoupled from UI and CLI.
-  - `src/cli/` — `clap` CLI frontend (`modules`, `scan`, `clean`, `--elevator auto|run0|pkexec|osascript|sudo`, `--include-*` opt-in flags) and JSON/human output formatters.
+- **Structure:** Single Cargo crate at the repository root (approved in [ADR-0001](./docs/adr/0001-initial-architecture.md); cross-distro extensions in [ADR-0002](./docs/adr/0002-cross-distro-linux-and-privilege-escalation.md); macOS support in [ADR-0003](./docs/adr/0003-macos-support-and-cross-platform-privileges.md); capability-aware multi-OS registry and resilient batching in [ADR-0004](./docs/adr/0004-multi-os-module-registry-and-resilient-batching.md); systemd `run0` and setuid `pkexec` validation in [ADR-0005](./docs/adr/0005-systemd-run0-privilege-escalation.md); strictly read-only disk analyzer in [ADR-0006](./docs/adr/0006-disk-analyzer.md)) with strict internal module boundaries:
+  - `src/core/` — Core cleaning engine (`HostCapabilities`, `CleanerModule`, `CommandRunner`, safety guards, and modular cleaners) and `src/core/analyzer/` (strictly read-only disk space analyzer engine, arena tree, dual metrics, and observational insights), decoupled from UI and CLI.
+  - `src/cli/` — `clap` CLI frontend (`modules`, `scan`, `clean`, `analyze`, `--elevator auto|run0|pkexec|osascript|sudo`, `--include-*` opt-in flags) and JSON/human output formatters.
   - `src/gui/` — Iced 0.14 GUI frontend gated behind the `gui` Cargo feature (`default = ["gui"]`).
   - `nix/` — Flake module-evaluation check helpers imported by `flake.nix`.
   - `packaging/` — Cross-platform packaging definitions (`aur/`, `rpm/`, `macos/`, `homebrew/`).
@@ -51,6 +51,7 @@ nix build --no-link .#default .#cli
 
 - Never commit or push directly to `main`—always work on a separate Conventional Branch (`feature/`, `bugfix/`, `hotfix/`, `chore/`) and merge via a Pull Request.
 - Never run the GUI as root, delete files directly inside `/nix/store` or `/var/lib/{rpm,dnf,pacman,flatpak}` or `/var/cache/pacman/pkg`, or perform blanket deletion of `~/Library/Caches/*` or `~/Library/Logs/*`.
+- Keep the Disk Analyzer (`src/core/analyzer/`, `bit-janitor analyze`, `src/gui/views/analyzer/`) strictly read-only: never delete/modify/move files, never invoke cleaners or add delete controls, and never emit copy suggesting or advising file deletion.
 - Do not modify files outside the scope of the request (except for fixing outdated documentation under Documentation Hygiene).
 - Do not disable lint rules or skip tests to make CI pass.
 - Do not invent APIs, environment variables, or file paths—verify in the codebase first.

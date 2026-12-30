@@ -10,8 +10,9 @@ See the ADRs for core design decisions:
 [ADR-0001](./adr/0001-initial-architecture.md) (initial architecture),
 [ADR-0002](./adr/0002-cross-distro-linux-and-privilege-escalation.md) (cross-distro Linux),
 [ADR-0003](./adr/0003-macos-support-and-cross-platform-privileges.md) (macOS),
-[ADR-0004](./adr/0004-multi-os-module-registry-and-resilient-batching.md) (capability-aware registry & resilient batching), and
-[ADR-0005](./adr/0005-systemd-run0-privilege-escalation.md) (systemd `run0` & setuid `pkexec`).
+[ADR-0004](./adr/0004-multi-os-module-registry-and-resilient-batching.md) (capability-aware registry & resilient batching),
+[ADR-0005](./adr/0005-systemd-run0-privilege-escalation.md) (systemd `run0` & setuid `pkexec`), and
+[ADR-0006](./adr/0006-disk-analyzer.md) (strictly read-only disk analyzer & observational insights).
 
 ## Module Boundaries
 
@@ -29,12 +30,13 @@ See the ADRs for core design decisions:
     - Cross-platform core: `containers/`, `dev_caches/`, `system_temp/`, `trash/`.
     - Linux distros: `fedora_dnf/`, `arch_pacman/`, `opensuse_zypper/`, `snapper/`, `flatpak/`, `coredumps/`.
     - macOS: `macos_homebrew/`, `macos_xcode/`, `macos_apfs_snapshots/`, `macos_app_caches/`.
+  - `analyzer/` (`classify.rs`, `insights.rs`, `scanner.rs`, `types.rs`) — Strictly read-only, arena-backed (`AnalysisTree`), bounded (`max_files_per_dir`, `max_nodes`), cooperative-cancellable directory analyzer recording both `allocated_bytes` and `apparent_bytes`, deduplicating Unix hardlinks, skipping virtual/firmlink mounts, and emitting neutral observational `AnalyzerInsight` items (`compute_insights`). Never imports `safety/` or `command/`.
   - `Engine` (`src/core/mod.rs`) — Capability-filtered registry (`for_capabilities`, `all_modules`, `default_modules`). `scan_all` and `clean_all` isolate unexpected per-module errors (propagating only `Cancelled`) and reconcile privileged tasks from a single elevated batch.
-- **`src/cli/` (`bit_janitor::cli`)** — `clap` frontend (`args.rs` with flattened `PolicyArgs`, `commands.rs` with injectable runtime seam and cached preview reuse, and `output/` human/JSON renderers; flags in [cli.md](./cli.md)).
+- **`src/cli/` (`bit_janitor::cli`)** — `clap` frontend (`args.rs` with `Commands::{Scan, Clean, Modules, Analyze}` and flattened `PolicyArgs`, `commands.rs` with injectable runtime seam and cached preview reuse, and `output/{human,json}.rs` renderers; flags in [cli.md](./cli.md)).
 - **`src/gui/` (`bit_janitor::gui`, feature `gui`)** — Iced 0.14 dark-mode UI with acyclic boundaries (`gui::app` → `gui::views` → `gui::state` & `gui::views::components`):
-  - `state.rs` & `app/` — Pure state, message handlers (cancel-and-restart scan flow), and background OS-thread workers with panic-payload reporting and cached capability/scan reuse.
-  - `theme/`, `copy.rs`, `icons.rs`, `widgets/ring.rs` — Palette, bundled static IBM Plex fonts (`assets/fonts/`, SIL OFL-1.1), platform copy, inline SVGs, and canvas gauge rings.
-  - `views/` — Shared banners/badges/top bars (`components.rs`), sidebar with volume telemetry, overview grid, detail table with retention controls, caution/close confirmation modals, logs view, and roadmap placeholders.
+  - `state.rs` & `app/` (`mod.rs`, `update.rs`, `workers.rs`, `analyzer.rs`) — Pure state, message handlers (cancel-and-restart scan flow and independent `AnalyzerState` background runs), and OS-thread workers with panic-payload reporting and cached capability/scan reuse.
+  - `theme/`, `copy.rs`, `icons.rs`, `widgets/` (`ring.rs`, `breakdown.rs`) — Palette, bundled static IBM Plex fonts (`assets/fonts/`, SIL OFL-1.1), platform copy, inline `#FFFFFF`-stroked SVGs, canvas gauge rings, and segmented horizontal breakdown bars.
+  - `views/` — Shared banners/badges/top bars (`components.rs`), sidebar with volume telemetry, overview grid, detail table with retention controls, caution/close confirmation modals, logs view, interactive read-only Disk Analyzer (`views/analyzer/`), and the `Scheduled Clean` roadmap placeholder (`views/roadmap/`).
 - **`src/main.rs`** — Dispatches to CLI when arguments are given, or launches the Iced GUI when invoked with no arguments (refusing to run GUI as root).
 - **`tests/` & `clippy.toml`** — `tests/integration/` (end-to-end platform workflows), `tests/characterization/` (behavior-locking regression suite), and `clippy.toml` production complexity thresholds (`too-many-lines-threshold = 50`, `cognitive-complexity-threshold = 10`).
 
@@ -45,6 +47,7 @@ See the ADRs for core design decisions:
 3. **Single-Prompt, Task-Resilient Batching:** Root-required tasks across all modules run in at most one elevated invocation per clean run (`run0` / `pkexec` / `osascript` / `sudo` / direct `sh`). Nonce-delimited markers isolate failures per task while preserving fail-fast ordering inside a single task.
    - **GUI:** `Polkit` on Linux (preferring SUID-free `run0` when systemd is running, else setuid-root `pkexec`) and `Osascript` on macOS.
    - **CLI:** `--elevator auto` by default (direct `sh` as UID 0; graphical Linux: `run0` → setuid `pkexec` → `sudo`; headless Linux: `sudo` → `run0` → setuid `pkexec`; macOS: `sudo` → `osascript`). Non-interactive `clean --json` requires `--yes` or `--dry-run`.
+4. **Strict Read-Only Disk Analyzer Boundary:** `src/core/analyzer/`, `bit-janitor analyze`, and `src/gui/views/analyzer/` perform only read-only metadata/directory inspection (`fs::symlink_metadata`, `fs::read_dir`, `core::sys::disk_usage`). They never delete, modify, truncate, or move files, never invoke cleaners or `CommandRunner`, expose zero deletion controls (offering only `Copy Path` and OS file-manager `Reveal` helpers), and emit strictly observational insights without file-removal advice.
 
 See [safety.md](./safety.md) for the user-facing summary.
 
