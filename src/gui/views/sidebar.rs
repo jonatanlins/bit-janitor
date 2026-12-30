@@ -108,7 +108,7 @@ fn nav_items(app: &App) -> Element<'_, Message> {
             label: "Disk Analyzer",
             svg_bytes: icons::DONUT_LARGE,
             active: analyzer_active,
-            badge: Some(("Soon".to_string(), analyzer_active)),
+            badge: None,
             target: NavPage::DiskAnalyzer,
         }),
         nav_item(NavItemSpec {

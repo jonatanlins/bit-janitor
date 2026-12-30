@@ -1,3 +1,4 @@
+mod analyzer;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -16,8 +17,8 @@ use iced::{Element, Fill, Subscription, Task, window};
 use std::sync::Arc;
 
 pub use crate::gui::state::{
-    App, AppPhase, CleanSummary, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome,
-    ScanTaskResult,
+    AnalyzeTaskResult, AnalyzerEntryFilter, AnalyzerPhase, AnalyzerState, App, AppPhase,
+    CleanSummary, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome, ScanTaskResult,
 };
 
 fn modal_overlay<'a>(
@@ -56,6 +57,7 @@ impl App {
         let home_dir = HostPaths::from_host(HostPlatform::current())
             .ok()
             .map(|p| p.home_dir);
+        let analyzer = AnalyzerState::for_home(home_dir.as_deref());
         let mut state = Self {
             engine,
             capabilities,
@@ -79,6 +81,7 @@ impl App {
             status_message: "Scanning system...".to_string(),
             anim_phase: 0.0,
             last_frame: None,
+            analyzer,
         };
         state.push_log(
             LogCategory::Scan,
@@ -91,7 +94,7 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let events = event::listen().map(Message::Event);
         let close = window::close_requests().map(Message::CloseRequested);
-        if self.is_busy() {
+        if self.has_background_activity() {
             Subscription::batch([events, close, window::frames().map(Message::AnimationTick)])
         } else {
             Subscription::batch([events, close])
@@ -104,7 +107,7 @@ impl App {
             NavPage::SmartScan => views::overview::view(self),
             NavPage::ModuleDetail(id) => views::detail::view(self, id),
             NavPage::ExecutionLogs => views::logs::view(self),
-            NavPage::DiskAnalyzer => views::roadmap::disk_analyzer_view(),
+            NavPage::DiskAnalyzer => views::analyzer::view(self),
             NavPage::ScheduledClean => views::roadmap::scheduled_clean_view(),
         };
 

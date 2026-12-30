@@ -28,7 +28,7 @@ struct CleanJob {
     cached_scans: Vec<ScanReport>,
 }
 
-fn format_panic_payload(label: &str, payload: Box<dyn Any + Send>) -> String {
+pub(super) fn format_panic_payload(label: &str, payload: Box<dyn Any + Send>) -> String {
     let detail = payload
         .downcast_ref::<&str>()
         .copied()
