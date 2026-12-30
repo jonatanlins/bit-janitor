@@ -8,6 +8,7 @@ const MACOS_VIRTUAL_OR_FIRMLINK_PATHS: &[&str] = &[
     "/dev",
     "/Volumes",
     "/System/Volumes/Data",
+    "/System/Volumes/Data/Volumes",
     "/System/Volumes/VM",
     "/System/Volumes/Preboot",
     "/System/Volumes/Recovery",

@@ -181,7 +181,8 @@ fn analyze_human_renders_bars_insights_notes_and_zero_forbidden_words() {
     assert!(rendered.contains("Primary space holder: app"));
     assert!(rendered.contains("Notes"));
     assert!(rendered.contains("Node retention limit reached"));
-    assert!(rendered.contains("4 paths could not be read due to permissions"));
+    assert!(rendered.contains("4 paths could not be read; totals reflect readable entries only."));
+    assert!(!rendered.contains("due to permissions"));
     assert!(rendered.contains("(+1 more)"));
     assert!(rendered.contains("2 paths on other filesystems or virtual mounts were skipped"));
     assert!(rendered.contains("3 duplicate hardlinks were deduplicated"));
@@ -417,7 +418,7 @@ fn analyze_human_disclosures_handle_truncation_cross_devices_depth_and_unreadabl
     assert!(d2_str.contains("below 5.0% of root threshold hidden"));
     assert_strictly_read_only_copy("depth 2 min-percent human", &d2_str);
 
-    // 3. Unreadable root displays permissions message instead of "Directory is empty."
+    // 3. Unreadable root displays read-failure message instead of "Directory is empty."
     #[cfg(unix)]
     if !crate::core::sys::is_running_as_root() {
         use std::os::unix::fs::PermissionsExt;
@@ -445,8 +446,190 @@ fn analyze_human_disclosures_handle_truncation_cross_devices_depth_and_unreadabl
         )
         .expect("write unreadable root human");
         let locked_str = String::from_utf8(locked_buf).expect("utf8");
-        assert!(locked_str.contains("Directory could not be read due to permissions."));
+        assert!(locked_str.contains("Directory could not be read."));
+        assert!(!locked_str.contains("due to permissions"));
         assert!(!locked_str.contains("Directory is empty."));
         assert_strictly_read_only_copy("unreadable root human", &locked_str);
     }
+}
+
+#[test]
+fn analyze_human_escapes_terminal_control_characters() {
+    use crate::core::analyzer::{AnalyzerConfig, SizeMetric, analyze_path_quiet};
+    use crate::core::cancel::CancelToken;
+    use std::path::PathBuf;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tricky_name = "bad\x1b[2J\nforged-report";
+    std::fs::create_dir_all(tmp.path().join(tricky_name)).expect("create tricky dir");
+    std::fs::write(
+        tmp.path().join(tricky_name).join("big.bin"),
+        vec![1u8; 8_192],
+    )
+    .expect("write big.bin");
+    std::fs::write(tmp.path().join("other.bin"), vec![2u8; 1_024]).expect("write other.bin");
+
+    let mut report = analyze_path_quiet(
+        &AnalyzerConfig::new(tmp.path()).with_metric(SizeMetric::Apparent),
+        &CancelToken::new(),
+    )
+    .expect("analyze tricky fixture");
+    report.root_path = PathBuf::from("/tmp/root\x1b[31m\r\nforged-root");
+    report.summary.unreadable_entries = 1;
+    report.summary.unreadable_samples =
+        vec![PathBuf::from("/tmp/unreadable\x1b[2J\nforged-sample")];
+
+    let mut buf = Vec::new();
+    write_analyze_human(
+        &mut buf,
+        &report,
+        &AnalyzeRenderOptions {
+            metric: SizeMetric::Apparent,
+            ..AnalyzeRenderOptions::default()
+        },
+    )
+    .expect("write escaped human output");
+    let rendered = String::from_utf8(buf).expect("utf8");
+
+    assert!(
+        !rendered.contains('\x1b'),
+        "raw ESC sequence leaked into human output:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains('\r'),
+        "raw CR leaked into human output:\n{rendered}"
+    );
+    assert!(
+        !rendered.lines().any(|line| line.starts_with("forged-")),
+        "unescaped newline forged a report line:\n{rendered}"
+    );
+    assert!(rendered.contains("bad\\u{1b}[2J\\nforged-report/"));
+    assert!(rendered.contains("/tmp/root\\u{1b}[31m\\r\\nforged-root"));
+    assert!(rendered.contains("/tmp/unreadable\\u{1b}[2J\\nforged-sample"));
+    assert!(rendered.contains("Primary space holder: bad\\u{1b}[2J\\nforged-report"));
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_json_handles_non_utf8_unix_paths_lossily() {
+    use crate::core::analyzer::{
+        AnalysisReport, AnalysisSummary, AnalysisTree, AnalyzerNode, FootprintCategory, NodeId,
+        NodeKind, SizeMetric,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let non_utf8_root = PathBuf::from(OsStr::from_bytes(b"/tmp/root-\xff"));
+    let non_utf8_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/root-\xff/logs-\xfe"));
+    let non_utf8_sample = PathBuf::from(OsStr::from_bytes(b"/tmp/root-\xff/locked-\xfd"));
+
+    let root = AnalyzerNode {
+        id: NodeId::ROOT,
+        parent: None,
+        name: "root-\u{fffd}".to_string(),
+        path: non_utf8_root.clone(),
+        kind: NodeKind::Directory,
+        category: None,
+        allocated_bytes: 8_192,
+        apparent_bytes: 8_192,
+        file_count: 2,
+        dir_count: 1,
+        direct_file_count: 1,
+        omitted_file_count: 0,
+        omitted_allocated_bytes: 0,
+        omitted_apparent_bytes: 0,
+        unreadable_count: 1,
+        truncated: false,
+        children: vec![NodeId(1), NodeId(2)],
+    };
+    let dir_child = AnalyzerNode {
+        id: NodeId(1),
+        parent: Some(NodeId::ROOT),
+        name: "logs-\u{fffd}".to_string(),
+        path: non_utf8_dir,
+        kind: NodeKind::Directory,
+        category: Some(FootprintCategory::LogsAndCrashData),
+        allocated_bytes: 7_168,
+        apparent_bytes: 7_168,
+        file_count: 1,
+        dir_count: 0,
+        direct_file_count: 1,
+        omitted_file_count: 0,
+        omitted_allocated_bytes: 0,
+        omitted_apparent_bytes: 0,
+        unreadable_count: 0,
+        truncated: false,
+        children: vec![],
+    };
+    let sibling_file = AnalyzerNode {
+        id: NodeId(2),
+        parent: Some(NodeId::ROOT),
+        name: "other.bin".to_string(),
+        path: PathBuf::from(OsStr::from_bytes(b"/tmp/root-\xff/other.bin")),
+        kind: NodeKind::File,
+        category: None,
+        allocated_bytes: 1_024,
+        apparent_bytes: 1_024,
+        file_count: 1,
+        dir_count: 0,
+        direct_file_count: 0,
+        omitted_file_count: 0,
+        omitted_allocated_bytes: 0,
+        omitted_apparent_bytes: 0,
+        unreadable_count: 0,
+        truncated: false,
+        children: vec![],
+    };
+
+    let report = AnalysisReport {
+        root_path: non_utf8_root,
+        default_metric: SizeMetric::Apparent,
+        one_file_system: true,
+        include_hidden: true,
+        disk_usage: None,
+        summary: AnalysisSummary {
+            allocated_bytes: 8_192,
+            apparent_bytes: 8_192,
+            file_count: 2,
+            dir_count: 1,
+            unreadable_entries: 1,
+            unreadable_samples: vec![non_utf8_sample],
+            skipped_other_fs_count: 0,
+            skipped_other_fs_samples: vec![],
+            hardlink_duplicates_skipped: 0,
+            truncated: false,
+            duration_ms: 1,
+        },
+        tree: AnalysisTree::new(vec![root, dir_child, sibling_file], vec![]),
+    };
+
+    let json = render_analyze_json(
+        &report,
+        &AnalyzeRenderOptions {
+            metric: SizeMetric::Apparent,
+            ..AnalyzeRenderOptions::default()
+        },
+    )
+    .expect("non-UTF-8 paths must serialize lossily without failing");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+
+    assert_eq!(parsed["read_only"], true);
+    assert_eq!(parsed["root_path"], "/tmp/root-\u{fffd}");
+    assert_eq!(
+        parsed["entries"][0]["path"],
+        "/tmp/root-\u{fffd}/logs-\u{fffd}"
+    );
+    assert_eq!(
+        parsed["summary"]["unreadable_samples"][0],
+        "/tmp/root-\u{fffd}/locked-\u{fffd}"
+    );
+    assert!(
+        parsed["insights"]
+            .as_array()
+            .expect("insights array")
+            .iter()
+            .any(|i| i["path"] == "/tmp/root-\u{fffd}/logs-\u{fffd}"),
+        "expected insight with lossily encoded non-UTF-8 path: {parsed}"
+    );
 }

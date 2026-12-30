@@ -415,7 +415,7 @@ fn collect_disclosure_notes(report: &AnalysisReport, focused: &AnalyzerNode) -> 
 
     if focused.unreadable_count > 0 {
         notes.push(format!(
-            "{} unreadable path(s) skipped due to permissions",
+            "{} unreadable path(s) skipped",
             focused.unreadable_count
         ));
     }

@@ -75,6 +75,8 @@ Explicit `--elevator` values never fall back automatically.
 | `--exclude-hidden` | Off | Exclude dot-prefixed hidden files and directories (included by default) |
 | `--json` | Off | Emit machine-readable JSON (`read_only: true`, `summary`, bounded `entries`, and `insights`) |
 
+> **Output encoding:** In `--json` mode, non-UTF-8 Unix path bytes in `root_path`, `entries[].path`, `summary.unreadable_samples`, and `insights[].path` are lossily encoded with Unicode replacement characters (`U+FFFD`) so JSON output is always valid UTF-8. Human output escapes terminal control characters before printing filesystem-derived names and paths.
+
 ## Examples
 
 ```sh

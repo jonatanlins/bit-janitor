@@ -38,7 +38,7 @@ pub(super) fn format_panic_payload(label: &str, payload: Box<dyn Any + Send>) ->
     format!("{label} panicked: {detail}")
 }
 
-fn spawn_worker<T, W, E, M>(
+pub(super) fn spawn_worker<T, W, E, M>(
     thread_name: &'static str,
     label: &'static str,
     work: W,

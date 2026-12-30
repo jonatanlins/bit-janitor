@@ -45,6 +45,7 @@ impl App {
             | Message::AnalyzerShowMoreEntries
             | Message::AnalyzerCopyPath(_)
             | Message::AnalyzerRevealPath(_)
+            | Message::AnalyzerRevealFinished(..)
             | Message::AnalyzerDismissNotice) => self.handle_analyzer_message(msg),
             other => self.handle_ui_state(other),
         }

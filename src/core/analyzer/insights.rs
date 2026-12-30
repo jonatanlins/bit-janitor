@@ -1,8 +1,9 @@
 use crate::core::analyzer::types::{
-    AnalysisTree, AnalyzerNode, FootprintCategory, NodeId, NodeKind, SizeMetric,
+    AnalysisTree, AnalyzerNode, FootprintCategory, NodeId, NodeKind, OmittedCategoryTotal,
+    SizeMetric,
 };
 use crate::core::format::format_bytes;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -27,9 +28,20 @@ pub struct AnalyzerInsight {
     pub bytes: u64,
     pub share_of_focus_pct: f64,
     pub share_of_root_pct: f64,
+    #[serde(serialize_with = "serialize_opt_path_lossy")]
     pub path: Option<PathBuf>,
     #[serde(skip)]
     pub target_node: Option<NodeId>,
+}
+
+fn serialize_opt_path_lossy<S>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match path {
+        Some(p) => serializer.serialize_some(&p.to_string_lossy()),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// Deterministic thresholds governing which [`AnalyzerInsight`] items are emitted.
@@ -232,9 +244,7 @@ fn top_concentration_insight(
 }
 
 struct CategoryMatch {
-    id: NodeId,
-    parent: Option<NodeId>,
-    is_dir: bool,
+    target_node: Option<NodeId>,
     bytes: u64,
     apparent_bytes: u64,
     path: PathBuf,
@@ -244,7 +254,8 @@ struct CategoryMatch {
 #[derive(Default)]
 struct CategoryAccum {
     bytes: u64,
-    dir_count: usize,
+    dir_count: u64,
+    file_count: u64,
     matches: Vec<CategoryMatch>,
 }
 
@@ -271,19 +282,20 @@ fn category_footprint_insights(
         .into_iter()
         .take(2)
         .filter_map(|(category, acc)| {
-            build_category_insight(category, acc, focus_node.id, focus_bytes, root_bytes)
+            build_category_insight(category, acc, focus_bytes, root_bytes)
         })
         .collect()
 }
 
 /// Traverses descendants of `focus_node` without descending into already-categorized subtrees,
-/// preventing nested matches from being double-counted.
+/// preventing nested matches from being double-counted while including omitted category aggregates.
 fn collect_category_totals(
     tree: &AnalysisTree,
     focus_node: &AnalyzerNode,
     metric: SizeMetric,
 ) -> BTreeMap<FootprintCategory, CategoryAccum> {
     let mut totals: BTreeMap<FootprintCategory, CategoryAccum> = BTreeMap::new();
+    record_omitted_category_totals(&mut totals, tree, focus_node, focus_node, metric);
     let mut stack: Vec<NodeId> = focus_node.children.clone();
 
     while let Some(node_id) = stack.pop() {
@@ -291,19 +303,61 @@ fn collect_category_totals(
             continue;
         };
         if let Some(category) = node.category {
-            record_category_match(&mut totals, category, node, &focus_node.path, metric);
+            record_category_match(&mut totals, category, node, focus_node, metric);
         } else if node.is_dir() {
+            record_omitted_category_totals(&mut totals, tree, node, focus_node, metric);
             stack.extend(node.children.iter().copied());
         }
     }
     totals
 }
 
+fn record_omitted_category_totals(
+    totals: &mut BTreeMap<FootprintCategory, CategoryAccum>,
+    tree: &AnalysisTree,
+    owner: &AnalyzerNode,
+    focus_node: &AnalyzerNode,
+    metric: SizeMetric,
+) {
+    for bucket in tree.omitted_categories(owner.id) {
+        record_omitted_bucket(totals, bucket, owner.id, focus_node, metric);
+    }
+}
+
+fn record_omitted_bucket(
+    totals: &mut BTreeMap<FootprintCategory, CategoryAccum>,
+    bucket: &OmittedCategoryTotal,
+    owner_id: NodeId,
+    focus_node: &AnalyzerNode,
+    metric: SizeMetric,
+) {
+    let bytes = bucket.size(metric);
+    if bytes == 0 {
+        return;
+    }
+    let acc = totals.entry(bucket.category).or_default();
+    acc.bytes = acc.bytes.saturating_add(bytes);
+    acc.dir_count = acc.dir_count.saturating_add(bucket.dir_count);
+    acc.file_count = acc.file_count.saturating_add(bucket.file_count);
+    let fallback = bucket
+        .sample_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| bucket.sample_path.display().to_string());
+    acc.matches.push(CategoryMatch {
+        target_node: (owner_id != focus_node.id).then_some(owner_id),
+        bytes: bucket.sample_size(metric),
+        apparent_bytes: bucket.sample_apparent_bytes,
+        label: relative_label(&bucket.sample_path, &focus_node.path, &fallback),
+        path: bucket.sample_path.clone(),
+    });
+}
+
 fn record_category_match(
     totals: &mut BTreeMap<FootprintCategory, CategoryAccum>,
     category: FootprintCategory,
     node: &AnalyzerNode,
-    focus_path: &Path,
+    focus_node: &AnalyzerNode,
     metric: SizeMetric,
 ) {
     let bytes = node.size(metric);
@@ -313,23 +367,27 @@ fn record_category_match(
     let acc = totals.entry(category).or_default();
     acc.bytes = acc.bytes.saturating_add(bytes);
     if node.is_dir() {
-        acc.dir_count += 1;
+        acc.dir_count = acc.dir_count.saturating_add(1);
+    } else {
+        acc.file_count = acc.file_count.saturating_add(1);
     }
+    let target_node = if node.is_dir() {
+        Some(node.id)
+    } else {
+        node.parent.filter(|&parent| parent != focus_node.id)
+    };
     acc.matches.push(CategoryMatch {
-        id: node.id,
-        parent: node.parent,
-        is_dir: node.is_dir(),
+        target_node,
         bytes,
         apparent_bytes: node.apparent_bytes,
         path: node.path.clone(),
-        label: relative_label(&node.path, focus_path, &node.name),
+        label: relative_label(&node.path, &focus_node.path, &node.name),
     });
 }
 
 fn build_category_insight(
     category: FootprintCategory,
     mut acc: CategoryAccum,
-    focus_id: NodeId,
     focus_bytes: u64,
     root_bytes: u64,
 ) -> Option<AnalyzerInsight> {
@@ -341,39 +399,48 @@ fn build_category_insight(
     });
     let primary = acc.matches.first()?;
     let share_focus = AnalysisTree::share_pct(acc.bytes, focus_bytes);
-    let count = acc.matches.len();
-    let title = format_category_title(category, count, acc.dir_count == count);
+    let count = acc.dir_count.saturating_add(acc.file_count);
+    let has_dirs = acc.dir_count > 0;
+    let has_files = acc.file_count > 0;
+    let title = format_category_title(
+        category,
+        count,
+        has_dirs && !has_files,
+        !has_dirs && has_files,
+    );
+    let noun = category.plural_noun_for_kinds(has_dirs, has_files);
     let examples = format_example_labels(&acc.matches);
-    let target_node = if primary.is_dir {
-        Some(primary.id)
-    } else {
-        primary.parent.filter(|&parent| parent != focus_id)
-    };
 
     Some(AnalyzerInsight {
         kind: InsightKind::CategoryFootprint,
         category: Some(category),
         title,
         detail: format!(
-            "Recognized {} (e.g. {examples}) total {} ({share_focus:.1}% of this directory).",
-            category.plural_noun(),
+            "Recognized {noun} (e.g. {examples}) total {} ({share_focus:.1}% of this directory).",
             format_bytes(acc.bytes)
         ),
         bytes: acc.bytes,
         share_of_focus_pct: share_focus,
         share_of_root_pct: AnalysisTree::share_pct(acc.bytes, root_bytes),
         path: Some(primary.path.clone()),
-        target_node,
+        target_node: primary.target_node,
     })
 }
 
-fn format_category_title(category: FootprintCategory, count: usize, all_dirs: bool) -> String {
+fn format_category_title(
+    category: FootprintCategory,
+    count: u64,
+    all_dirs: bool,
+    all_files: bool,
+) -> String {
     let label = category.label();
-    match (count, all_dirs) {
-        (1, true) => format!("{label} footprint in 1 folder"),
-        (1, false) => format!("{label} footprint in 1 path"),
-        (n, true) => format!("{label} footprint across {n} folders"),
-        (n, false) => format!("{label} footprint across {n} paths"),
+    match (count, all_dirs, all_files) {
+        (1, true, _) => format!("{label} footprint in 1 folder"),
+        (1, _, true) => format!("{label} footprint in 1 file"),
+        (1, false, false) => format!("{label} footprint in 1 path"),
+        (n, true, _) => format!("{label} footprint across {n} folders"),
+        (n, _, true) => format!("{label} footprint across {n} files"),
+        (n, false, false) => format!("{label} footprint across {n} paths"),
     }
 }
 
@@ -528,7 +595,7 @@ fn unreadable_paths_insight(focus_node: &AnalyzerNode) -> Option<AnalyzerInsight
         category: None,
         title: format!("Partial visibility: {count} unreadable {noun}"),
         detail: format!(
-            "{count} {noun} could not be read due to permissions; reported totals reflect readable entries only."
+            "{count} {noun} could not be read; reported totals reflect readable entries only."
         ),
         bytes: 0,
         share_of_focus_pct: 0.0,

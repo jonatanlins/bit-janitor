@@ -1,7 +1,8 @@
 use crate::core::analyzer::insights::{AnalyzerInsight, compute_insights};
 use crate::core::sys::DiskUsage;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Arena index into [`AnalysisTree`].
@@ -100,9 +101,25 @@ impl FootprintCategory {
             Self::Caches => "cache directories",
             Self::ContainersAndVms => "container and VM storage paths",
             Self::VersionControl => "version-control metadata directories",
-            Self::LogsAndCrashData => "log and crash-report directories",
+            Self::LogsAndCrashData => "log and crash-report paths",
             Self::MediaAndArchives => "archive and media paths",
             Self::AppOrPackageStore => "application and package store paths",
+        }
+    }
+
+    /// Returns a neutral plural noun phrase tailored to whether matched entries are directories, files, or both.
+    pub const fn plural_noun_for_kinds(self, has_dirs: bool, has_files: bool) -> &'static str {
+        match (self, has_dirs, has_files) {
+            (Self::LogsAndCrashData, true, false) => "log and crash-report directories",
+            (Self::LogsAndCrashData, false, true) => "log and crash-report files",
+            (Self::LogsAndCrashData, _, _) => "log and crash-report paths",
+            (Self::MediaAndArchives, true, false) => "archive and media directories",
+            (Self::MediaAndArchives, false, true) => "archive and media files",
+            (Self::MediaAndArchives, _, _) => "archive and media paths",
+            (Self::ContainersAndVms, true, false) => "container and VM storage directories",
+            (Self::ContainersAndVms, false, true) => "container and VM image files",
+            (Self::ContainersAndVms, _, _) => "container and VM storage paths",
+            _ => self.plural_noun(),
         }
     }
 }
@@ -258,21 +275,69 @@ impl LargeFileEntry {
     }
 }
 
+/// Bounded per-category aggregate for omitted direct files or overflow subtrees
+/// folded into a retained directory node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OmittedCategoryTotal {
+    pub category: FootprintCategory,
+    pub allocated_bytes: u64,
+    pub apparent_bytes: u64,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub sample_path: PathBuf,
+    pub sample_is_dir: bool,
+    pub sample_allocated_bytes: u64,
+    pub sample_apparent_bytes: u64,
+}
+
+impl OmittedCategoryTotal {
+    pub(crate) const fn size(&self, metric: SizeMetric) -> u64 {
+        match metric {
+            SizeMetric::Allocated => self.allocated_bytes,
+            SizeMetric::Apparent => self.apparent_bytes,
+        }
+    }
+
+    pub(crate) const fn sample_size(&self, metric: SizeMetric) -> u64 {
+        match metric {
+            SizeMetric::Allocated => self.sample_allocated_bytes,
+            SizeMetric::Apparent => self.sample_apparent_bytes,
+        }
+    }
+}
+
 /// Arena-backed directory tree supporting instant drill-down and metric switching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisTree {
     nodes: Vec<AnalyzerNode>,
     largest_files: Vec<LargeFileEntry>,
+    omitted_categories: BTreeMap<NodeId, Vec<OmittedCategoryTotal>>,
 }
 
 impl AnalysisTree {
     /// Constructs a validated arena tree whose index `0` is always [`NodeId::ROOT`].
+    #[cfg(test)]
     pub(crate) fn new(nodes: Vec<AnalyzerNode>, largest_files: Vec<LargeFileEntry>) -> Self {
+        Self::with_omitted_categories(nodes, largest_files, BTreeMap::new())
+    }
+
+    /// Constructs a validated arena tree with per-node omitted category aggregates.
+    pub(crate) fn with_omitted_categories(
+        nodes: Vec<AnalyzerNode>,
+        largest_files: Vec<LargeFileEntry>,
+        omitted_categories: BTreeMap<NodeId, Vec<OmittedCategoryTotal>>,
+    ) -> Self {
         debug_assert!(!nodes.is_empty(), "AnalysisTree must contain a root node");
         Self {
             nodes,
             largest_files,
+            omitted_categories,
         }
+    }
+
+    /// Returns bounded per-category aggregates folded directly into `id` from omitted files or overflow subtrees.
+    pub(crate) fn omitted_categories(&self, id: NodeId) -> &[OmittedCategoryTotal] {
+        self.omitted_categories.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Returns [`NodeId::ROOT`].
@@ -393,12 +458,26 @@ pub struct AnalysisSummary {
     pub file_count: u64,
     pub dir_count: u64,
     pub unreadable_entries: u64,
+    #[serde(serialize_with = "serialize_paths_lossy")]
     pub unreadable_samples: Vec<PathBuf>,
     pub skipped_other_fs_count: u64,
+    #[serde(serialize_with = "serialize_paths_lossy")]
     pub skipped_other_fs_samples: Vec<PathBuf>,
     pub hardlink_duplicates_skipped: u64,
     pub truncated: bool,
     pub duration_ms: u64,
+}
+
+fn serialize_paths_lossy<S>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(paths.len()))?;
+    for path in paths {
+        seq.serialize_element(&path.to_string_lossy())?;
+    }
+    seq.end()
 }
 
 impl AnalysisSummary {

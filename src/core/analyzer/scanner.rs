@@ -1,15 +1,21 @@
 use crate::core::analyzer::classify::{classify_node, is_virtual_or_firmlink_path};
+use crate::core::analyzer::dir_walk::{
+    DirFd, DirStream, EntryMeta, cstr_to_os_str, max_open_overflow_dirs,
+};
 use crate::core::analyzer::types::{
     AnalysisReport, AnalysisSummary, AnalysisTree, AnalyzeProgress, AnalyzerConfig, AnalyzerNode,
-    FootprintCategory, LargeFileEntry, NodeId, NodeKind, SizeMetric, compare_analyzer_nodes,
+    FootprintCategory, LargeFileEntry, NodeId, NodeKind, OmittedCategoryTotal, SizeMetric,
+    compare_analyzer_nodes,
 };
 use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::sys::disk_usage;
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ffi::CStr;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -33,11 +39,22 @@ impl DirectFile {
     }
 }
 
+struct OmittedCategorySample<'a> {
+    category: FootprintCategory,
+    allocated_bytes: u64,
+    apparent_bytes: u64,
+    file_count: u64,
+    dir_count: u64,
+    sample_path: &'a Path,
+    sample_is_dir: bool,
+}
+
 struct DirectFileBuffer {
     cap: usize,
     primary: SizeMetric,
     items: Vec<DirectFile>,
     total_count: u64,
+    omitted_categories: Vec<OmittedCategoryTotal>,
 }
 
 impl DirectFileBuffer {
@@ -47,13 +64,14 @@ impl DirectFileBuffer {
             primary,
             items: Vec::new(),
             total_count: 0,
+            omitted_categories: Vec::new(),
         }
     }
 
     fn push(&mut self, file: DirectFile, dir: &mut AnalyzerNode) {
         self.total_count = self.total_count.saturating_add(1);
         if self.cap == 0 {
-            fold_omitted_file(dir, file.allocated_bytes, file.apparent_bytes);
+            self.fold_single_omitted(dir, &file);
             return;
         }
         self.items.push(file);
@@ -68,9 +86,8 @@ impl DirectFileBuffer {
             return;
         }
         if keep == 0 {
-            for file in self.items.drain(..) {
-                fold_omitted_file(dir, file.allocated_bytes, file.apparent_bytes);
-            }
+            let drained = std::mem::take(&mut self.items);
+            self.fold_slice_omitted(dir, &drained);
             return;
         }
         let secondary_quota = if keep >= 2 { (keep / 4).max(1) } else { 0 };
@@ -85,9 +102,33 @@ impl DirectFileBuffer {
             tail.sort_by(|a, b| compare_direct_files(a, b, secondary));
             let evicted = tail.split_off(secondary_quota.min(tail.len()));
             self.items.extend(tail);
-            fold_omitted_files(dir, &evicted);
+            self.fold_slice_omitted(dir, &evicted);
         } else {
-            fold_omitted_files(dir, &tail);
+            self.fold_slice_omitted(dir, &tail);
+        }
+    }
+
+    fn fold_single_omitted(&mut self, dir: &mut AnalyzerNode, file: &DirectFile) {
+        fold_omitted_file(dir, file.allocated_bytes, file.apparent_bytes);
+        if let Some(category) = file.category {
+            record_omitted_category(
+                &mut self.omitted_categories,
+                OmittedCategorySample {
+                    category,
+                    allocated_bytes: file.allocated_bytes,
+                    apparent_bytes: file.apparent_bytes,
+                    file_count: 1,
+                    dir_count: 0,
+                    sample_path: &file.path,
+                    sample_is_dir: false,
+                },
+            );
+        }
+    }
+
+    fn fold_slice_omitted(&mut self, dir: &mut AnalyzerNode, omitted: &[DirectFile]) {
+        for file in omitted {
+            self.fold_single_omitted(dir, file);
         }
     }
 }
@@ -101,12 +142,98 @@ struct LargeFileCandidate<'a> {
     apparent_bytes: u64,
 }
 
+struct OverflowCategoryRollup {
+    category: FootprintCategory,
+    dir_path: PathBuf,
+    allocated_bytes: u64,
+    apparent_bytes: u64,
+}
+
+struct PendingOverflowDir {
+    display_name: String,
+    path: PathBuf,
+}
+
+struct OverflowFrame {
+    path: PathBuf,
+    stream: Option<DirStream>,
+    pending_dirs: Vec<PendingOverflowDir>,
+    category_rollup: Option<OverflowCategoryRollup>,
+}
+
+struct OverflowWalkState {
+    stack: Vec<OverflowFrame>,
+    open_streams: usize,
+    peak_open_streams: usize,
+    peak_pending_dirs: usize,
+}
+
+impl OverflowWalkState {
+    fn new(initial: OverflowFrame) -> Self {
+        Self {
+            stack: vec![initial],
+            open_streams: 1,
+            peak_open_streams: 1,
+            peak_pending_dirs: 0,
+        }
+    }
+
+    fn push_open(&mut self, frame: OverflowFrame) {
+        self.stack.push(frame);
+        self.open_streams += 1;
+        self.peak_open_streams = self.peak_open_streams.max(self.open_streams);
+    }
+
+    fn record_pending_peak(&mut self) {
+        let total_pending: usize = self.stack.iter().map(|f| f.pending_dirs.len()).sum();
+        self.peak_pending_dirs = self.peak_pending_dirs.max(total_pending);
+    }
+
+    fn has_enclosing_category(&self) -> bool {
+        self.stack.iter().any(|f| f.category_rollup.is_some())
+    }
+
+    fn active_category_rollup_mut(&mut self) -> Option<&mut OverflowCategoryRollup> {
+        self.stack
+            .iter_mut()
+            .find_map(|f| f.category_rollup.as_mut())
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OverflowWalkMetrics {
+    pub peak_open_streams: usize,
+    pub peak_pending_dirs: usize,
+}
+
 /// Executes a strictly read-only, bounded, iterative traversal of `config.root`.
 pub(crate) fn analyze_directory_tree(
     config: &AnalyzerConfig,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(&AnalyzeProgress),
 ) -> Result<AnalysisReport> {
+    let (report, _) =
+        analyze_directory_tree_inner(config, cancel, on_progress, max_open_overflow_dirs())?;
+    Ok(report)
+}
+
+#[cfg(test)]
+pub(crate) fn analyze_directory_tree_with_open_limit(
+    config: &AnalyzerConfig,
+    cancel: &CancelToken,
+    max_open_dirs: usize,
+) -> Result<(AnalysisReport, OverflowWalkMetrics)> {
+    let mut noop = |_: &AnalyzeProgress| {};
+    analyze_directory_tree_inner(config, cancel, &mut noop, max_open_dirs.max(1))
+}
+
+fn analyze_directory_tree_inner(
+    config: &AnalyzerConfig,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(&AnalyzeProgress),
+    max_open_dirs: usize,
+) -> Result<(AnalysisReport, OverflowWalkMetricsSnapshot)> {
     if config.max_nodes == 0 {
         return Err(CleanerError::InvalidConfig(
             "analyzer max_nodes must be at least 1".into(),
@@ -115,14 +242,33 @@ pub(crate) fn analyze_directory_tree(
     cancel.check()?;
 
     let started = Instant::now();
-    let (resolved_root, root_dev) = validate_root(&config.root)?;
-    let mut scanner = Scanner::new(config, cancel, on_progress, resolved_root, root_dev);
+    let (resolved_root, root_dev, root_fd) = validate_root(&config.root)?;
+    let mut scanner = Scanner::new(
+        config,
+        cancel,
+        on_progress,
+        resolved_root,
+        root_dev,
+        root_fd,
+        max_open_dirs,
+    );
     scanner.run()?;
     scanner.emit_final_progress()?;
-    Ok(scanner.finish(started))
+    let metrics = scanner.overflow_metrics;
+    Ok((scanner.finish(started), metrics))
 }
 
-fn validate_root(root: &Path) -> Result<(PathBuf, Option<u64>)> {
+#[cfg(test)]
+type OverflowWalkMetricsSnapshot = OverflowWalkMetrics;
+
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy, Default)]
+struct OverflowWalkMetricsSnapshot {
+    peak_open_streams: usize,
+    peak_pending_dirs: usize,
+}
+
+fn validate_root(root: &Path) -> Result<(PathBuf, Option<u64>, Option<DirFd>)> {
     let root_meta = fs::metadata(root).map_err(|err| CleanerError::io(root, err))?;
     if !root_meta.is_dir() {
         return Err(CleanerError::InvalidConfig(format!(
@@ -131,7 +277,13 @@ fn validate_root(root: &Path) -> Result<(PathBuf, Option<u64>)> {
         )));
     }
     let resolved = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    Ok((resolved, metadata_dev(&root_meta)))
+    let root_fd = DirFd::open_root(&resolved).ok();
+    let root_dev = root_fd
+        .as_ref()
+        .and_then(|fd| fd.metadata().ok())
+        .map(|meta| meta.dev)
+        .or_else(|| metadata_dev(&root_meta));
+    Ok((resolved, root_dev, root_fd))
 }
 
 struct Scanner<'a> {
@@ -141,7 +293,10 @@ struct Scanner<'a> {
     platform: HostPlatform,
     resolved_root: PathBuf,
     root_dev: Option<u64>,
+    root_fd: Option<DirFd>,
+    max_open_dirs: usize,
     nodes: Vec<AnalyzerNode>,
+    omitted_categories: BTreeMap<NodeId, Vec<OmittedCategoryTotal>>,
     work_queue: VecDeque<NodeId>,
     largest_by_allocated: Vec<LargeFileEntry>,
     largest_by_apparent: Vec<LargeFileEntry>,
@@ -156,6 +311,7 @@ struct Scanner<'a> {
     progress: AnalyzeProgress,
     emitted_any: bool,
     last_emit: Instant,
+    overflow_metrics: OverflowWalkMetricsSnapshot,
 }
 
 impl<'a> Scanner<'a> {
@@ -165,6 +321,8 @@ impl<'a> Scanner<'a> {
         on_progress: &'a mut dyn FnMut(&AnalyzeProgress),
         resolved_root: PathBuf,
         root_dev: Option<u64>,
+        root_fd: Option<DirFd>,
+        max_open_dirs: usize,
     ) -> Self {
         let root_node = new_root_node(&resolved_root);
         let progress = initial_progress(&resolved_root);
@@ -177,7 +335,10 @@ impl<'a> Scanner<'a> {
             platform: HostPlatform::current(),
             resolved_root,
             root_dev,
+            root_fd,
+            max_open_dirs,
             nodes: vec![root_node],
+            omitted_categories: BTreeMap::new(),
             work_queue,
             largest_by_allocated: Vec::new(),
             largest_by_apparent: Vec::new(),
@@ -192,6 +353,7 @@ impl<'a> Scanner<'a> {
             progress,
             emitted_any: false,
             last_emit: Instant::now(),
+            overflow_metrics: OverflowWalkMetricsSnapshot::default(),
         }
     }
 
@@ -208,20 +370,32 @@ impl<'a> Scanner<'a> {
         self.progress.scanned_dirs = self.progress.scanned_dirs.saturating_add(1);
         self.maybe_emit_progress(&dir_path);
 
-        let entries = match fs::read_dir(&dir_path) {
-            Ok(entries) => entries,
+        let mut stream = match self.open_directory_stream(dir_id, &dir_path) {
+            Ok(stream) => stream,
             Err(_) => {
                 self.record_unreadable(dir_id, dir_path);
                 return Ok(());
             }
         };
+        if dir_id != NodeId::ROOT && self.should_skip_opened_dir(&dir_path, &stream) {
+            self.record_skipped_fs(dir_path);
+            return Ok(());
+        }
 
         let mut direct_files =
             DirectFileBuffer::new(self.config.max_files_per_dir, self.config.metric);
-        for entry_res in entries {
+        while let Some(entry_res) = stream.next_entry() {
             self.tick_entry(&dir_path)?;
             match entry_res {
-                Ok(entry) => self.handle_directory_entry(dir_id, entry, &mut direct_files)?,
+                Ok(c_name) => {
+                    self.handle_directory_entry(
+                        dir_id,
+                        &dir_path,
+                        &stream,
+                        &c_name,
+                        &mut direct_files,
+                    )?;
+                }
                 Err(_) => self.record_unreadable(dir_id, dir_path.clone()),
             }
         }
@@ -229,30 +403,62 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
+    fn open_directory_stream(&self, dir_id: NodeId, dir_path: &Path) -> io::Result<DirStream> {
+        let Some(root_fd) = &self.root_fd else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "root directory descriptor is unavailable",
+            ));
+        };
+        if dir_id == NodeId::ROOT {
+            return root_fd.open_self_stream();
+        }
+        let rel = dir_path
+            .strip_prefix(&self.resolved_root)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path outside scan root"))?;
+        root_fd.open_rel_nofollow(rel)
+    }
+
+    fn open_rel_nofollow_stream(&self, dir_path: &Path) -> io::Result<DirStream> {
+        let Some(root_fd) = &self.root_fd else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "root directory descriptor is unavailable",
+            ));
+        };
+        let rel = dir_path
+            .strip_prefix(&self.resolved_root)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path outside scan root"))?;
+        root_fd.open_rel_nofollow(rel)
+    }
+
     fn handle_directory_entry(
         &mut self,
         dir_id: NodeId,
-        entry: fs::DirEntry,
+        dir_path: &Path,
+        stream: &DirStream,
+        c_name: &CStr,
         direct_files: &mut DirectFileBuffer,
     ) -> Result<()> {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !self.config.include_hidden && name.starts_with('.') {
+        if !self.config.include_hidden && c_name.to_bytes().starts_with(b".") {
             return Ok(());
         }
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
+        let os_name = cstr_to_os_str(c_name);
+        let path = dir_path.join(os_name);
+        let meta = match stream.stat_child_nofollow(c_name) {
             Ok(meta) => meta,
             Err(_) => {
                 self.record_unreadable(dir_id, path);
                 return Ok(());
             }
         };
-        if self.should_skip_fs(&path, &meta) {
+        if self.should_skip_fs(&path, meta.is_dir, Some(meta.dev)) {
             self.record_skipped_fs(path);
             return Ok(());
         }
-        if meta.file_type().is_dir() {
-            self.handle_subdirectory(dir_id, path, name)
+        let name = os_name.to_string_lossy().into_owned();
+        if meta.is_dir {
+            self.handle_subdirectory(dir_id, stream, c_name, path, name)
         } else {
             self.record_direct_file(dir_id, path, name, &meta, direct_files);
             Ok(())
@@ -262,6 +468,8 @@ impl<'a> Scanner<'a> {
     fn handle_subdirectory(
         &mut self,
         parent_id: NodeId,
+        parent_stream: &DirStream,
+        c_name: &CStr,
         path: PathBuf,
         name: String,
     ) -> Result<()> {
@@ -277,7 +485,7 @@ impl<'a> Scanner<'a> {
 
         self.nodes[parent_id.0].truncated = true;
         self.truncated = true;
-        self.measure_overflow_subtree(parent_id, path)
+        self.measure_overflow_subtree(parent_id, parent_stream, c_name, path, name)
     }
 
     fn record_direct_file(
@@ -285,14 +493,14 @@ impl<'a> Scanner<'a> {
         dir_id: NodeId,
         path: PathBuf,
         name: String,
-        meta: &fs::Metadata,
+        meta: &EntryMeta,
         direct_files: &mut DirectFileBuffer,
     ) {
         let Some((allocated_bytes, apparent_bytes)) = self.count_file_metrics(meta) else {
             return;
         };
         let category = classify_node(&name, &path, NodeKind::File);
-        if meta.file_type().is_file() {
+        if meta.is_file {
             self.consider_largest_file(&LargeFileCandidate {
                 name: &name,
                 path: &path,
@@ -316,107 +524,391 @@ impl<'a> Scanner<'a> {
 
     fn commit_direct_files(&mut self, dir_id: NodeId, mut buffer: DirectFileBuffer) {
         self.nodes[dir_id.0].direct_file_count = buffer.total_count;
-        if buffer.items.is_empty() {
-            return;
-        }
-        buffer.compact_to(self.config.max_files_per_dir, &mut self.nodes[dir_id.0]);
-        let capped_len = buffer.items.len();
-        let remaining_slots = self.config.max_nodes.saturating_sub(self.nodes.len());
-        let retain = capped_len.min(remaining_slots);
-        if retain < capped_len {
-            self.nodes[dir_id.0].truncated = true;
-            self.truncated = true;
-            buffer.compact_to(retain, &mut self.nodes[dir_id.0]);
-        }
+        if !buffer.items.is_empty() {
+            buffer.compact_to(self.config.max_files_per_dir, &mut self.nodes[dir_id.0]);
+            let capped_len = buffer.items.len();
+            let remaining_slots = self.config.max_nodes.saturating_sub(self.nodes.len());
+            let retain = capped_len.min(remaining_slots);
+            if retain < capped_len {
+                self.nodes[dir_id.0].truncated = true;
+                self.truncated = true;
+                buffer.compact_to(retain, &mut self.nodes[dir_id.0]);
+            }
 
-        let metric = self.config.metric;
-        buffer
-            .items
-            .sort_by(|a, b| compare_direct_files(a, b, metric));
-        for file in buffer.items {
-            let child_id = NodeId(self.nodes.len());
-            self.nodes.push(new_file_node(child_id, dir_id, file));
-            self.nodes[dir_id.0].children.push(child_id);
+            let metric = self.config.metric;
+            buffer
+                .items
+                .sort_by(|a, b| compare_direct_files(a, b, metric));
+            for file in buffer.items {
+                let child_id = NodeId(self.nodes.len());
+                self.nodes.push(new_file_node(child_id, dir_id, file));
+                self.nodes[dir_id.0].children.push(child_id);
+            }
+        }
+        if !buffer.omitted_categories.is_empty() {
+            let entry = self.omitted_categories.entry(dir_id).or_default();
+            merge_omitted_categories(entry, buffer.omitted_categories);
         }
     }
 
-    fn measure_overflow_subtree(&mut self, anchor_id: NodeId, start_dir: PathBuf) -> Result<()> {
-        let mut stack = vec![start_dir];
+    fn measure_overflow_subtree(
+        &mut self,
+        anchor_id: NodeId,
+        parent_stream: &DirStream,
+        child_name: &CStr,
+        start_dir: PathBuf,
+        start_display_name: String,
+    ) -> Result<()> {
         self.nodes[anchor_id.0].dir_count = self.nodes[anchor_id.0].dir_count.saturating_add(1);
+        self.progress.scanned_dirs = self.progress.scanned_dirs.saturating_add(1);
+        self.maybe_emit_progress(&start_dir);
 
-        while let Some(dir_path) = stack.pop() {
+        let stream = match parent_stream.open_child_nofollow(child_name) {
+            Ok(stream) => stream,
+            Err(_) => {
+                self.record_unreadable(anchor_id, start_dir);
+                return Ok(());
+            }
+        };
+        if self.should_skip_opened_dir(&start_dir, &stream) {
+            self.record_skipped_fs(start_dir);
+            return Ok(());
+        }
+
+        let initial = new_overflow_frame(&start_display_name, start_dir, stream, false);
+        let mut walk = OverflowWalkState::new(initial);
+        while !walk.stack.is_empty() {
             self.cancel.check()?;
-            self.progress.scanned_dirs = self.progress.scanned_dirs.saturating_add(1);
-            self.maybe_emit_progress(&dir_path);
+            self.step_overflow_walk(anchor_id, &mut walk)?;
+        }
+        self.overflow_metrics.peak_open_streams = self
+            .overflow_metrics
+            .peak_open_streams
+            .max(walk.peak_open_streams);
+        self.overflow_metrics.peak_pending_dirs = self
+            .overflow_metrics
+            .peak_pending_dirs
+            .max(walk.peak_pending_dirs);
+        Ok(())
+    }
 
-            let entries = match fs::read_dir(&dir_path) {
-                Ok(entries) => entries,
-                Err(_) => {
-                    self.record_unreadable(anchor_id, dir_path);
-                    continue;
-                }
+    fn step_overflow_walk(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+    ) -> Result<()> {
+        let has_stream = walk
+            .stack
+            .last()
+            .is_some_and(|frame| frame.stream.is_some());
+        if has_stream {
+            self.step_overflow_stream_frame(anchor_id, walk)
+        } else {
+            self.step_overflow_pending_frame(anchor_id, walk)
+        }
+    }
+
+    fn step_overflow_stream_frame(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+    ) -> Result<()> {
+        let (dir_path, next_item) = {
+            let Some(frame) = walk.stack.last_mut() else {
+                return Ok(());
             };
-            for entry_res in entries {
+            let next = frame.stream.as_mut().and_then(DirStream::next_entry);
+            (frame.path.clone(), next)
+        };
+        match next_item {
+            None => self.finish_overflow_frame(anchor_id, walk, true),
+            Some(Err(_)) => {
                 self.tick_entry(&dir_path)?;
-                match entry_res {
-                    Ok(entry) => self.handle_overflow_entry(anchor_id, entry, &mut stack),
-                    Err(_) => self.record_unreadable(anchor_id, dir_path.clone()),
-                }
+                self.record_unreadable(anchor_id, dir_path);
+            }
+            Some(Ok(c_name)) => {
+                self.tick_entry(&dir_path)?;
+                self.handle_overflow_stream_entry(anchor_id, walk, &dir_path, &c_name)?;
             }
         }
         Ok(())
     }
 
-    fn handle_overflow_entry(
+    fn handle_overflow_stream_entry(
         &mut self,
         anchor_id: NodeId,
-        entry: fs::DirEntry,
-        stack: &mut Vec<PathBuf>,
+        walk: &mut OverflowWalkState,
+        dir_path: &Path,
+        c_name: &CStr,
+    ) -> Result<()> {
+        if !self.config.include_hidden && c_name.to_bytes().starts_with(b".") {
+            return Ok(());
+        }
+        let os_name = cstr_to_os_str(c_name);
+        let entry_path = dir_path.join(os_name);
+        let meta = {
+            let Some(stream) = walk.stack.last().and_then(|f| f.stream.as_ref()) else {
+                return Ok(());
+            };
+            match stream.stat_child_nofollow(c_name) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    self.record_unreadable(anchor_id, entry_path);
+                    return Ok(());
+                }
+            }
+        };
+        if self.should_skip_fs(&entry_path, meta.is_dir, Some(meta.dev)) {
+            self.record_skipped_fs(entry_path);
+            return Ok(());
+        }
+        let display_name = os_name.to_string_lossy().into_owned();
+        if !meta.is_dir {
+            self.record_overflow_file(anchor_id, walk, entry_path, display_name, &meta);
+            return Ok(());
+        }
+        self.descend_overflow_child(anchor_id, walk, c_name, entry_path, display_name)
+    }
+
+    fn descend_overflow_child(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+        c_name: &CStr,
+        child_path: PathBuf,
+        display_name: String,
+    ) -> Result<()> {
+        self.nodes[anchor_id.0].dir_count = self.nodes[anchor_id.0].dir_count.saturating_add(1);
+        if walk.open_streams >= self.max_open_dirs {
+            return self.spill_top_overflow_frame(
+                anchor_id,
+                walk,
+                PendingOverflowDir {
+                    display_name,
+                    path: child_path,
+                },
+            );
+        }
+        let opened = {
+            let Some(stream) = walk.stack.last().and_then(|f| f.stream.as_ref()) else {
+                return Ok(());
+            };
+            stream.open_child_nofollow(c_name)
+        };
+        match opened {
+            Ok(child_stream) => {
+                self.push_opened_overflow_child(walk, child_path, display_name, child_stream);
+            }
+            Err(err) if is_fd_exhausted(&err) => {
+                self.spill_top_overflow_frame(
+                    anchor_id,
+                    walk,
+                    PendingOverflowDir {
+                        display_name,
+                        path: child_path,
+                    },
+                )?;
+            }
+            Err(_) => self.record_unreadable(anchor_id, child_path),
+        }
+        Ok(())
+    }
+
+    fn push_opened_overflow_child(
+        &mut self,
+        walk: &mut OverflowWalkState,
+        child_path: PathBuf,
+        display_name: String,
+        child_stream: DirStream,
     ) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !self.config.include_hidden && name.starts_with('.') {
+        if self.should_skip_opened_dir(&child_path, &child_stream) {
+            self.record_skipped_fs(child_path);
             return;
         }
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
+        self.progress.scanned_dirs = self.progress.scanned_dirs.saturating_add(1);
+        self.maybe_emit_progress(&child_path);
+        let enclosing_cat = walk.has_enclosing_category();
+        let frame = new_overflow_frame(&display_name, child_path, child_stream, enclosing_cat);
+        walk.push_open(frame);
+    }
+
+    fn spill_top_overflow_frame(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+        first_pending: PendingOverflowDir,
+    ) -> Result<()> {
+        let (dir_path, maybe_stream) = {
+            let Some(frame) = walk.stack.last_mut() else {
+                return Ok(());
+            };
+            (frame.path.clone(), frame.stream.take())
+        };
+        let Some(mut stream) = maybe_stream else {
+            return Ok(());
+        };
+        walk.open_streams = walk.open_streams.saturating_sub(1);
+
+        let mut pending = vec![first_pending];
+        while let Some(entry_res) = stream.next_entry() {
+            self.tick_entry(&dir_path)?;
+            match entry_res {
+                Ok(c_name) => {
+                    self.collect_spilled_entry(
+                        anchor_id,
+                        walk,
+                        &dir_path,
+                        &stream,
+                        &c_name,
+                        &mut pending,
+                    );
+                }
+                Err(_) => self.record_unreadable(anchor_id, dir_path.clone()),
+            }
+        }
+        drop(stream);
+        pending.reverse();
+        if let Some(frame) = walk.stack.last_mut() {
+            frame.pending_dirs.extend(pending);
+        }
+        walk.record_pending_peak();
+        Ok(())
+    }
+
+    fn collect_spilled_entry(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+        dir_path: &Path,
+        stream: &DirStream,
+        c_name: &CStr,
+        pending: &mut Vec<PendingOverflowDir>,
+    ) {
+        if !self.config.include_hidden && c_name.to_bytes().starts_with(b".") {
+            return;
+        }
+        let os_name = cstr_to_os_str(c_name);
+        let entry_path = dir_path.join(os_name);
+        let meta = match stream.stat_child_nofollow(c_name) {
             Ok(meta) => meta,
             Err(_) => {
-                self.record_unreadable(anchor_id, path);
+                self.record_unreadable(anchor_id, entry_path);
                 return;
             }
         };
-        if self.should_skip_fs(&path, &meta) {
-            self.record_skipped_fs(path);
+        if self.should_skip_fs(&entry_path, meta.is_dir, Some(meta.dev)) {
+            self.record_skipped_fs(entry_path);
             return;
         }
-        if meta.file_type().is_dir() {
+        let display_name = os_name.to_string_lossy().into_owned();
+        if meta.is_dir {
             self.nodes[anchor_id.0].dir_count = self.nodes[anchor_id.0].dir_count.saturating_add(1);
-            stack.push(path);
-            return;
+            pending.push(PendingOverflowDir {
+                display_name,
+                path: entry_path,
+            });
+        } else {
+            self.record_overflow_file(anchor_id, walk, entry_path, display_name, &meta);
         }
-        self.record_overflow_file(anchor_id, path, name, &meta);
+    }
+
+    fn step_overflow_pending_frame(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+    ) -> Result<()> {
+        let next_dir = walk
+            .stack
+            .last_mut()
+            .and_then(|frame| frame.pending_dirs.pop());
+        let Some(pending) = next_dir else {
+            self.finish_overflow_frame(anchor_id, walk, false);
+            return Ok(());
+        };
+        match self.open_rel_nofollow_stream(&pending.path) {
+            Ok(child_stream) => {
+                self.push_opened_overflow_child(
+                    walk,
+                    pending.path,
+                    pending.display_name,
+                    child_stream,
+                );
+            }
+            Err(_) => self.record_unreadable(anchor_id, pending.path),
+        }
+        Ok(())
+    }
+
+    fn finish_overflow_frame(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+        had_open_stream: bool,
+    ) {
+        let Some(frame) = walk.stack.pop() else {
+            return;
+        };
+        if had_open_stream {
+            walk.open_streams = walk.open_streams.saturating_sub(1);
+        }
+        if let Some(rollup) = frame.category_rollup
+            && (rollup.allocated_bytes > 0 || rollup.apparent_bytes > 0)
+        {
+            let entry = self.omitted_categories.entry(anchor_id).or_default();
+            record_omitted_category(
+                entry,
+                OmittedCategorySample {
+                    category: rollup.category,
+                    allocated_bytes: rollup.allocated_bytes,
+                    apparent_bytes: rollup.apparent_bytes,
+                    file_count: 0,
+                    dir_count: 1,
+                    sample_path: &rollup.dir_path,
+                    sample_is_dir: true,
+                },
+            );
+        }
     }
 
     fn record_overflow_file(
         &mut self,
         anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
         path: PathBuf,
         name: String,
-        meta: &fs::Metadata,
+        meta: &EntryMeta,
     ) {
         let Some((allocated_bytes, apparent_bytes)) = self.count_file_metrics(meta) else {
             return;
         };
-        if meta.file_type().is_file() {
-            let category = classify_node(&name, &path, NodeKind::File);
+        let file_category = classify_node(&name, &path, NodeKind::File);
+        if meta.is_file {
             self.consider_largest_file(&LargeFileCandidate {
                 name: &name,
                 path: &path,
                 parent_id: anchor_id,
-                category,
+                category: file_category,
                 allocated_bytes,
                 apparent_bytes,
             });
+        }
+        if let Some(rollup) = walk.active_category_rollup_mut() {
+            rollup.allocated_bytes = rollup.allocated_bytes.saturating_add(allocated_bytes);
+            rollup.apparent_bytes = rollup.apparent_bytes.saturating_add(apparent_bytes);
+        } else if let Some(category) = file_category {
+            let entry = self.omitted_categories.entry(anchor_id).or_default();
+            record_omitted_category(
+                entry,
+                OmittedCategorySample {
+                    category,
+                    allocated_bytes,
+                    apparent_bytes,
+                    file_count: 1,
+                    dir_count: 0,
+                    sample_path: &path,
+                    sample_is_dir: false,
+                },
+            );
         }
         fold_omitted_file(
             &mut self.nodes[anchor_id.0],
@@ -425,11 +917,8 @@ impl<'a> Scanner<'a> {
         );
     }
 
-    fn count_file_metrics(&mut self, meta: &fs::Metadata) -> Option<(u64, u64)> {
-        let (allocated, apparent, hardlink_key) = entry_metrics(meta);
-        if let Some(key) = hardlink_key
-            && !self.seen_hardlinks.insert(key)
-        {
+    fn count_file_metrics(&mut self, meta: &EntryMeta) -> Option<(u64, u64)> {
+        if meta.nlink > 1 && !self.seen_hardlinks.insert((meta.dev, meta.ino)) {
             self.hardlink_duplicates_skipped = self.hardlink_duplicates_skipped.saturating_add(1);
             return None;
         }
@@ -437,12 +926,12 @@ impl<'a> Scanner<'a> {
         self.progress.scanned_allocated_bytes = self
             .progress
             .scanned_allocated_bytes
-            .saturating_add(allocated);
+            .saturating_add(meta.allocated_bytes);
         self.progress.scanned_apparent_bytes = self
             .progress
             .scanned_apparent_bytes
-            .saturating_add(apparent);
-        Some((allocated, apparent))
+            .saturating_add(meta.apparent_bytes);
+        Some((meta.allocated_bytes, meta.apparent_bytes))
     }
 
     fn consider_largest_file(&mut self, candidate: &LargeFileCandidate<'_>) {
@@ -464,19 +953,21 @@ impl<'a> Scanner<'a> {
         );
     }
 
-    fn should_skip_fs(&self, path: &Path, meta: &fs::Metadata) -> bool {
-        if meta.file_type().is_dir()
-            && is_virtual_or_firmlink_path(path, &self.resolved_root, self.platform)
-        {
-            return true;
-        }
-        if self.config.one_file_system
-            && let (Some(root_dev), Some(entry_dev)) = (self.root_dev, metadata_dev(meta))
-            && entry_dev != root_dev
-        {
-            return true;
-        }
-        false
+    fn should_skip_fs(&self, path: &Path, is_dir: bool, entry_dev: Option<u64>) -> bool {
+        should_skip_entry_fs(
+            path,
+            &self.resolved_root,
+            self.platform,
+            self.config.one_file_system,
+            self.root_dev,
+            entry_dev,
+            is_dir,
+        )
+    }
+
+    fn should_skip_opened_dir(&self, path: &Path, stream: &DirStream) -> bool {
+        let opened_dev = stream.metadata().ok().map(|meta| meta.dev);
+        self.should_skip_fs(path, true, opened_dev)
     }
 
     fn record_unreadable(&mut self, owner_id: NodeId, path: PathBuf) {
@@ -545,7 +1036,11 @@ impl<'a> Scanner<'a> {
             self.largest_by_apparent,
             self.config.metric,
         );
-        let tree = AnalysisTree::new(self.nodes, largest_files);
+        let tree = AnalysisTree::with_omitted_categories(
+            self.nodes,
+            largest_files,
+            self.omitted_categories,
+        );
 
         AnalysisReport {
             root_path: self.resolved_root,
@@ -557,6 +1052,131 @@ impl<'a> Scanner<'a> {
             tree,
         }
     }
+}
+
+pub(crate) fn should_skip_entry_fs(
+    path: &Path,
+    resolved_root: &Path,
+    platform: HostPlatform,
+    one_file_system: bool,
+    root_dev: Option<u64>,
+    entry_dev: Option<u64>,
+    is_dir: bool,
+) -> bool {
+    if !is_dir {
+        return false;
+    }
+    if is_virtual_or_firmlink_path(path, resolved_root, platform) {
+        return true;
+    }
+    one_file_system && matches!((root_dev, entry_dev), (Some(root), Some(dev)) if dev != root)
+}
+
+fn new_overflow_frame(
+    display_name: &str,
+    path: PathBuf,
+    stream: DirStream,
+    has_enclosing_category: bool,
+) -> OverflowFrame {
+    let category_rollup = if has_enclosing_category {
+        None
+    } else {
+        classify_node(display_name, &path, NodeKind::Directory).map(|category| {
+            OverflowCategoryRollup {
+                category,
+                dir_path: path.clone(),
+                allocated_bytes: 0,
+                apparent_bytes: 0,
+            }
+        })
+    };
+    OverflowFrame {
+        path,
+        stream: Some(stream),
+        pending_dirs: Vec::new(),
+        category_rollup,
+    }
+}
+
+fn is_fd_exhausted(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+fn record_omitted_category(
+    buckets: &mut Vec<OmittedCategoryTotal>,
+    sample: OmittedCategorySample<'_>,
+) {
+    merge_omitted_category(
+        buckets,
+        OmittedCategoryTotal {
+            category: sample.category,
+            allocated_bytes: sample.allocated_bytes,
+            apparent_bytes: sample.apparent_bytes,
+            file_count: sample.file_count,
+            dir_count: sample.dir_count,
+            sample_path: sample.sample_path.to_path_buf(),
+            sample_is_dir: sample.sample_is_dir,
+            sample_allocated_bytes: sample.allocated_bytes,
+            sample_apparent_bytes: sample.apparent_bytes,
+        },
+    );
+}
+
+fn merge_omitted_category(buckets: &mut Vec<OmittedCategoryTotal>, item: OmittedCategoryTotal) {
+    if item.allocated_bytes == 0 && item.apparent_bytes == 0 {
+        return;
+    }
+    if let Some(existing) = buckets.iter_mut().find(|b| b.category == item.category) {
+        existing.allocated_bytes = existing
+            .allocated_bytes
+            .saturating_add(item.allocated_bytes);
+        existing.apparent_bytes = existing.apparent_bytes.saturating_add(item.apparent_bytes);
+        existing.file_count = existing.file_count.saturating_add(item.file_count);
+        existing.dir_count = existing.dir_count.saturating_add(item.dir_count);
+        if is_better_omitted_sample(
+            item.sample_allocated_bytes,
+            item.sample_apparent_bytes,
+            &item.sample_path,
+            existing,
+        ) {
+            existing.sample_path = item.sample_path;
+            existing.sample_is_dir = item.sample_is_dir;
+            existing.sample_allocated_bytes = item.sample_allocated_bytes;
+            existing.sample_apparent_bytes = item.sample_apparent_bytes;
+        }
+        return;
+    }
+    buckets.push(item);
+}
+
+fn merge_omitted_categories(
+    target: &mut Vec<OmittedCategoryTotal>,
+    incoming: Vec<OmittedCategoryTotal>,
+) {
+    for item in incoming {
+        merge_omitted_category(target, item);
+    }
+}
+
+fn is_better_omitted_sample(
+    allocated: u64,
+    apparent: u64,
+    path: &Path,
+    current: &OmittedCategoryTotal,
+) -> bool {
+    (
+        allocated.max(apparent),
+        apparent,
+        allocated,
+        std::cmp::Reverse(path),
+    ) > (
+        current
+            .sample_allocated_bytes
+            .max(current.sample_apparent_bytes),
+        current.sample_apparent_bytes,
+        current.sample_allocated_bytes,
+        std::cmp::Reverse(current.sample_path.as_path()),
+    )
 }
 
 fn new_root_node(resolved_root: &Path) -> AnalyzerNode {
@@ -683,12 +1303,6 @@ fn fold_omitted_file(dir: &mut AnalyzerNode, allocated_bytes: u64, apparent_byte
     dir.file_count = dir.file_count.saturating_add(1);
 }
 
-fn fold_omitted_files(dir: &mut AnalyzerNode, omitted: &[DirectFile]) {
-    for file in omitted {
-        fold_omitted_file(dir, file.allocated_bytes, file.apparent_bytes);
-    }
-}
-
 fn rollup_totals(nodes: &mut [AnalyzerNode]) {
     for idx in (1..nodes.len()).rev() {
         let Some(parent_id) = nodes[idx].parent else {
@@ -755,21 +1369,6 @@ fn display_name(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| path.display().to_string())
-}
-
-#[cfg(unix)]
-fn entry_metrics(meta: &fs::Metadata) -> (u64, u64, Option<(u64, u64)>) {
-    use std::os::unix::fs::MetadataExt;
-    let allocated = meta.blocks().saturating_mul(512);
-    let apparent = meta.len();
-    let hardlink_key = (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()));
-    (allocated, apparent, hardlink_key)
-}
-
-#[cfg(not(unix))]
-fn entry_metrics(meta: &fs::Metadata) -> (u64, u64, Option<(u64, u64)>) {
-    let len = meta.len();
-    (len, len, None)
 }
 
 #[cfg(unix)]

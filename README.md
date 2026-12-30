@@ -126,7 +126,7 @@ bit-janitor clean --dry-run --keep 3 --days 14
 bit-janitor clean -m dev_caches -m trash --yes
 
 # Analyze disk usage by directory (strictly read-only; defaults to $HOME)
-bit-janitor analyze [PATH] --top 15 --depth 1 --min-percent 1.0
+bit-janitor analyze --top 15 --depth 1 --min-percent 1.0
 bit-janitor analyze ~ --apparent-size --cross-devices --exclude-hidden --json
 ```
 

@@ -9,6 +9,7 @@ use crate::core::types::{
     ActionStatus, CleanActionResult, CleanReport, RetentionMode, RetentionUnit, RiskLevel,
     ScanItem, ScanReport,
 };
+use std::borrow::Cow;
 use std::io::Write;
 
 const RULE_WIDTH: usize = 72;
@@ -347,7 +348,11 @@ fn write_analyze_header(
 ) -> std::io::Result<()> {
     let summary = &report.summary;
     writeln!(out, "BitJanitor — Disk Space Analyzer (Read-Only)")?;
-    writeln!(out, "Target:   {}", report.root_path.display())?;
+    writeln!(
+        out,
+        "Target:   {}",
+        escape_terminal_text(&report.root_path.to_string_lossy())
+    )?;
     writeln!(out, "Metric:   {}", opts.metric.label())?;
     writeln!(out, "Scope:    {}", format_analyze_scope(report, opts))?;
     if let Some(du) = report.disk_usage {
@@ -400,7 +405,7 @@ fn write_analyze_entries_section(
     let root = report.tree.root();
     if root.children.is_empty() && root.omitted_file_count == 0 {
         let empty_msg = if root.unreadable_count > 0 {
-            "  Directory could not be read due to permissions."
+            "  Directory could not be read."
         } else {
             "  Directory is empty."
         };
@@ -479,7 +484,7 @@ fn write_analyze_entry_row(
         "{indent}{bar} {:5.1}%  {:>10}  {}{slash}{category_tag}{unreadable_tag}{truncated_tag}",
         share,
         format_bytes(size),
-        node.name,
+        escape_terminal_text(&node.name),
     )
 }
 
@@ -562,8 +567,8 @@ fn write_analyze_insights_section(
     }
     writeln!(out, "\nSpace Insights (Observational)")?;
     for insight in &insights {
-        writeln!(out, "  - {}", insight.title)?;
-        writeln!(out, "    {}", insight.detail)?;
+        writeln!(out, "  - {}", escape_terminal_text(&insight.title))?;
+        writeln!(out, "    {}", escape_terminal_text(&insight.detail))?;
     }
     Ok(())
 }
@@ -633,7 +638,7 @@ fn write_analyze_unreadable_note(
     let count = summary.unreadable_entries;
     writeln!(
         out,
-        "  - {count} {} could not be read due to permissions; totals reflect readable entries only.",
+        "  - {count} {} could not be read; totals reflect readable entries only.",
         plural(count, "path", "paths")
     )?;
     if summary.unreadable_samples.is_empty() {
@@ -643,7 +648,7 @@ fn write_analyze_unreadable_note(
         .unreadable_samples
         .iter()
         .take(MAX_UNREADABLE_SAMPLES_HUMAN)
-        .map(|p| p.display().to_string())
+        .map(|p| escape_terminal_text(&p.to_string_lossy()).into_owned())
         .collect();
     let remaining = summary
         .unreadable_entries
@@ -658,6 +663,21 @@ fn write_analyze_unreadable_note(
         "    Sample unreadable paths: {}{extra}",
         shown.join(", ")
     )
+}
+
+fn escape_terminal_text(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 fn write_analyze_footer(out: &mut impl Write) -> std::io::Result<()> {

@@ -474,6 +474,7 @@ fn virtual_and_firmlink_path_guards_cover_linux_and_macos() {
         "/dev",
         "/Volumes",
         "/System/Volumes/Data",
+        "/System/Volumes/Data/Volumes",
         "/System/Volumes/VM",
         "/System/Volumes/Preboot",
         "/System/Volumes/Recovery",
@@ -485,6 +486,16 @@ fn virtual_and_firmlink_path_guards_cover_linux_and_macos() {
             HostPlatform::MacOs
         ));
     }
+    assert!(is_virtual_or_firmlink_path(
+        Path::new("/System/Volumes/Data/Volumes"),
+        Path::new("/System/Volumes/Data"),
+        HostPlatform::MacOs
+    ));
+    assert!(!is_virtual_or_firmlink_path(
+        Path::new("/System/Volumes/Data/Volumes"),
+        Path::new("/System/Volumes/Data/Volumes"),
+        HostPlatform::MacOs
+    ));
     assert!(!is_virtual_or_firmlink_path(
         Path::new("/System/Volumes/Data"),
         Path::new("/System/Volumes/Data"),
@@ -981,4 +992,232 @@ fn bounded_direct_file_buffer_folds_many_files_and_zero_cap_accurately() {
     assert_eq!(zero_root.omitted_file_count, 120);
     assert_eq!(zero_root.omitted_apparent_bytes, expected_apparent);
     assert_eq!(zero_root.apparent_bytes, expected_apparent);
+}
+
+#[test]
+fn omitted_files_and_overflow_preserve_category_totals_without_double_counting() {
+    let tmp = TempDir::new().expect("tempdir");
+    // 50 larger .bin files fill default cap=50; 100 .log files (400 KiB = 50% of dir) are evicted.
+    for idx in 0..50usize {
+        write_bytes(&tmp.path().join(format!("blob_{idx:03}.bin")), 8 * 1024);
+    }
+    for idx in 0..100usize {
+        write_bytes(&tmp.path().join(format!("app_{idx:03}.log")), 4 * 1024);
+    }
+
+    let capped = analyze_path_quiet(
+        &AnalyzerConfig::new(tmp.path())
+            .with_metric(SizeMetric::Apparent)
+            .with_max_files_per_dir(50),
+        &CancelToken::new(),
+    )
+    .expect("analyze capped mixed dir");
+    let uncapped = analyze_path_quiet(
+        &AnalyzerConfig::new(tmp.path())
+            .with_metric(SizeMetric::Apparent)
+            .with_max_files_per_dir(150),
+        &CancelToken::new(),
+    )
+    .expect("analyze uncapped mixed dir");
+
+    let capped_logs = capped
+        .root_insights(SizeMetric::Apparent)
+        .into_iter()
+        .find(|i| {
+            i.kind == InsightKind::CategoryFootprint
+                && i.category == Some(FootprintCategory::LogsAndCrashData)
+        })
+        .expect("evicted .log files must still produce LogsAndCrashData insight");
+    let uncapped_logs = uncapped
+        .root_insights(SizeMetric::Apparent)
+        .into_iter()
+        .find(|i| {
+            i.kind == InsightKind::CategoryFootprint
+                && i.category == Some(FootprintCategory::LogsAndCrashData)
+        })
+        .expect("uncapped LogsAndCrashData insight");
+
+    assert_eq!(capped_logs.bytes, 100 * 4 * 1024);
+    assert_eq!(capped_logs.bytes, uncapped_logs.bytes);
+    assert!(capped_logs.title.contains("across 100 files"));
+    assert!(capped_logs.detail.contains("log and crash-report files"));
+    assert!(!capped_logs.detail.contains("directories"));
+    assert_neutral_text("capped logs title", &capped_logs.title);
+    assert_neutral_text("capped logs detail", &capped_logs.detail);
+
+    // Mixed file + directory category matches use neutral "paths" wording.
+    let mixed_tmp = TempDir::new().expect("mixed tempdir");
+    write_bytes(&mixed_tmp.path().join("app.log"), 40 * 1024);
+    write_bytes(&mixed_tmp.path().join("logs/server.txt"), 40 * 1024);
+    write_bytes(&mixed_tmp.path().join("data.bin"), 20 * 1024);
+    let mixed_report = analyze_path_quiet(
+        &AnalyzerConfig::new(mixed_tmp.path()).with_metric(SizeMetric::Apparent),
+        &CancelToken::new(),
+    )
+    .expect("analyze mixed log dir and file");
+    let mixed_logs = mixed_report
+        .root_insights(SizeMetric::Apparent)
+        .into_iter()
+        .find(|i| {
+            i.kind == InsightKind::CategoryFootprint
+                && i.category == Some(FootprintCategory::LogsAndCrashData)
+        })
+        .expect("mixed LogsAndCrashData insight");
+    assert!(mixed_logs.title.contains("across 2 paths"));
+    assert!(mixed_logs.detail.contains("log and crash-report paths"));
+
+    // Categorized ancestor (`node_modules`) containing `.log` files must NOT double-count logs,
+    // even when overflowed under max_nodes = 1.
+    let nested_tmp = TempDir::new().expect("nested tempdir");
+    write_bytes(
+        &nested_tmp.path().join("node_modules/pkg/debug.log"),
+        50 * 1024,
+    );
+    write_bytes(&nested_tmp.path().join("other.bin"), 10 * 1024);
+    for max_nodes in [100usize, 1] {
+        let nested = analyze_path_quiet(
+            &AnalyzerConfig::new(nested_tmp.path())
+                .with_metric(SizeMetric::Apparent)
+                .with_max_nodes(max_nodes),
+            &CancelToken::new(),
+        )
+        .expect("analyze categorized ancestor");
+        let insights = nested.root_insights(SizeMetric::Apparent);
+        assert!(
+            insights.iter().any(
+                |i| i.category == Some(FootprintCategory::Dependencies) && i.bytes == 50 * 1024
+            ),
+            "expected Dependencies=50 KiB for max_nodes={max_nodes}: {insights:?}"
+        );
+        assert!(
+            insights
+                .iter()
+                .all(|i| i.category != Some(FootprintCategory::LogsAndCrashData)),
+            "nested .log inside node_modules must not be double-counted (max_nodes={max_nodes})"
+        );
+    }
+}
+
+#[test]
+fn overflow_traversal_bounds_open_handles_and_pending_frontier() {
+    // Wide overflow directory: 120 child directories under max_nodes = 1 must process incrementally
+    // with zero spilled pending paths and at most 2 open directory handles.
+    let wide = TempDir::new().expect("wide tempdir");
+    let container = wide.path().join("overflow");
+    for idx in 0..120usize {
+        fs::create_dir_all(container.join(format!("child_{idx:03}"))).expect("mkdir child");
+    }
+    write_bytes(&container.join("child_050/leaf.bin"), 4_096);
+
+    let (wide_report, wide_metrics) = scanner::analyze_directory_tree_with_open_limit(
+        &AnalyzerConfig::new(wide.path())
+            .with_metric(SizeMetric::Apparent)
+            .with_max_nodes(1),
+        &CancelToken::new(),
+        8,
+    )
+    .expect("wide overflow scan");
+    assert!(wide_report.summary.truncated);
+    assert_eq!(wide_report.summary.dir_count, 121);
+    assert_eq!(wide_report.summary.file_count, 1);
+    assert_eq!(wide_report.summary.apparent_bytes, 4_096);
+    assert_eq!(wide_metrics.peak_pending_dirs, 0);
+    assert!(wide_metrics.peak_open_streams <= 8);
+
+    // Deep overflow chain: depth 12 with max_open_dirs = 3 spills cleanly without exceeding handle cap.
+    let deep = TempDir::new().expect("deep tempdir");
+    let mut cursor = deep.path().join("d00");
+    for depth in 1..12usize {
+        cursor = cursor.join(format!("d{depth:02}"));
+    }
+    write_bytes(&cursor.join("payload.bin"), 8_192);
+
+    let (deep_report, deep_metrics) = scanner::analyze_directory_tree_with_open_limit(
+        &AnalyzerConfig::new(deep.path())
+            .with_metric(SizeMetric::Apparent)
+            .with_max_nodes(1),
+        &CancelToken::new(),
+        3,
+    )
+    .expect("deep overflow scan");
+    assert!(deep_report.summary.truncated);
+    assert_eq!(deep_report.summary.dir_count, 12);
+    assert_eq!(deep_report.summary.file_count, 1);
+    assert_eq!(deep_report.summary.apparent_bytes, 8_192);
+    assert!(
+        deep_metrics.peak_open_streams <= 3,
+        "peak_open_streams {} exceeded cap 3",
+        deep_metrics.peak_open_streams
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dir_walk_nofollow_blocks_symlink_replaced_directories() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let scan_root = tmp.path().join("scan_root");
+    let outside = tmp.path().join("outside");
+    let sub = scan_root.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    write_bytes(&outside.join("secret.bin"), 4_096);
+
+    let root_fd = dir_walk::DirFd::open_root(&scan_root).expect("open root fd");
+    let root_stream = root_fd.open_self_stream().expect("open root stream");
+
+    // Simulate another process replacing queued `sub` with a symlink to `outside`.
+    fs::remove_dir(&sub).expect("remove sub");
+    symlink(&outside, &sub).expect("symlink sub -> outside");
+
+    assert!(
+        root_fd.open_rel_nofollow(Path::new("sub")).is_err(),
+        "open_rel_nofollow must refuse symlink-replaced directory"
+    );
+    assert!(
+        root_stream.open_child_nofollow(c"sub").is_err(),
+        "open_child_nofollow must refuse symlink-replaced directory"
+    );
+    assert!(
+        root_fd.open_rel_nofollow(Path::new("sub/nested")).is_err(),
+        "open_rel_nofollow must refuse symlink intermediate component"
+    );
+}
+
+#[test]
+fn one_file_system_applies_only_to_directories() {
+    let root = Path::new("/overlay/root");
+    let file_path = Path::new("/overlay/root/data.bin");
+    let dir_path = Path::new("/overlay/root/mount");
+
+    // Ordinary file reporting a different st_dev (e.g. overlayfs upper/lower) must NOT be skipped.
+    assert!(!scanner::should_skip_entry_fs(
+        file_path,
+        root,
+        HostPlatform::Linux,
+        true,
+        Some(109),
+        Some(110),
+        false,
+    ));
+    // Directory on a different device IS skipped when one_file_system is enabled.
+    assert!(scanner::should_skip_entry_fs(
+        dir_path,
+        root,
+        HostPlatform::Linux,
+        true,
+        Some(109),
+        Some(110),
+        true,
+    ));
+    // Directory on a different device is allowed when cross-devices (one_file_system = false) is set.
+    assert!(!scanner::should_skip_entry_fs(
+        dir_path,
+        root,
+        HostPlatform::Linux,
+        false,
+        Some(109),
+        Some(110),
+        true,
+    ));
 }

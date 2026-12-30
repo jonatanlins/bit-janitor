@@ -215,6 +215,7 @@ pub enum Message {
     AnalyzerShowMoreEntries,
     AnalyzerCopyPath(PathBuf),
     AnalyzerRevealPath(PathBuf),
+    AnalyzerRevealFinished(PathBuf, Result<(), String>),
     AnalyzerDismissNotice,
 }
 

@@ -1,4 +1,4 @@
-use super::analyzer::reveal_command_spec;
+use super::analyzer::{reveal_command_spec, run_reveal_command};
 use super::*;
 use crate::core::analyzer::{
     AnalyzeProgress, AnalyzerConfig, NodeId, SizeMetric, analyze_path_quiet,
@@ -358,6 +358,50 @@ fn analyzer_copy_path_invalid_reveal_and_command_spec_safety() {
 
     assert!(reveal_command_spec(&missing, HostPlatform::MacOs).is_err());
     assert!(reveal_command_spec(&missing, HostPlatform::Linux).is_err());
+}
+
+#[test]
+fn analyzer_reveal_command_reports_nonzero_exit_and_updates_state() {
+    use std::ffi::OsString;
+
+    let ok_args = [OsString::from("-c"), OsString::from("exit 0")];
+    assert!(run_reveal_command("/bin/sh", &ok_args).is_ok());
+
+    let fail_args = [
+        OsString::from("-c"),
+        OsString::from("echo 'opener failed' >&2; exit 2"),
+    ];
+    let err = run_reveal_command("/bin/sh", &fail_args)
+        .expect_err("non-zero opener exit status must fail");
+    assert!(err.contains("exited unsuccessfully"));
+    assert!(err.contains("opener failed"));
+
+    let (mut app, _initial_task) = App::boot();
+    let target = PathBuf::from("/tmp/example");
+    app.analyzer.feedback_notice = Some("previous".into());
+
+    // Failure clears feedback_notice, populates last_error, and logs the error.
+    let _ = app.update(Message::AnalyzerRevealFinished(
+        target.clone(),
+        Err(err.clone()),
+    ));
+    assert_eq!(app.analyzer.last_error.as_deref(), Some(err.as_str()));
+    assert!(app.analyzer.feedback_notice.is_none());
+    assert!(
+        app.execution_logs
+            .iter()
+            .any(|entry| entry.category == LogCategory::Error && entry.message.contains(&err))
+    );
+
+    // Success clears last_error and reports the opened path.
+    let _ = app.update(Message::AnalyzerRevealFinished(target, Ok(())));
+    assert!(app.analyzer.last_error.is_none());
+    assert!(
+        app.analyzer
+            .feedback_notice
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Opened in file manager: /tmp/example"))
+    );
 }
 
 #[test]

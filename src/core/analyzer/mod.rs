@@ -1,4 +1,5 @@
 mod classify;
+mod dir_walk;
 mod insights;
 mod scanner;
 mod types;

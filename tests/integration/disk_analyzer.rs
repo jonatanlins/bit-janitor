@@ -799,7 +799,8 @@ fn error_and_edge_cases_missing_file_empty_unreadable_and_cancellation() {
         )
         .expect("cli unreadable human");
         assert!(perm_human.contains("Partial visibility: 1 unreadable path"));
-        assert!(perm_human.contains("could not be read due to permissions"));
+        assert!(perm_human.contains("could not be read; totals reflect readable entries only."));
+        assert!(!perm_human.contains("due to permissions"));
         assert_neutral_output("unreadable human output", &perm_human, root);
 
         let perm_json_text = run_cli_analyze(
@@ -827,7 +828,7 @@ fn error_and_edge_cases_missing_file_empty_unreadable_and_cancellation() {
         );
         assert_neutral_output("unreadable json output", &perm_json_text, root);
 
-        // Unreadable target root itself reports permissions message instead of "Directory is empty."
+        // Unreadable target root itself reports read-failure message instead of "Directory is empty."
         let locked_root = root.join("locked_target_root");
         fs::create_dir_all(&locked_root).expect("create locked_target_root");
         fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o000)).expect("chmod 000");
@@ -843,7 +844,8 @@ fn error_and_edge_cases_missing_file_empty_unreadable_and_cancellation() {
             None,
         )
         .expect("cli unreadable root human");
-        assert!(locked_root_human.contains("Directory could not be read due to permissions."));
+        assert!(locked_root_human.contains("Directory could not be read."));
+        assert!(!locked_root_human.contains("due to permissions"));
         assert!(!locked_root_human.contains("Directory is empty."));
         assert_neutral_output("unreadable root human output", &locked_root_human, root);
     }

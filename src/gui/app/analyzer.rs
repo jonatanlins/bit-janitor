@@ -1,4 +1,4 @@
-use super::workers::format_panic_payload;
+use super::workers::{format_panic_payload, spawn_worker};
 use crate::core::analyzer::{
     AnalysisTree, AnalyzeProgress, AnalyzerConfig, AnalyzerNode, FootprintCategory, LargeFileEntry,
     NodeId, NodeKind, SizeMetric, analyze_path,
@@ -257,21 +257,30 @@ pub(crate) fn reveal_command_spec(
     }
 }
 
-fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
-    let (program, args) = reveal_command_spec(path, HostPlatform::current())?;
-    let mut child = Command::new(program)
+pub(crate) fn run_reveal_command(program: &str, args: &[OsString]) -> Result<(), String> {
+    let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|err| format!("Failed to open file manager ({program}): {err}"))?;
-    let _ = std::thread::Builder::new()
-        .name("bit-janitor-reveal".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(())
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "File manager ({program}) exited unsuccessfully ({})",
+            output.status
+        ))
+    } else {
+        Err(format!(
+            "File manager ({program}) exited unsuccessfully ({}): {detail}",
+            output.status
+        ))
+    }
 }
 
 fn execute_analyze_job(
@@ -356,6 +365,9 @@ impl App {
             }
             Message::AnalyzerCopyPath(path) => self.handle_analyzer_copy_path(path),
             Message::AnalyzerRevealPath(path) => self.handle_analyzer_reveal_path(path),
+            Message::AnalyzerRevealFinished(path, result) => {
+                self.handle_analyzer_reveal_finished(path, result)
+            }
             Message::AnalyzerDismissNotice => {
                 self.analyzer.feedback_notice = None;
                 self.analyzer.last_error = None;
@@ -524,18 +536,41 @@ impl App {
     }
 
     fn handle_analyzer_reveal_path(&mut self, path: PathBuf) -> Task<Message> {
-        let display = shorten_home_path(&path, self.home_dir.as_deref());
-        match reveal_in_file_manager(&path) {
+        let (program, args) = match reveal_command_spec(&path, HostPlatform::current()) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.record_analyzer_reveal_error(err);
+                return Task::none();
+            }
+        };
+        spawn_worker(
+            "bit-janitor-reveal",
+            "File manager reveal",
+            move || run_reveal_command(program, &args),
+            Err,
+            move |res| Message::AnalyzerRevealFinished(path, res),
+        )
+    }
+
+    fn handle_analyzer_reveal_finished(
+        &mut self,
+        path: PathBuf,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        match result {
             Ok(()) => {
+                let display = shorten_home_path(&path, self.home_dir.as_deref());
                 self.analyzer.last_error = None;
                 self.analyzer.feedback_notice = Some(format!("Opened in file manager: {display}"));
             }
-            Err(err) => {
-                self.analyzer.feedback_notice = None;
-                self.analyzer.last_error = Some(err.clone());
-                self.push_log(LogCategory::Error, false, format!("[analyzer] {err}"));
-            }
+            Err(err) => self.record_analyzer_reveal_error(err),
         }
         Task::none()
+    }
+
+    fn record_analyzer_reveal_error(&mut self, err: String) {
+        self.analyzer.feedback_notice = None;
+        self.analyzer.last_error = Some(err.clone());
+        self.push_log(LogCategory::Error, false, format!("[analyzer] {err}"));
     }
 }
