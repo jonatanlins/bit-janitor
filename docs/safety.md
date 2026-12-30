@@ -7,7 +7,7 @@ BitJanitor is designed to clean aggressively where it is safe and fail loudly ev
 - **Never runs the GUI as `root`:** Launching the Iced interface under UID `0` exits with an error.
 - **Dry-run mode:** `bit-janitor clean --dry-run` inspects and reports planned actions without modifying disk state or escalating privileges.
 - **Official tool delegation:** Package databases, Nix stores, and snapshots are modified only through official tools (`nix*`, `dnf*`, `rpm-ostree`, `paccache`/`pacman`, `zypper`, `snapper`, `flatpak`, `brew`, `xcrun`, `tmutil`).
-
+- **Unprivileged unattended schedules:** Scheduled background cleans (`bit-janitor schedule`) run strictly as the invoking user—no root items are ever selected or executed, root-only opt-ins are rejected, and overlapping runs are blocked with an advisory file lock (`schedule.lock`).
 - **Per-module error isolation:** `Engine::scan_all` and `Engine::clean_all` isolate unexpected failures per module (while still propagating cancellation) and validate `$HOME`/`$USER` before resolving user paths.
 
 ## Hard Path Guards

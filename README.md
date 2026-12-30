@@ -65,6 +65,7 @@ BitJanitor helps you inspect and reclaim disk space safely across **NixOS**, **L
 - **Capability-aware modules** — Detects your OS, distro, and installed tools so only relevant cleaners appear by default. See the [module catalog](docs/modules.md).
 - **Dual mode & headless build** — Launches the GUI with no arguments, runs the CLI with subcommands, or compiles without GUI dependencies (`--no-default-features`).
 - **Delegate, don't hack** — Calls official tools (`nix-collect-garbage`, `paccache`, `dnf`, `zypper`, `snapper`, `flatpak`, `brew`, `tmutil`) instead of deleting protected store or package files directly.
+- **Unattended scheduled clean** — Configure recurring, non-root background cleans from the GUI or `bit-janitor schedule`, backed by native OS schedulers (`systemd` user timers with `crontab` fallback on Linux, `launchd` agents on macOS).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -86,7 +87,7 @@ Choose the option that matches your machine:
 
 - **Nix** (recommended on NixOS, `nix-darwin`, or Linux/macOS with flakes enabled)
 - **Prebuilt binaries** from [GitHub Releases](https://github.com/jonatanlins/bit-janitor/releases) (Linux `x86_64`/`aarch64`, macOS 13+)
-- **Rust 1.90+** if building from source (GUI builds; headless CLI requires 1.85+)
+- **Rust 1.90+** if building from source
 
 ### Installation
 
@@ -123,9 +124,12 @@ bit-janitor clean --dry-run --keep 3 --days 14
 
 # Clean specific modules non-interactively
 bit-janitor clean -m dev_caches -m trash --yes
+
+# Enable a weekly unattended safe clean on Sundays at 03:00
+bit-janitor schedule set --enabled true --frequency weekly --weekday sun --time 03:00
 ```
 
-See the [CLI reference](docs/cli.md) for JSON output, opt-in flags, and privilege escalation options.
+See the [CLI reference](docs/cli.md) for JSON output, opt-in flags, scheduled clean commands, and privilege escalation options.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -136,6 +140,7 @@ See the [CLI reference](docs/cli.md) for JSON output, opt-in flags, and privileg
 - **Hard path guards:** Blocks direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, package databases, macOS SIP paths, and `$HOME`.
 - **One prompt per run:** Groups root tasks into a single elevated batch (`run0` or setuid `pkexec` on Linux, `osascript` on macOS, `sudo` on CLI). One failing task never aborts unrelated modules.
 - **Dry-run preview:** `bit-janitor clean --dry-run` reports planned actions without modifying disk state or asking for privileges.
+- **Unprivileged scheduled runs:** Unattended background cleans never prompt for or execute root actions; root-only system tasks stay manual.
 
 Read the full details in [Safety & privilege escalation](docs/safety.md).
 
@@ -148,8 +153,8 @@ Read the full details in [Safety & privilege escalation](docs/safety.md).
 | :--- | :--- |
 | [Installation](docs/installation.md) | NixOS, `nix-darwin`, overlay, macOS, Linux, AUR, RPM, and source builds |
 | [Cleaner Modules](docs/modules.md) | All 16 modules, platform detection, and opt-in targets |
-| [CLI Reference](docs/cli.md) | Subcommands, flags, opt-ins, and `--elevator` backends |
-| [Safety](docs/safety.md) | Path guards, privilege escalation, and macOS APFS reporting |
+| [CLI Reference](docs/cli.md) | Subcommands, flags, opt-ins, scheduled clean, and `--elevator` backends |
+| [Safety](docs/safety.md) | Path guards, privilege escalation, unattended schedules, and macOS APFS reporting |
 | [Architecture](docs/architecture.md) | Module boundaries, packaging layout, and [ADRs](docs/adr/README.md) |
 | [Contributing](CONTRIBUTING.md) | Dev shell, verification checks, PR workflow, and releases |
 
@@ -162,7 +167,7 @@ Read the full details in [Safety & privilege escalation](docs/safety.md).
 - [x] Native Iced desktop GUI and headless CLI (`--no-default-features`)
 - [x] Single-prompt resilient privilege escalation (`run0`, `pkexec`, `osascript`, `sudo`)
 - [ ] Disk Space & Large File Analyzer (read-only breakdown)
-- [ ] Scheduled Clean (`systemd` user timers on Linux, `launchd` agents on macOS)
+- [x] Scheduled Clean (`systemd` user timers with `crontab` fallback on Linux, `launchd` agents on macOS; GUI and `bit-janitor schedule` CLI)
 
 See the [open issues](https://github.com/jonatanlins/bit-janitor/issues) for proposed features and known issues.
 
