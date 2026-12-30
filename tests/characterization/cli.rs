@@ -31,6 +31,7 @@ fn make_cli_runtime(
             used_bytes: 60 * 1024 * 1024 * 1024,
         }),
         scan_ctx,
+        schedule_runtime: None,
     }
 }
 
@@ -416,4 +417,159 @@ fn cli_clean_confirmation_dry_run_yes_json_and_error_exit_contract() {
             .is_empty()
     );
     let _ = std::mem::size_of::<CleanArgs>();
+}
+
+#[test]
+fn cli_schedule_json_and_human_lifecycle_contract() {
+    use bit_janitor::core::command::CommandOutput;
+    use bit_janitor::core::schedule::ScheduleRuntime;
+    use bit_janitor::core::schedule::backend::systemd::SYSTEMD_TIMER_NAME;
+    use chrono::TimeZone;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().to_path_buf();
+    let cache_file = home.join(".cache/nix/eval.sqlite");
+    write_file(&cache_file, &[b's'; 2048]);
+
+    let runner = Arc::new(
+        MockCommandRunner::new()
+            .on_command(
+                "systemctl",
+                &["--user", "show-environment"],
+                Ok(CommandOutput::ok("PATH=/usr/bin")),
+            )
+            .on_command(
+                "systemctl",
+                &["--user", "daemon-reload"],
+                Ok(CommandOutput::ok("")),
+            )
+            .on_command(
+                "systemctl",
+                &["--user", "enable", "--now", SYSTEMD_TIMER_NAME],
+                Ok(CommandOutput::ok("")),
+            )
+            .on_command(
+                "systemctl",
+                &["--user", "is-enabled", SYSTEMD_TIMER_NAME],
+                Ok(CommandOutput::ok("enabled\n")),
+            )
+            .on_command(
+                "systemctl",
+                &["--user", "disable", "--now", SYSTEMD_TIMER_NAME],
+                Ok(CommandOutput::ok("")),
+            ),
+    );
+    let now = chrono::Local
+        .with_ymd_and_hms(2026, 12, 29, 3, 0, 0)
+        .single()
+        .expect("valid local datetime");
+
+    let invoke = |args: &[&str]| -> serde_json::Value {
+        let parsed = Cli::try_parse_from(args).expect("parse schedule cli");
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::new();
+        let home_clone = home.clone();
+        let runner_clone = runner.clone();
+        cli::run_with(
+            parsed.command.unwrap(),
+            move |_elev, non_interactive, policy| {
+                assert!(
+                    non_interactive,
+                    "schedule commands must always build a non-interactive runner"
+                );
+                let caps = HostCapabilities::linux(LinuxDistro::Other);
+                let mut rt = make_cli_runtime(&home_clone, runner_clone, caps.clone(), policy);
+                rt.schedule_runtime = Some(
+                    ScheduleRuntime::for_test(
+                        caps,
+                        rt.scan_ctx.paths.clone(),
+                        std::path::PathBuf::from("/usr/bin/bit-janitor"),
+                    )?
+                    .with_systemd_runtime(true)
+                    .with_now(now),
+                );
+                Ok(rt)
+            },
+            &mut stdin,
+            &mut stdout,
+        )
+        .expect("schedule command succeeds");
+        serde_json::from_slice(&stdout).expect("valid schedule JSON")
+    };
+
+    // 1. status --json (initial disabled contract)
+    let status = invoke(&["bit-janitor", "schedule", "status", "--json"]);
+    for key in [
+        "config",
+        "backend",
+        "next_run_at",
+        "history",
+        "eligible_modules",
+    ] {
+        assert!(
+            status.get(key).is_some(),
+            "missing schedule status key `{key}`"
+        );
+    }
+    assert_eq!(status["config"]["enabled"], false);
+    assert_eq!(status["backend"]["backend"], "systemd_user");
+    assert!(status["next_run_at"].is_null());
+
+    // 2. set --enabled true ... --json
+    let set_out = invoke(&[
+        "bit-janitor",
+        "schedule",
+        "set",
+        "--enabled",
+        "true",
+        "--frequency",
+        "weekly",
+        "--weekday",
+        "sun",
+        "--time",
+        "03:30",
+        "--profile",
+        "safe",
+        "--keep",
+        "4",
+        "--days",
+        "14",
+        "--exclude-module",
+        "trash",
+        "--json",
+    ]);
+    assert_eq!(set_out["config"]["enabled"], true);
+    assert_eq!(set_out["config"]["frequency"], "weekly");
+    assert_eq!(set_out["config"]["weekday"], "sun");
+    assert_eq!(set_out["config"]["profile"], "safe");
+    assert_eq!(set_out["config"]["retention"]["keep_generations"], 4);
+    assert_eq!(set_out["config"]["retention"]["older_than_days"], 14);
+    assert_eq!(set_out["backend"]["installed"], true);
+    assert_eq!(set_out["backend"]["active"], true);
+    assert!(set_out["next_run_at"].is_string());
+
+    // 3. run --json (manual execution cleans Safe fixture & persists history)
+    let run_out = invoke(&["bit-janitor", "schedule", "run", "--json"]);
+    assert_eq!(run_out["status"], "executed");
+    assert_eq!(run_out["dry_run"], false);
+    assert_eq!(run_out["entry"]["trigger"], "manual");
+    assert_eq!(run_out["entry"]["outcome"], "success");
+    assert!(run_out["entry"]["total_bytes_reclaimed"].as_u64().unwrap() >= 2048);
+    assert!(!cache_file.exists());
+
+    // 4. history --json
+    let hist_out = invoke(&["bit-janitor", "schedule", "history", "--json"]);
+    assert_eq!(hist_out["total_entries"], 1);
+    assert_eq!(hist_out["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(hist_out["entries"][0]["outcome"], "success");
+
+    // 5. disable --json
+    let disable_out = invoke(&["bit-janitor", "schedule", "disable", "--json"]);
+    assert_eq!(disable_out["config"]["enabled"], false);
+    assert_eq!(disable_out["backend"]["installed"], false);
+    assert!(disable_out["next_run_at"].is_null());
+
+    // 6. run --scheduled --json after disable skips cleanly
+    let skipped = invoke(&["bit-janitor", "schedule", "run", "--scheduled", "--json"]);
+    assert_eq!(skipped["status"], "skipped_not_enabled");
 }

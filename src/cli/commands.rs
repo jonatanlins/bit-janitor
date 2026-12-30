@@ -5,6 +5,7 @@ use crate::core::command::SystemCommandRunner;
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_bytes;
 use crate::core::platform::HostCapabilities;
+use crate::core::schedule::ScheduleRuntime;
 use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, primary_disk_usage};
 use crate::core::types::{
@@ -17,6 +18,26 @@ use std::sync::Arc;
 pub struct CliRuntime {
     pub disk_usage: Option<DiskUsage>,
     pub scan_ctx: ScanContext,
+    /// Optional [`ScheduleRuntime`] override for deterministic hermetic tests.
+    pub schedule_runtime: Option<ScheduleRuntime>,
+}
+
+impl CliRuntime {
+    /// Attaches an explicit [`ScheduleRuntime`] override (useful for hermetic tests).
+    pub fn with_schedule_runtime(mut self, runtime: ScheduleRuntime) -> Self {
+        self.schedule_runtime = Some(runtime);
+        self
+    }
+
+    pub(super) fn resolve_schedule_runtime(&self) -> Result<ScheduleRuntime> {
+        match &self.schedule_runtime {
+            Some(runtime) => Ok(runtime.clone()),
+            None => ScheduleRuntime::from_host_paths(
+                self.scan_ctx.capabilities.clone(),
+                self.scan_ctx.paths.clone(),
+            ),
+        }
+    }
 }
 
 struct InteractivePreview<'a> {
@@ -238,6 +259,7 @@ where
         Commands::Modules(args) => run_modules(args, build_runtime, stdout),
         Commands::Scan(args) => run_scan(args, build_runtime, stdout),
         Commands::Clean(args) => run_clean(args, build_runtime, stdin, stdout),
+        Commands::Schedule(args) => super::schedule::run_schedule(args, build_runtime, stdout),
     }
 }
 
@@ -248,8 +270,11 @@ pub fn run(command: Commands) -> Result<()> {
     let needs_disk_usage = matches!(command, Commands::Scan(_));
     run_with(
         command,
-        |elevator, json, policy| {
-            let runner = Arc::new(SystemCommandRunner::with_escalator(elevator.into(), json));
+        |elevator, non_interactive, policy| {
+            let runner = Arc::new(SystemCommandRunner::with_escalator(
+                elevator.into(),
+                non_interactive,
+            ));
             let mut scan_ctx = ScanContext::from_host(runner)?;
             scan_ctx.policy = policy;
             Ok(CliRuntime {
@@ -257,6 +282,7 @@ pub fn run(command: Commands) -> Result<()> {
                     .then(|| primary_disk_usage().ok())
                     .flatten(),
                 scan_ctx,
+                schedule_runtime: None,
             })
         },
         &mut stdin,
