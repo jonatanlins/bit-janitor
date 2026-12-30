@@ -52,6 +52,6 @@ See [safety.md](./safety.md) for the user-facing summary.
 
 - **Nix Flake (`flake.nix`, `nix/`):** Reads `version` and `edition` directly from `Cargo.toml`. Provides `packages.{default,cli}`, `apps`, `overlays.default`, `nixosModules.default`, `darwinModules.default`, `devShells.default`, and `checks.{fmt,clippy,flake-outputs,default,cli}`.
   - `supportedSystems` covers `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` on `nixos-unstable` (`x86_64-darwin` via overlay or `nixpkgs-26.05-darwin`).
-- **Releases & Distro Packaging:** `packaging/macos/` (`Info.plist`, `make-icns.sh`, `package-app.sh`), `packaging/homebrew/`, `packaging/aur/`, `packaging/rpm/bit-janitor.spec`, and `.github/workflows/release.yml` (scoped permissions, env-bound inputs, `overwrite_assets` dispatch guard).
+- **Releases & Distro Packaging:** `packaging/macos/` (`Info.plist`, `make-icns.sh`, `package-app.sh`), `packaging/homebrew/`, `packaging/aur/`, `packaging/rpm/bit-janitor.spec`, and `.github/workflows/release.yml` (scoped permissions, env-bound inputs, draft-first immutable-safe publishing via `release-please` → commit-SHA build → asset upload → atomic publish, and `overwrite_assets` dispatch guard).
 - **Shared CI Action:** `.github/actions/install-linux-gui-deps/` installs Linux GUI build dependencies for both `ci.yml` and `release.yml`. `ci.yml` enforces MSRV (`1.90`).
 - **No Flatpak:** Intentionally avoided due to direct host path, socket, and privilege escalation requirements incompatible with sandboxing.

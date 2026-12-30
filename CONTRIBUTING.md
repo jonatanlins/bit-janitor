@@ -46,5 +46,5 @@ nix develop --command cargo clippy --lib --bins --all-features -- \
    - Because `main` uses squash merge, the PR title drives `release-please`.
 3. **Automated releases:**
    - Merging PRs to `main` triggers `.github/workflows/release.yml`, which opens or updates the `release-please` Release PR (`chore(main): release X.Y.Z`) updating `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and `packaging/*`.
-   - Merging that Release PR creates the Git tag, GitHub Release, and binary artifacts.
+   - Merging that Release PR creates a draft GitHub Release, builds and uploads the binary artifacts from the release commit SHA, and then atomically publishes the release and Git tag (compatible with GitHub Immutable Releases).
    - Never bump versions or edit `CHANGELOG.md` manually.
