@@ -10,5 +10,5 @@ pub use models::{
 };
 pub use policy::{
     ItemSelection, ModuleCategory, OptInKind, RetentionMode, RetentionPolicy, RetentionUnit,
-    RiskLevel, ScanPolicy,
+    RiskLevel, ScanPolicy, UnattendedSupport,
 };

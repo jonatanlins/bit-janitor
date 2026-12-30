@@ -6,6 +6,7 @@ pub mod modules;
 pub mod platform;
 pub mod privilege;
 pub mod safety;
+pub mod schedule;
 pub mod selection;
 pub mod session;
 pub mod sys;

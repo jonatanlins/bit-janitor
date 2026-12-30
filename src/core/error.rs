@@ -62,6 +62,14 @@ pub enum CleanerError {
     /// Failed to serialize structured CLI output.
     #[error("failed to serialize output: {0}")]
     SerializationError(String),
+
+    /// No supported OS scheduler backend is available on this host.
+    #[error("no supported OS scheduler backend is available: {0}")]
+    SchedulerUnavailable(String),
+
+    /// Another scheduled clean process already holds the run lock.
+    #[error("scheduled clean lock unavailable: {0}")]
+    ScheduleLocked(String),
 }
 
 impl CleanerError {

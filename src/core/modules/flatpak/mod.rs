@@ -8,7 +8,7 @@ use crate::core::platform::HostCapabilities;
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
-    ScanReport,
+    ScanReport, UnattendedSupport,
 };
 use parse::FlatpakScope;
 use std::collections::HashMap;
@@ -218,6 +218,14 @@ impl CleanerModule for FlatpakModule {
 
     fn requires_root(&self) -> bool {
         false
+    }
+
+    fn unattended_support(&self, _platform: HostPlatform) -> UnattendedSupport {
+        UnattendedSupport {
+            safe_items: true,
+            moderate_items: false,
+            has_root_only_items: true,
+        }
     }
 
     fn is_relevant(&self, caps: &HostCapabilities) -> bool {

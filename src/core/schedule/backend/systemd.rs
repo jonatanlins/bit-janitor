@@ -1,0 +1,288 @@
+use super::{read_optional_file, restore_or_remove, validate_scheduler_path};
+use crate::core::command::CommandRunner;
+use crate::core::error::{CleanerError, Result};
+use crate::core::schedule::model::{
+    BackendStatus, ScheduleConfig, ScheduleFrequency, SchedulerBackendKind,
+};
+use crate::core::schedule::store::{SchedulePaths, write_atomic};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Managed `systemd --user` service unit filename.
+pub const SYSTEMD_SERVICE_NAME: &str = "bit-janitor-scheduled-clean.service";
+
+/// Managed `systemd --user` timer unit filename.
+pub const SYSTEMD_TIMER_NAME: &str = "bit-janitor-scheduled-clean.timer";
+
+/// Escapes an executable path for embedding inside a double-quoted `ExecStart="..."` argument
+/// according to `systemd.syntax(7)` (including `%` specifier escaping).
+pub fn escape_systemd_exec_arg(raw: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(CleanerError::InvalidConfig(
+            "systemd ExecStart argument contains forbidden control characters".to_string(),
+        ));
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Renders the `systemd.time(7)` `OnCalendar=` expression for `config`.
+pub fn render_on_calendar(config: &ScheduleConfig) -> String {
+    let hh = config.time.hour;
+    let mm = config.time.minute;
+    match config.frequency {
+        ScheduleFrequency::Daily
+        | ScheduleFrequency::Every2Days
+        | ScheduleFrequency::Every3Days => format!("*-*-* {hh:02}:{mm:02}:00"),
+        ScheduleFrequency::Weekly => {
+            format!("{} *-*-* {hh:02}:{mm:02}:00", config.weekday.systemd_name())
+        }
+        ScheduleFrequency::Monthly => {
+            format!("*-*-{:02} {hh:02}:{mm:02}:00", config.day_of_month)
+        }
+    }
+}
+
+/// Renders `bit-janitor-scheduled-clean.service` unit contents.
+pub fn render_service_unit(executable: &Path) -> Result<String> {
+    let raw_exe = validate_scheduler_path(executable, "executable")?;
+    let escaped_exe = escape_systemd_exec_arg(&raw_exe)?;
+    Ok(format!(
+        "# Managed by BitJanitor — edits will be overwritten when schedule settings change.\n\
+         [Unit]\n\
+         Description=BitJanitor Scheduled Clean\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart=\"{escaped_exe}\" schedule run --scheduled\n\
+         Nice=10\n\
+         IOSchedulingClass=idle\n"
+    ))
+}
+
+/// Renders `bit-janitor-scheduled-clean.timer` unit contents.
+pub fn render_timer_unit(config: &ScheduleConfig) -> String {
+    let on_calendar = render_on_calendar(config);
+    format!(
+        "# Managed by BitJanitor — edits will be overwritten when schedule settings change.\n\
+         [Unit]\n\
+         Description=BitJanitor Scheduled Clean Timer\n\
+         \n\
+         [Timer]\n\
+         OnCalendar={on_calendar}\n\
+         Persistent=true\n\
+         RandomizedDelaySec=5m\n\
+         Unit={SYSTEMD_SERVICE_NAME}\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n"
+    )
+}
+
+/// Writes both systemd user units and enables/starts the timer.
+///
+/// Snapshots prior unit files before overwriting and rolls back on failed `systemctl` activation.
+/// When `reset_timer_state` is `true`, clears persistent timer stamp state before `enable --now`
+/// so a stale `Persistent=true` timestamp cannot fire an unintended catch-up run on re-enable or
+/// cadence change.
+pub fn apply(
+    paths: &SchedulePaths,
+    config: &ScheduleConfig,
+    executable: &Path,
+    reset_timer_state: bool,
+    runner: &dyn CommandRunner,
+) -> Result<()> {
+    let (service_path, timer_path) = unit_paths(paths)?;
+    let service_body = render_service_unit(executable)?;
+    let timer_body = render_timer_unit(config);
+
+    let prev_service = read_optional_file(&service_path)?;
+    let prev_timer = read_optional_file(&timer_path)?;
+    let had_previous_timer = prev_timer.is_some();
+
+    write_atomic(&service_path, service_body.as_bytes())?;
+    if let Err(err) = write_atomic(&timer_path, timer_body.as_bytes()) {
+        restore_or_remove(&service_path, prev_service.as_deref());
+        return Err(err);
+    }
+
+    let activate = (|| -> Result<()> {
+        if reset_timer_state && had_previous_timer {
+            let _ = runner.run_allow_nonzero("systemctl", &["--user", "stop", SYSTEMD_TIMER_NAME]);
+        }
+        runner.run("systemctl", &["--user", "daemon-reload"])?;
+        if reset_timer_state {
+            let _ = runner.run_allow_nonzero(
+                "systemctl",
+                &["--user", "clean", "--what=state", SYSTEMD_TIMER_NAME],
+            );
+        }
+        runner.run(
+            "systemctl",
+            &["--user", "enable", "--now", SYSTEMD_TIMER_NAME],
+        )?;
+        Ok(())
+    })();
+
+    if let Err(err) = activate {
+        restore_or_remove(&service_path, prev_service.as_deref());
+        restore_or_remove(&timer_path, prev_timer.as_deref());
+        let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Disables the systemd user timer, cleans persistent timer state, deletes managed unit files,
+/// and reloads systemd.
+pub fn disable(paths: &SchedulePaths, runner: &dyn CommandRunner) -> Result<()> {
+    let (service_path, timer_path) = unit_paths(paths)?;
+    let had_files = service_path.exists() || timer_path.exists();
+
+    let out = runner.run_allow_nonzero(
+        "systemctl",
+        &["--user", "disable", "--now", SYSTEMD_TIMER_NAME],
+    )?;
+    if !out.success() && !is_missing_unit_message(&out.combined()) {
+        return Err(CleanerError::CommandFailed {
+            program: "systemctl".to_string(),
+            args: vec![
+                "--user".to_string(),
+                "disable".to_string(),
+                "--now".to_string(),
+                SYSTEMD_TIMER_NAME.to_string(),
+            ],
+            status: Some(out.status_code),
+            stderr: out.combined().trim().to_string(),
+        });
+    }
+
+    // Clear Persistent=true stamp file before uninstalling the timer unit (per systemd.timer(5)).
+    let _ = runner.run_allow_nonzero(
+        "systemctl",
+        &["--user", "clean", "--what=state", SYSTEMD_TIMER_NAME],
+    );
+
+    remove_if_present(&timer_path)?;
+    remove_if_present(&service_path)?;
+    if had_files || out.success() {
+        runner.run("systemctl", &["--user", "daemon-reload"])?;
+    }
+    Ok(())
+}
+
+/// Inspects unit installation plus `systemctl --user is-enabled` and `is-active` status.
+pub fn inspect(paths: &SchedulePaths, runner: &dyn CommandRunner) -> BackendStatus {
+    let Ok((service_path, timer_path)) = unit_paths(paths) else {
+        return BackendStatus {
+            backend: SchedulerBackendKind::SystemdUser,
+            installed: false,
+            active: false,
+            detail: "systemd user unit directory unavailable".to_string(),
+        };
+    };
+
+    let installed = service_path.is_file() && timer_path.is_file();
+    if !installed {
+        return BackendStatus {
+            backend: SchedulerBackendKind::SystemdUser,
+            installed: false,
+            active: false,
+            detail: format!(
+                "Not installed ({})",
+                timer_path.parent().unwrap_or(&timer_path).display()
+            ),
+        };
+    }
+
+    let enabled = runner
+        .run_allow_nonzero("systemctl", &["--user", "is-enabled", SYSTEMD_TIMER_NAME])
+        .is_ok_and(|out| {
+            out.success() && matches!(out.stdout.trim(), "enabled" | "enabled-runtime")
+        });
+    let (is_active, inactive_state) = query_timer_active_state(runner);
+    let active = enabled && is_active;
+    let detail = format_inspect_detail(&timer_path, enabled, active, &inactive_state);
+
+    BackendStatus {
+        backend: SchedulerBackendKind::SystemdUser,
+        installed,
+        active,
+        detail,
+    }
+}
+
+fn query_timer_active_state(runner: &dyn CommandRunner) -> (bool, String) {
+    let Ok(out) =
+        runner.run_allow_nonzero("systemctl", &["--user", "is-active", SYSTEMD_TIMER_NAME])
+    else {
+        return (false, "inactive".to_string());
+    };
+    let trimmed = out.stdout.trim();
+    if out.success() && matches!(trimmed, "active" | "reloading" | "refreshing" | "") {
+        return (true, "active".to_string());
+    }
+    let state = if !trimmed.is_empty() {
+        trimmed
+    } else {
+        let stderr = out.stderr.trim();
+        if stderr.is_empty() {
+            "inactive"
+        } else {
+            stderr
+        }
+    };
+    (false, state.to_string())
+}
+
+fn format_inspect_detail(
+    timer_path: &Path,
+    enabled: bool,
+    active: bool,
+    inactive_state: &str,
+) -> String {
+    if active {
+        timer_path.display().to_string()
+    } else if enabled {
+        format!(
+            "enabled but timer is inactive ({inactive_state}; {})",
+            timer_path.display()
+        )
+    } else {
+        format!("installed but timer is disabled ({})", timer_path.display())
+    }
+}
+
+fn unit_paths(paths: &SchedulePaths) -> Result<(PathBuf, PathBuf)> {
+    let dir = paths.systemd_user_dir.as_deref().ok_or_else(|| {
+        CleanerError::InvalidConfig(
+            "systemd user unit directory is not configured for this platform".to_string(),
+        )
+    })?;
+    Ok((dir.join(SYSTEMD_SERVICE_NAME), dir.join(SYSTEMD_TIMER_NAME)))
+}
+
+fn is_missing_unit_message(combined: &str) -> bool {
+    let lower = combined.to_ascii_lowercase();
+    lower.contains("does not exist")
+        || lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("not loaded")
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CleanerError::io(path, err)),
+    }
+}

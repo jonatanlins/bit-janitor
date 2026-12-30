@@ -352,6 +352,7 @@ fn validates_usernames_and_preserves_real_system_paths_in_fallback_defaults() {
     assert_eq!(HostPaths::resolve_safe_username(Some("alice/bob")), None);
 
     let fallback = HostPaths::system_defaults(HostPlatform::Linux);
+    assert_eq!(fallback.xdg_config_home, None);
     assert_eq!(fallback.nix_store_dir, PathBuf::from("/nix/store"));
     assert_eq!(
         fallback.system_profiles_dir,
@@ -364,5 +365,19 @@ fn validates_usernames_and_preserves_real_system_paths_in_fallback_defaults() {
     assert_eq!(
         fallback.ostree_booted_path,
         PathBuf::from("/run/ostree-booted")
+    );
+
+    let home_paths = HostPaths::for_home(HostPlatform::Linux, PathBuf::from("/home/alice"));
+    assert_eq!(
+        home_paths.xdg_config_home,
+        Some(PathBuf::from("/home/alice/.config"))
+    );
+    assert_eq!(
+        HostPaths::resolve_xdg_dir(
+            Some(OsStr::new("/custom/config")),
+            Path::new("/home/alice"),
+            ".config"
+        ),
+        PathBuf::from("/custom/config")
     );
 }

@@ -97,7 +97,7 @@ impl Default for RetentionPolicy {
 }
 
 /// Typed opt-in category attached directly to non-default [`ScanItem`]s by their owning module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptInKind {
     ContainerVolumes,
@@ -107,6 +107,55 @@ pub enum OptInKind {
     XcodeArchives,
     ApfsSnapshots,
     OstreeRollback,
+}
+
+impl OptInKind {
+    /// Returns `true` if this opt-in cleans unprivileged items (eligible for unattended schedules).
+    pub const fn is_unprivileged(self) -> bool {
+        matches!(
+            self,
+            Self::ContainerVolumes | Self::NixStoreOptimise | Self::XcodeArchives
+        )
+    }
+
+    /// Stable CLI/config identifier for diagnostics and flags.
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::ContainerVolumes => "container-volumes",
+            Self::NixStoreOptimise => "nix-optimise",
+            Self::DnfAutoremove => "dnf-autoremove",
+            Self::PacmanOrphans => "pacman-orphans",
+            Self::XcodeArchives => "xcode-archives",
+            Self::ApfsSnapshots => "apfs-snapshots",
+            Self::OstreeRollback => "ostree-rollback",
+        }
+    }
+}
+
+/// Describes which unprivileged items a [`super::CleanerModule`] can clean during unattended
+/// background scheduled runs (which never prompt for or execute root commands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UnattendedSupport {
+    /// Whether the module has unprivileged `RiskLevel::Safe` items eligible for the Safe profile.
+    pub safe_items: bool,
+    /// Whether the module has unprivileged `RiskLevel::Moderate` items eligible for the Complete profile.
+    pub moderate_items: bool,
+    /// Whether the module also produces root-only items that are skipped in unattended runs.
+    pub has_root_only_items: bool,
+}
+
+impl UnattendedSupport {
+    /// Module whose items all require root privileges (never eligible for unattended runs).
+    pub const ROOT_ONLY: Self = Self {
+        safe_items: false,
+        moderate_items: false,
+        has_root_only_items: true,
+    };
+
+    /// Returns `true` if the module has at least one unprivileged item eligible for unattended runs.
+    pub const fn any_unprivileged(self) -> bool {
+        self.safe_items || self.moderate_items
+    }
 }
 
 /// Tunable scan policy parameters separated from filesystem paths.

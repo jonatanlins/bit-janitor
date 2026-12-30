@@ -13,7 +13,7 @@ use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::sys::current_uid;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, OptInKind, RiskLevel, ScanContext,
-    ScanItem, ScanReport,
+    ScanItem, ScanReport, UnattendedSupport,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -168,6 +168,14 @@ impl CleanerModule for NixStoreModule {
 
     fn requires_root(&self) -> bool {
         false
+    }
+
+    fn unattended_support(&self, _platform: HostPlatform) -> UnattendedSupport {
+        UnattendedSupport {
+            safe_items: true,
+            moderate_items: true,
+            has_root_only_items: false,
+        }
     }
 
     fn is_relevant(&self, caps: &HostCapabilities) -> bool {

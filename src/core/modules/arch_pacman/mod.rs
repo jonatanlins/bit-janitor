@@ -10,7 +10,7 @@ use crate::core::safety::safe_remove_dir_contents_filtered;
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RiskLevel,
-    ScanContext, ScanItem, ScanReport,
+    ScanContext, ScanItem, ScanReport, UnattendedSupport,
 };
 use scan::{AUR_TARGETS, OrphanQueryOutcome};
 use std::path::Path;
@@ -184,6 +184,14 @@ impl CleanerModule for ArchPacmanModule {
 
     fn requires_root(&self) -> bool {
         true
+    }
+
+    fn unattended_support(&self, _platform: HostPlatform) -> UnattendedSupport {
+        UnattendedSupport {
+            safe_items: true,
+            moderate_items: false,
+            has_root_only_items: true,
+        }
     }
 
     fn is_relevant(&self, caps: &HostCapabilities) -> bool {

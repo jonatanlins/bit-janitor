@@ -1,0 +1,315 @@
+use super::model::{
+    MAX_HISTORY_ENTRIES, SCHEDULE_SCHEMA_VERSION, ScheduleConfig, ScheduleHistoryEntry,
+    ScheduleHistoryFile,
+};
+use crate::core::command::HostPlatform;
+use crate::core::error::{CleanerError, Result};
+use crate::core::platform::HostPaths;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MACOS_APP_BUNDLE_DIR: &str = "io.github.jonatanlins.bit-janitor";
+const MAX_TEMP_FILE_ATTEMPTS: usize = 16;
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolved platform-specific file and directory layout for the scheduler subsystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulePaths {
+    pub config_file: PathBuf,
+    pub history_file: PathBuf,
+    pub lock_file: PathBuf,
+    pub systemd_user_dir: Option<PathBuf>,
+    pub launch_agents_dir: Option<PathBuf>,
+    pub log_file: PathBuf,
+}
+
+impl SchedulePaths {
+    /// Resolves config, history, lock, log, and OS scheduler directories from `host_paths`.
+    ///
+    /// Fails loudly with [`CleanerError::InvalidConfig`] when required base directories cannot
+    /// be resolved.
+    pub fn resolve(platform: HostPlatform, host_paths: &HostPaths) -> Result<Self> {
+        match platform {
+            HostPlatform::Linux => Self::resolve_linux(host_paths),
+            HostPlatform::MacOs => Self::resolve_macos(host_paths),
+        }
+    }
+
+    fn resolve_linux(host_paths: &HostPaths) -> Result<Self> {
+        let config_home = host_paths
+            .xdg_config_home
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                CleanerError::InvalidConfig(
+                    "cannot resolve Linux schedule paths: XDG_CONFIG_HOME / HOME is unavailable"
+                        .to_string(),
+                )
+            })?;
+        let state_home = (!host_paths.xdg_state_home.as_os_str().is_empty())
+            .then_some(host_paths.xdg_state_home.as_path())
+            .ok_or_else(|| {
+                CleanerError::InvalidConfig(
+                    "cannot resolve Linux schedule paths: XDG_STATE_HOME / HOME is unavailable"
+                        .to_string(),
+                )
+            })?;
+
+        let app_config = config_home.join("bit-janitor");
+        let app_state = state_home.join("bit-janitor");
+        Ok(Self {
+            config_file: app_config.join("schedule.json"),
+            history_file: app_state.join("schedule-history.json"),
+            lock_file: app_state.join("schedule.lock"),
+            systemd_user_dir: Some(config_home.join("systemd/user")),
+            launch_agents_dir: None,
+            log_file: app_state.join("scheduled-clean.log"),
+        })
+    }
+
+    fn resolve_macos(host_paths: &HostPaths) -> Result<Self> {
+        if host_paths.home_dir.as_os_str().is_empty() {
+            return Err(CleanerError::InvalidConfig(
+                "cannot resolve macOS schedule paths: HOME is unavailable".to_string(),
+            ));
+        }
+
+        let app_support = host_paths
+            .home_dir
+            .join("Library/Application Support")
+            .join(MACOS_APP_BUNDLE_DIR);
+        let log_dir = host_paths
+            .home_dir
+            .join("Library/Logs")
+            .join(MACOS_APP_BUNDLE_DIR);
+        Ok(Self {
+            config_file: app_support.join("schedule.json"),
+            history_file: app_support.join("schedule-history.json"),
+            lock_file: app_support.join("schedule.lock"),
+            systemd_user_dir: None,
+            launch_agents_dir: Some(host_paths.home_dir.join("Library/LaunchAgents")),
+            log_file: log_dir.join("scheduled-clean.log"),
+        })
+    }
+}
+
+/// Atomically writes `contents` to `path` via a unique sibling temp file + `rename`.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    write_atomic_with_seq(path, contents, &TEMP_FILE_SEQ)
+}
+
+pub(crate) fn write_atomic_with_seq(
+    path: &Path,
+    contents: &[u8],
+    seq_counter: &AtomicU64,
+) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        CleanerError::InvalidConfig(format!(
+            "cannot atomically write path without parent directory: {}",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
+
+    let (tmp_path, mut file) =
+        create_unique_temp_file(parent, ".bit-janitor-atomic", None, seq_counter)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CleanerError::io(&tmp_path, err));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CleanerError::io(path, err));
+    }
+    Ok(())
+}
+
+/// Writes a mode-`0600` temporary file inside `dir` and returns its path.
+///
+/// Callers are responsible for removing the returned file once consumed.
+pub(crate) fn write_private_temp_file(
+    dir: &Path,
+    prefix: &str,
+    contents: &[u8],
+) -> Result<PathBuf> {
+    fs::create_dir_all(dir).map_err(|e| CleanerError::io(dir, e))?;
+    let (tmp_path, mut file) = create_unique_temp_file(dir, prefix, Some(0o600), &TEMP_FILE_SEQ)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CleanerError::io(&tmp_path, err));
+    }
+    Ok(tmp_path)
+}
+
+fn create_unique_temp_file(
+    dir: &Path,
+    prefix: &str,
+    mode: Option<u32>,
+    seq_counter: &AtomicU64,
+) -> Result<(PathBuf, File)> {
+    let mut last_path = PathBuf::new();
+    for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
+        let tmp_path = unique_temp_path(dir, prefix, seq_counter);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                last_path = tmp_path;
+            }
+            Err(err) => return Err(CleanerError::io(&tmp_path, err)),
+        }
+    }
+    Err(CleanerError::io(
+        last_path,
+        std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file after retries",
+        ),
+    ))
+}
+
+fn unique_temp_path(dir: &Path, prefix: &str, seq_counter: &AtomicU64) -> PathBuf {
+    let pid = std::process::id();
+    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{prefix}.{pid}.{seq}.tmp"))
+}
+
+/// Loads and validates [`ScheduleConfig`] from `path`.
+///
+/// Returns `Ok(None)` when the file does not exist. Fails loudly on I/O errors, corrupt JSON,
+/// unsupported `schema_version`, or invalid configuration fields.
+pub fn load_config(path: &Path) -> Result<Option<ScheduleConfig>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CleanerError::io(path, err)),
+    };
+
+    let mut config: ScheduleConfig = serde_json::from_str(&raw).map_err(|err| {
+        CleanerError::ParseError(format!(
+            "corrupt schedule config at {}: {err}",
+            path.display()
+        ))
+    })?;
+    config.normalize();
+    config.validate()?;
+    Ok(Some(config))
+}
+
+/// Validates and atomically writes `config` to `path` as pretty-printed JSON.
+pub fn save_config(path: &Path, config: &ScheduleConfig) -> Result<()> {
+    config.validate()?;
+    let mut json = serde_json::to_string_pretty(config)
+        .map_err(|err| CleanerError::SerializationError(format!("schedule config: {err}")))?;
+    json.push('\n');
+    write_atomic(path, json.as_bytes())
+}
+
+/// Loads scheduled clean history entries (newest first) from `path`.
+///
+/// Returns `Ok(Vec::new())` when the file does not exist. Fails loudly on I/O errors,
+/// corrupt JSON, or unsupported `schema_version`.
+pub fn load_history(path: &Path) -> Result<Vec<ScheduleHistoryEntry>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(CleanerError::io(path, err)),
+    };
+
+    let file: ScheduleHistoryFile = serde_json::from_str(&raw).map_err(|err| {
+        CleanerError::ParseError(format!(
+            "corrupt schedule history at {}: {err}",
+            path.display()
+        ))
+    })?;
+    if file.schema_version != SCHEDULE_SCHEMA_VERSION {
+        return Err(CleanerError::InvalidConfig(format!(
+            "unsupported schedule history schema_version `{}` at {} (expected `{SCHEDULE_SCHEMA_VERSION}`)",
+            file.schema_version,
+            path.display()
+        )));
+    }
+    Ok(file.entries)
+}
+
+/// Prepends `entry` to the persisted history at `path`, capping to [`MAX_HISTORY_ENTRIES`].
+pub fn append_history_entry(
+    path: &Path,
+    entry: ScheduleHistoryEntry,
+) -> Result<Vec<ScheduleHistoryEntry>> {
+    let mut entries = load_history(path)?;
+    entries.insert(0, entry);
+    entries.truncate(MAX_HISTORY_ENTRIES);
+    write_history_file(path, &entries)?;
+    Ok(entries)
+}
+
+/// Clears all persisted scheduled clean history entries at `path`.
+pub fn clear_history(path: &Path) -> Result<()> {
+    write_history_file(path, &[])
+}
+
+fn write_history_file(path: &Path, entries: &[ScheduleHistoryEntry]) -> Result<()> {
+    let payload = ScheduleHistoryFile {
+        schema_version: SCHEDULE_SCHEMA_VERSION,
+        entries: entries.to_vec(),
+    };
+    let mut json = serde_json::to_string_pretty(&payload)
+        .map_err(|err| CleanerError::SerializationError(format!("schedule history: {err}")))?;
+    json.push('\n');
+    write_atomic(path, json.as_bytes())
+}
+
+/// RAII guard holding an exclusive non-blocking advisory lock on `schedule.lock`.
+#[derive(Debug)]
+pub struct ScheduleRunLock {
+    _file: File,
+}
+
+/// Acquires a non-blocking exclusive advisory lock at `lock_path` using safe [`File::try_lock`].
+///
+/// Returns [`CleanerError::ScheduleLocked`] immediately if another scheduled clean process holds
+/// the lock.
+pub fn acquire_run_lock(lock_path: &Path) -> Result<ScheduleRunLock> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| CleanerError::io(lock_path, e))?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(ScheduleRunLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(CleanerError::ScheduleLocked(
+            "Another scheduled clean is already running".to_string(),
+        )),
+        Err(TryLockError::Error(err)) => Err(CleanerError::io(lock_path, err)),
+    }
+}
