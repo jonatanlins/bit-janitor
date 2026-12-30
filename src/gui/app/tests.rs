@@ -426,13 +426,18 @@ fn analyzer_view_cache_updates_on_load_drilldown_metric_switch_and_filters_zero_
         .id;
     let _ = app.update(Message::AnalyzerSelectNode(small_dir_id));
     assert_eq!(app.analyzer.cached_sorted_children.len(), 2);
+    let canonical_local_file = fs::canonicalize(&local_file).expect("canonicalize local_file");
+    let canonical_zero_file = fs::canonicalize(&zero_file).expect("canonicalize zero_file");
     assert_eq!(app.analyzer.cached_largest_files.len(), 1);
-    assert_eq!(app.analyzer.cached_largest_files[0].path, local_file);
+    assert_eq!(
+        app.analyzer.cached_largest_files[0].path,
+        canonical_local_file
+    );
     assert!(
         app.analyzer
             .cached_largest_files
             .iter()
-            .all(|f| f.path != zero_file)
+            .all(|f| f.path != canonical_zero_file)
     );
 
     // Metric switch recomputes caches cleanly without re-scanning
