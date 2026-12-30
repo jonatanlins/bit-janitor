@@ -1,16 +1,20 @@
-use super::args::{CleanArgs, Commands, ElevatorArg, ModulesArgs, ScanArgs};
+use super::args::{AnalyzeArgs, CleanArgs, Commands, ElevatorArg, ModulesArgs, ScanArgs};
 use super::output;
 use crate::core::Engine;
+use crate::core::analyzer::{AnalysisReport, AnalyzerConfig, SizeMetric};
+use crate::core::cancel::CancelToken;
 use crate::core::command::SystemCommandRunner;
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::format_bytes;
-use crate::core::platform::HostCapabilities;
+use crate::core::platform::{HostCapabilities, HostPaths};
 use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, primary_disk_usage};
 use crate::core::types::{
     CleanContext, CleanReport, ItemSelection, ScanContext, ScanPolicy, ScanReport,
 };
+use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Runtime dependencies injected into [`run_with`] for testability.
@@ -222,6 +226,86 @@ where
     Ok(())
 }
 
+fn write_analyze_output<W: Write>(
+    stdout: &mut W,
+    report: &AnalysisReport,
+    opts: &output::AnalyzeRenderOptions,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let rendered = output::render_analyze_json(report, opts)
+            .map_err(|e| CleanerError::SerializationError(e.to_string()))?;
+        writeln!(stdout, "{rendered}").map_err(|e| CleanerError::io("stdout", e))?;
+    } else {
+        output::write_analyze_human(stdout, report, opts)
+            .map_err(|e| CleanerError::io("stdout", e))?;
+    }
+    Ok(())
+}
+
+fn execute_analyze<W: Write>(
+    args: &AnalyzeArgs,
+    target: PathBuf,
+    cancel: &CancelToken,
+    stdout: &mut W,
+) -> Result<()> {
+    let metric = if args.apparent_size {
+        SizeMetric::Apparent
+    } else {
+        SizeMetric::Allocated
+    };
+    let config = AnalyzerConfig::new(target)
+        .with_metric(metric)
+        .with_one_file_system(!args.cross_devices)
+        .with_include_hidden(!args.exclude_hidden);
+
+    let report = crate::core::analyzer::analyze_path_quiet(&config, cancel)?;
+    let render_opts = output::AnalyzeRenderOptions {
+        metric,
+        top: args.top,
+        depth: args.depth,
+        min_percent: args.min_percent,
+    };
+    write_analyze_output(stdout, &report, &render_opts, args.json)
+}
+
+fn run_analyze<W, F>(mut args: AnalyzeArgs, build_runtime: F, stdout: &mut W) -> Result<()>
+where
+    W: Write,
+    F: FnOnce(ElevatorArg, bool, ScanPolicy) -> Result<CliRuntime>,
+{
+    args.validate()?;
+    let runtime = build_runtime(ElevatorArg::Auto, args.json, ScanPolicy::default())?;
+    let target = args
+        .path
+        .take()
+        .unwrap_or_else(|| runtime.scan_ctx.paths.home_dir.clone());
+    execute_analyze(&args, target, &runtime.scan_ctx.cancel, stdout)
+}
+
+pub(super) fn resolve_analyze_target(
+    path: Option<PathBuf>,
+    home_env: Option<&OsStr>,
+) -> Result<PathBuf> {
+    if let Some(explicit) = path {
+        return Ok(explicit);
+    }
+    HostPaths::resolve_optional_abs_dir(home_env).ok_or_else(|| {
+        CleanerError::InvalidConfig(
+            "HOME environment variable is not set, is relative, or contains `..`".to_string(),
+        )
+    })
+}
+
+fn run_analyze_host<W: Write>(mut args: AnalyzeArgs, stdout: &mut W) -> Result<()> {
+    args.validate()?;
+    let target = match args.path.take() {
+        Some(explicit) => explicit,
+        None => resolve_analyze_target(None, std::env::var_os("HOME").as_deref())?,
+    };
+    execute_analyze(&args, target, &CancelToken::new(), stdout)
+}
+
 /// Executes a parsed CLI command using an injected runtime builder and I/O streams.
 pub fn run_with<R, W, F>(
     command: Commands,
@@ -238,13 +322,17 @@ where
         Commands::Modules(args) => run_modules(args, build_runtime, stdout),
         Commands::Scan(args) => run_scan(args, build_runtime, stdout),
         Commands::Clean(args) => run_clean(args, build_runtime, stdin, stdout),
+        Commands::Analyze(args) => run_analyze(args, build_runtime, stdout),
     }
 }
 
 /// Executes a parsed CLI command against the real host system.
 pub fn run(command: Commands) -> Result<()> {
-    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
+    if let Commands::Analyze(args) = command {
+        return run_analyze_host(args, &mut stdout);
+    }
+    let mut stdin = io::stdin().lock();
     let needs_disk_usage = matches!(command, Commands::Scan(_));
     run_with(
         command,

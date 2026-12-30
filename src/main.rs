@@ -36,7 +36,7 @@ fn main() {
                 let mut cmd = <Cli as clap::CommandFactory>::command();
                 let _ = cmd.print_help();
                 println!(
-                    "\nNote: GUI support is disabled in this headless CLI build (`bit-janitor-cli`). Pass a subcommand such as `scan` or `clean`."
+                    "\nNote: GUI support is disabled in this headless CLI build (`bit-janitor-cli`). Pass a subcommand such as `scan`, `clean`, or `analyze`."
                 );
             }
         }
