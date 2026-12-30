@@ -302,3 +302,229 @@ fn rejects_invalid_journal_size_and_skips_prompt_when_nothing_to_clean() {
     assert!(text.contains("Nothing to clean."));
     assert!(!text.contains("Proceed?"));
 }
+
+#[test]
+fn parses_analyze_defaults_all_flags_and_rejects_destructive_flags() {
+    let default_cmd = Cli::try_parse_from(["bit-janitor", "analyze"]).expect("parse default");
+    match default_cmd.command {
+        Some(Commands::Analyze(a)) => {
+            assert!(a.path.is_none());
+            assert_eq!(a.top, 15);
+            assert_eq!(a.depth, 1);
+            assert_eq!(a.min_percent, 0.0);
+            assert!(!a.apparent_size);
+            assert!(!a.cross_devices);
+            assert!(!a.exclude_hidden);
+            assert!(!a.json);
+        }
+        _ => panic!("expected Analyze"),
+    }
+
+    let custom_cmd = Cli::try_parse_from([
+        "bit-janitor",
+        "analyze",
+        "/tmp/sample-target",
+        "--top",
+        "5",
+        "--depth",
+        "3",
+        "--min-percent",
+        "2.5",
+        "--apparent-size",
+        "--cross-devices",
+        "--exclude-hidden",
+        "--json",
+    ])
+    .expect("parse custom analyze");
+    match custom_cmd.command {
+        Some(Commands::Analyze(a)) => {
+            assert_eq!(a.path, Some(std::path::PathBuf::from("/tmp/sample-target")));
+            assert_eq!(a.top, 5);
+            assert_eq!(a.depth, 3);
+            assert!((a.min_percent - 2.5).abs() < f64::EPSILON);
+            assert!(a.apparent_size);
+            assert!(a.cross_devices);
+            assert!(a.exclude_hidden);
+            assert!(a.json);
+        }
+        _ => panic!("expected Analyze"),
+    }
+
+    for forbidden_flag in ["--clean", "--delete", "--remove", "--yes", "--elevator"] {
+        assert!(
+            Cli::try_parse_from(["bit-janitor", "analyze", forbidden_flag]).is_err(),
+            "analyze subcommand must never accept destructive flag `{forbidden_flag}`"
+        );
+    }
+}
+
+#[test]
+fn analyze_validates_arguments_and_target_paths_loudly() {
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+
+    for (args, expected_fragment) in [
+        (vec!["bit-janitor", "analyze", "--top", "0"], "--top"),
+        (vec!["bit-janitor", "analyze", "--depth", "0"], "--depth"),
+        (vec!["bit-janitor", "analyze", "--depth", "17"], "--depth"),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=-0.1"],
+            "--min-percent",
+        ),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=100.1"],
+            "--min-percent",
+        ),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=NaN"],
+            "--min-percent",
+        ),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=inf"],
+            "--min-percent",
+        ),
+    ] {
+        let err = harness
+            .run(&args, b"")
+            .expect_err("invalid analyze args must fail loudly");
+        assert!(
+            matches!(err, CleanerError::InvalidConfig(ref msg) if msg.contains(expected_fragment)),
+            "unexpected error for {args:?}: {err}"
+        );
+    }
+
+    assert!(
+        Cli::try_parse_from(["bit-janitor", "analyze", ""]).is_err(),
+        "clap rejects empty path argument"
+    );
+    let empty_path_args = AnalyzeArgs {
+        path: Some(std::path::PathBuf::new()),
+        top: 15,
+        depth: 1,
+        min_percent: 0.0,
+        apparent_size: false,
+        cross_devices: false,
+        exclude_hidden: false,
+        json: false,
+    };
+    assert!(matches!(
+        empty_path_args.validate(),
+        Err(CleanerError::InvalidConfig(ref msg)) if msg.contains("target path")
+    ));
+
+    let missing = harness.dir.path().join("does-not-exist");
+    let missing_str = missing.to_string_lossy().into_owned();
+    let missing_err = harness
+        .run(&["bit-janitor", "analyze", &missing_str], b"")
+        .expect_err("missing target must fail");
+    assert!(matches!(missing_err, CleanerError::Io { .. }));
+
+    let plain_file = harness.write_cargo_fixture(512);
+    let plain_str = plain_file.to_string_lossy().into_owned();
+    let file_err = harness
+        .run(&["bit-janitor", "analyze", &plain_str], b"")
+        .expect_err("file target must fail");
+    assert!(matches!(file_err, CleanerError::InvalidConfig(_)));
+}
+
+#[test]
+fn run_with_analyze_defaults_to_home_respects_flags_and_is_strictly_read_only() {
+    let harness = CliTestHarness::new(Arc::new(crate::core::command::MockCommandRunner::new()));
+    let hidden_file = harness.write_cargo_fixture(4_096);
+    let dep_file = harness.dir.path().join("projects/node_modules/lib.bin");
+    std::fs::create_dir_all(dep_file.parent().unwrap()).unwrap();
+    std::fs::write(&dep_file, vec![b'd'; 12_000]).unwrap();
+    let doc_file = harness.dir.path().join("docs/readme.txt");
+    std::fs::create_dir_all(doc_file.parent().unwrap()).unwrap();
+    std::fs::write(&doc_file, vec![b'r'; 2_000]).unwrap();
+
+    // 1. Default target = home_dir, hidden included
+    let out_default = harness
+        .run(
+            &["bit-janitor", "analyze", "--apparent-size", "--json"],
+            b"",
+        )
+        .expect("analyze default home json");
+    let json_default: serde_json::Value = serde_json::from_str(&out_default).expect("valid json");
+    assert_eq!(json_default["read_only"], true);
+    assert_eq!(json_default["metric"], "apparent");
+    assert_eq!(json_default["one_file_system"], true);
+    assert_eq!(json_default["include_hidden"], true);
+    assert_eq!(json_default["summary"]["apparent_bytes"], 18_096);
+    assert_eq!(json_default["summary"]["file_count"], 3);
+
+    // 2. Explicit path + --exclude-hidden + --cross-devices + --depth 2 + --top 2
+    let target_str = harness.dir.path().to_string_lossy().into_owned();
+    let out_custom = harness
+        .run(
+            &[
+                "bit-janitor",
+                "analyze",
+                &target_str,
+                "--exclude-hidden",
+                "--cross-devices",
+                "--depth",
+                "2",
+                "--top",
+                "2",
+                "--apparent-size",
+                "--json",
+            ],
+            b"",
+        )
+        .expect("analyze custom flags json");
+    let json_custom: serde_json::Value = serde_json::from_str(&out_custom).expect("valid json");
+    assert_eq!(json_custom["include_hidden"], false);
+    assert_eq!(json_custom["one_file_system"], false);
+    assert_eq!(json_custom["summary"]["apparent_bytes"], 14_000);
+    assert_eq!(json_custom["summary"]["file_count"], 2);
+    let projects_children = json_custom["entries"][0]["children"]
+        .as_array()
+        .expect("nested children");
+    assert_eq!(projects_children[0]["name"], "node_modules");
+
+    // 3. Human output contains read-only notice and zero deletion-suggesting phrasing
+    let out_human = harness
+        .run(
+            &["bit-janitor", "analyze", &target_str, "--apparent-size"],
+            b"",
+        )
+        .expect("analyze human");
+    assert!(out_human.contains("BitJanitor — Disk Space Analyzer (Read-Only)"));
+    assert!(out_human.contains("Read-only report: BitJanitor made no changes to your files."));
+    assert!(out_human.contains("projects/"));
+    let lower = out_human.to_ascii_lowercase();
+    for forbidden in ["delete", "remove", "purge", "wipe", "trash", "safe to"] {
+        assert!(
+            !lower.contains(forbidden),
+            "forbidden wording `{forbidden}` in CLI analyze output"
+        );
+    }
+
+    // 4. Strict read-only invariant: every file untouched and zero shell commands executed
+    assert_eq!(std::fs::metadata(&hidden_file).unwrap().len(), 4_096);
+    assert_eq!(std::fs::metadata(&dep_file).unwrap().len(), 12_000);
+    assert_eq!(std::fs::metadata(&doc_file).unwrap().len(), 2_000);
+    assert!(harness.runner.recorded_commands().is_empty());
+}
+
+#[test]
+fn resolve_analyze_target_allows_explicit_path_without_home_and_validates_fallback() {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    let explicit = commands::resolve_analyze_target(Some(PathBuf::from("/var/log")), None)
+        .expect("explicit path must not require HOME");
+    assert_eq!(explicit, PathBuf::from("/var/log"));
+
+    let from_home =
+        commands::resolve_analyze_target(None, Some(OsStr::new("/home/tester"))).expect("HOME");
+    assert_eq!(from_home, PathBuf::from("/home/tester"));
+
+    let missing_home = commands::resolve_analyze_target(None, None)
+        .expect_err("omitted path without HOME must fail loudly");
+    assert!(matches!(missing_home, CleanerError::InvalidConfig(_)));
+
+    let relative_home = commands::resolve_analyze_target(None, Some(OsStr::new("relative/home")))
+        .expect_err("relative HOME must fail loudly");
+    assert!(matches!(relative_home, CleanerError::InvalidConfig(_)));
+}
