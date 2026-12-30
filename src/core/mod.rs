@@ -1,3 +1,4 @@
+pub mod analyzer;
 pub mod cancel;
 pub mod command;
 pub mod error;
