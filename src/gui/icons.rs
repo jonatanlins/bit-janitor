@@ -29,6 +29,10 @@ pub const EVENT_REPEAT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vie
 
 pub const NOTIFICATIONS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>"##;
 
+pub const PLAY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>"##;
+
+pub const REFRESH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>"##;
+
 // Module-specific icons (+ fallback)
 pub const LAYERS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L3 8l9 5 9-5-9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 16l9 5 9-5"/></svg>"##;
 
@@ -108,6 +112,8 @@ mod tests {
             ("CHECK_CIRCLE", CHECK_CIRCLE),
             ("EVENT_REPEAT", EVENT_REPEAT),
             ("NOTIFICATIONS", NOTIFICATIONS),
+            ("PLAY", PLAY),
+            ("REFRESH", REFRESH),
         ];
 
         for (name, bytes) in ui_icons {

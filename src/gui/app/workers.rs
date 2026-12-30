@@ -1,13 +1,18 @@
 use crate::core::Engine;
 use crate::core::cancel::CancelToken;
-use crate::core::command::SystemCommandRunner;
+use crate::core::command::{PrivilegeEscalator, SystemCommandRunner};
 use crate::core::error::CleanerError;
 use crate::core::platform::HostCapabilities;
+use crate::core::schedule::{
+    ScheduleConfig, ScheduleRuntime, ScheduleStatus, ScheduleTrigger, ScheduledRunResult,
+    clear_history, inspect_status, run_scheduled_clean, save_and_apply,
+};
 use crate::core::sys::{primary_disk_usage, primary_volume_info};
 use crate::core::types::{
     CleanContext, CleanReport, ItemSelection, RetentionPolicy, ScanContext, ScanReport,
 };
-use crate::gui::state::{App, Message, ScanOutcome, ScanTaskResult};
+use crate::gui::schedule_state::ScheduleBackendMode;
+use crate::gui::state::{App, Message, ScanOutcome, ScanTaskResult, ScheduleMessage};
 use iced::Task;
 use std::any::Any;
 use std::sync::Arc;
@@ -113,6 +118,41 @@ fn execute_clean_job(job: CleanJob) -> Result<Vec<CleanReport>, String> {
         .map_err(|e| e.to_string())
 }
 
+fn schedule_runner() -> Arc<SystemCommandRunner> {
+    Arc::new(SystemCommandRunner::with_escalator(
+        PrivilegeEscalator::Auto,
+        true,
+    ))
+}
+
+fn execute_load_schedule(capabilities: HostCapabilities) -> Result<ScheduleStatus, String> {
+    let runtime = ScheduleRuntime::from_host(capabilities).map_err(|e| e.to_string())?;
+    let runner = schedule_runner();
+    inspect_status(&runtime, runner.as_ref()).map_err(|e| e.to_string())
+}
+
+fn execute_save_schedule(
+    capabilities: HostCapabilities,
+    config: ScheduleConfig,
+) -> Result<ScheduleStatus, String> {
+    let runtime = ScheduleRuntime::from_host(capabilities).map_err(|e| e.to_string())?;
+    let runner = schedule_runner();
+    save_and_apply(&runtime, runner.as_ref(), config).map_err(|e| e.to_string())
+}
+
+fn execute_run_scheduled_clean(
+    capabilities: HostCapabilities,
+) -> Result<ScheduledRunResult, String> {
+    let runtime = ScheduleRuntime::from_host(capabilities).map_err(|e| e.to_string())?;
+    let runner = schedule_runner();
+    run_scheduled_clean(&runtime, runner, ScheduleTrigger::Manual, false).map_err(|e| e.to_string())
+}
+
+fn execute_clear_schedule_history(capabilities: HostCapabilities) -> Result<(), String> {
+    let runtime = ScheduleRuntime::from_host(capabilities).map_err(|e| e.to_string())?;
+    clear_history(&runtime).map_err(|e| e.to_string())
+}
+
 impl App {
     pub(super) fn spawn_scan_task(&mut self, cancel: CancelToken) -> Task<Message> {
         self.scan_id = self.scan_id.wrapping_add(1);
@@ -161,6 +201,66 @@ impl App {
             move || execute_clean_job(job),
             Err,
             Message::CleanFinished,
+        )
+    }
+
+    pub(super) fn spawn_load_schedule_task(&self) -> Task<Message> {
+        if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
+            return Task::none();
+        }
+        let capabilities = self.capabilities.clone();
+        spawn_worker(
+            "bit-janitor-schedule-load",
+            "Schedule load task",
+            move || execute_load_schedule(capabilities),
+            Err,
+            |res| Message::Schedule(ScheduleMessage::Loaded(res)),
+        )
+    }
+
+    pub(super) fn spawn_save_schedule_task(
+        &self,
+        config: ScheduleConfig,
+        revision: u64,
+    ) -> Task<Message> {
+        if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
+            return Task::none();
+        }
+        let capabilities = self.capabilities.clone();
+        spawn_worker(
+            "bit-janitor-schedule-save",
+            "Schedule save task",
+            move || execute_save_schedule(capabilities, config),
+            Err,
+            move |result| Message::Schedule(ScheduleMessage::Saved { revision, result }),
+        )
+    }
+
+    pub(super) fn spawn_run_scheduled_clean_task(&self) -> Task<Message> {
+        if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
+            return Task::none();
+        }
+        let capabilities = self.capabilities.clone();
+        spawn_worker(
+            "bit-janitor-schedule-run",
+            "Scheduled clean task",
+            move || execute_run_scheduled_clean(capabilities),
+            Err,
+            |res| Message::Schedule(ScheduleMessage::RunNowFinished(res)),
+        )
+    }
+
+    pub(super) fn spawn_clear_schedule_history_task(&self) -> Task<Message> {
+        if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
+            return Task::none();
+        }
+        let capabilities = self.capabilities.clone();
+        spawn_worker(
+            "bit-janitor-schedule-clear-history",
+            "Schedule history clear task",
+            move || execute_clear_schedule_history(capabilities),
+            Err,
+            |res| Message::Schedule(ScheduleMessage::HistoryCleared(res)),
         )
     }
 }

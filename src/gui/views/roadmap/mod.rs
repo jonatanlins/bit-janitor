@@ -1,8 +1,6 @@
 mod analyzer;
-mod scheduled;
 
 pub use analyzer::disk_analyzer_view;
-pub use scheduled::scheduled_clean_view;
 
 use super::components::{primary_pill, top_bar};
 use crate::gui::state::Message;

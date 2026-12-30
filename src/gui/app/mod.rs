@@ -1,3 +1,6 @@
+mod schedule;
+#[cfg(test)]
+mod schedule_tests;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -17,7 +20,7 @@ use std::sync::Arc;
 
 pub use crate::gui::state::{
     App, AppPhase, CleanSummary, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome,
-    ScanTaskResult,
+    ScanTaskResult, ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus, ScheduleUiState,
 };
 
 fn modal_overlay<'a>(
@@ -56,6 +59,7 @@ impl App {
         let home_dir = HostPaths::from_host(HostPlatform::current())
             .ok()
             .map(|p| p.home_dir);
+        let schedule = ScheduleUiState::for_capabilities(&capabilities);
         let mut state = Self {
             engine,
             capabilities,
@@ -79,13 +83,18 @@ impl App {
             status_message: "Scanning system...".to_string(),
             anim_phase: 0.0,
             last_frame: None,
+            schedule,
         };
         state.push_log(
             LogCategory::Scan,
             false,
             "BitJanitor ready. Starting initial smart scan...",
         );
-        (state, Task::done(Message::StartScan))
+        let load_schedule = state.spawn_load_schedule_task();
+        (
+            state,
+            Task::batch([Task::done(Message::StartScan), load_schedule]),
+        )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -105,7 +114,7 @@ impl App {
             NavPage::ModuleDetail(id) => views::detail::view(self, id),
             NavPage::ExecutionLogs => views::logs::view(self),
             NavPage::DiskAnalyzer => views::roadmap::disk_analyzer_view(),
-            NavPage::ScheduledClean => views::roadmap::scheduled_clean_view(),
+            NavPage::ScheduledClean => views::scheduled::view(self),
         };
 
         let base: Element<'_, Message> = container(

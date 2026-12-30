@@ -1,6 +1,6 @@
 use super::palette::*;
-use iced::widget::{button, checkbox, progress_bar};
-use iced::{Border, Color, Theme};
+use iced::widget::{button, checkbox, progress_bar, toggler};
+use iced::{Border, Color, Shadow, Theme, Vector};
 
 pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
@@ -222,5 +222,86 @@ pub fn checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Sty
             radius: 5.0.into(),
         },
         text_color: Some(ON_SURFACE),
+    }
+}
+
+pub fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let (bg, fg, border_color, border_width) = match status {
+        toggler::Status::Active { is_toggled: true } => {
+            (SECONDARY, ON_SURFACE, with_alpha(SECONDARY, 0.7), 1.0)
+        }
+        toggler::Status::Hovered { is_toggled: true } => (
+            with_alpha(SECONDARY, 0.88),
+            ON_SURFACE,
+            with_alpha(SECONDARY, 0.9),
+            1.0,
+        ),
+        toggler::Status::Disabled { is_toggled: true } => (
+            SECONDARY_CONTAINER,
+            ON_SURFACE_VARIANT,
+            OUTLINE_VARIANT,
+            1.0,
+        ),
+        toggler::Status::Active { is_toggled: false } => {
+            (SURFACE_CONTAINER_LOW, ON_SURFACE_VARIANT, OUTLINE, 1.0)
+        }
+        toggler::Status::Hovered { is_toggled: false } => {
+            (SURFACE_BRIGHT, ON_SURFACE, with_alpha(PRIMARY, 0.6), 1.0)
+        }
+        toggler::Status::Disabled { is_toggled: false } => {
+            (SURFACE_CONTAINER_LOW, OUTLINE, OUTLINE_VARIANT, 1.0)
+        }
+    };
+
+    toggler::Style {
+        background: bg.into(),
+        background_border_width: border_width,
+        background_border_color: border_color,
+        foreground: fg.into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: Some(ON_SURFACE),
+        border_radius: None,
+        padding_ratio: 0.14,
+    }
+}
+
+pub fn profile_card_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if selected {
+            SURFACE_VARIANT
+        } else if hovered {
+            SURFACE_BRIGHT
+        } else {
+            SURFACE_CONTAINER_LOW
+        };
+        let border_color = if selected {
+            PRIMARY
+        } else if hovered {
+            with_alpha(PRIMARY, 0.45)
+        } else {
+            OUTLINE_VARIANT
+        };
+        let shadow = if selected {
+            Shadow {
+                color: with_alpha(PRIMARY, 0.12),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 12.0,
+            }
+        } else {
+            Shadow::default()
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: ON_SURFACE,
+            border: Border {
+                color: border_color,
+                width: if selected { 1.5 } else { 1.0 },
+                radius: 10.0.into(),
+            },
+            shadow,
+            ..button::Style::default()
+        }
     }
 }

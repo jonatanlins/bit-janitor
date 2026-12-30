@@ -3,7 +3,9 @@ use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
 use crate::core::selection::CleanupSelection;
 use crate::core::types::{CleanReport, ItemSelection};
-use crate::gui::state::{App, AppPhase, CleanSummary, LogCategory, Message, ScanTaskResult};
+use crate::gui::state::{
+    App, AppPhase, CleanSummary, LogCategory, Message, NavPage, ScanTaskResult,
+};
 use iced::Task;
 use iced::event::Event;
 use iced::keyboard::{self, key};
@@ -31,13 +33,14 @@ impl App {
             Message::CloseRequested(_id) => self.handle_close_requested(),
             Message::AnimationTick(now) => self.handle_animation_tick(now),
             Message::Event(event) => self.handle_event(event),
+            Message::Schedule(msg) => self.handle_schedule_message(msg),
             other => self.handle_ui_state(other),
         }
     }
 
     fn handle_ui_state(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Navigate(page) => self.active_page = page,
+            Message::Navigate(page) => return self.handle_navigate(page),
             Message::CancelCleanModal => self.show_confirm_modal = false,
             Message::SetLogFilter(filter) => self.log_filter = filter,
             Message::ClearLogs => self.execution_logs.clear(),
@@ -49,6 +52,21 @@ impl App {
                 return iced::exit();
             }
             _ => {}
+        }
+        Task::none()
+    }
+
+    fn handle_navigate(&mut self, page: NavPage) -> Task<Message> {
+        let entering_scheduled =
+            page == NavPage::ScheduledClean && self.active_page != NavPage::ScheduledClean;
+        self.active_page = page;
+        if entering_scheduled
+            && !self.schedule.is_loading
+            && !self.schedule.save_in_flight
+            && !self.schedule.is_running_now
+        {
+            self.schedule.is_loading = true;
+            return self.spawn_load_schedule_task();
         }
         Task::none()
     }
@@ -190,7 +208,10 @@ impl App {
     }
 
     fn handle_open_clean_modal(&mut self) -> Task<Message> {
-        if !self.is_busy() && self.selection.summary().selected_item_count > 0 {
+        if !self.is_busy()
+            && !self.schedule.is_running_now
+            && self.selection.summary().selected_item_count > 0
+        {
             self.show_confirm_modal = true;
         }
         Task::none()
@@ -199,7 +220,7 @@ impl App {
     fn handle_confirm_clean(&mut self) -> Task<Message> {
         self.show_confirm_modal = false;
         let summary = self.selection.summary();
-        if self.is_busy() || summary.selected_item_count == 0 {
+        if self.is_busy() || self.schedule.is_running_now || summary.selected_item_count == 0 {
             return Task::none();
         }
         self.scan_id = self.scan_id.wrapping_add(1);
@@ -262,16 +283,17 @@ impl App {
     }
 
     fn handle_close_requested(&mut self) -> Task<Message> {
+        if self.phase == AppPhase::Cleaning || self.schedule.is_running_now {
+            self.show_close_during_clean_modal = true;
+            return Task::none();
+        }
         match self.phase {
             AppPhase::Idle => iced::exit(),
             AppPhase::Scanning => {
                 self.cancel_active_scan();
                 iced::exit()
             }
-            AppPhase::Cleaning => {
-                self.show_close_during_clean_modal = true;
-                Task::none()
-            }
+            AppPhase::Cleaning => Task::none(),
         }
     }
 
