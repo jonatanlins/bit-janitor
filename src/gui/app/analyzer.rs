@@ -145,6 +145,39 @@ fn collect_cached_largest_files(
 }
 
 impl AnalyzerState {
+    /// Advances and returns the monotonic feedback-generation token.
+    pub fn bump_feedback_generation(&mut self) -> u64 {
+        self.feedback_generation = self.feedback_generation.wrapping_add(1);
+        self.feedback_generation
+    }
+
+    /// Clears both `last_error` and `feedback_notice` and invalidates pending reveal feedback.
+    pub fn clear_feedback(&mut self) {
+        self.bump_feedback_generation();
+        self.last_error = None;
+        self.feedback_notice = None;
+    }
+
+    /// Clears `feedback_notice` and invalidates pending reveal feedback.
+    pub fn clear_feedback_notice(&mut self) {
+        self.bump_feedback_generation();
+        self.feedback_notice = None;
+    }
+
+    /// Replaces feedback with an informational notice and invalidates pending reveal feedback.
+    pub fn set_feedback_notice(&mut self, notice: impl Into<String>) {
+        self.bump_feedback_generation();
+        self.last_error = None;
+        self.feedback_notice = Some(notice.into());
+    }
+
+    /// Replaces feedback with an error message and invalidates pending reveal feedback.
+    pub fn set_feedback_error(&mut self, err: impl Into<String>) {
+        self.bump_feedback_generation();
+        self.feedback_notice = None;
+        self.last_error = Some(err.into());
+    }
+
     /// Returns the currently focused node in the cached analysis tree, falling back to root.
     pub fn focused_node(&self) -> Option<&AnalyzerNode> {
         let report = self.report.as_ref()?;
@@ -365,12 +398,11 @@ impl App {
             }
             Message::AnalyzerCopyPath(path) => self.handle_analyzer_copy_path(path),
             Message::AnalyzerRevealPath(path) => self.handle_analyzer_reveal_path(path),
-            Message::AnalyzerRevealFinished(path, result) => {
-                self.handle_analyzer_reveal_finished(path, result)
+            Message::AnalyzerRevealFinished(feedback_gen, path, result) => {
+                self.handle_analyzer_reveal_finished(feedback_gen, path, result)
             }
             Message::AnalyzerDismissNotice => {
-                self.analyzer.feedback_notice = None;
-                self.analyzer.last_error = None;
+                self.analyzer.clear_feedback();
                 Task::none()
             }
             _ => Task::none(),
@@ -379,8 +411,7 @@ impl App {
 
     fn handle_analyzer_target_changed(&mut self, input: String) -> Task<Message> {
         self.analyzer.target_input = input;
-        self.analyzer.last_error = None;
-        self.analyzer.feedback_notice = None;
+        self.analyzer.clear_feedback();
         Task::none()
     }
 
@@ -393,8 +424,7 @@ impl App {
         let target = match self.analyzer.resolve_target_path(self.home_dir.as_deref()) {
             Ok(path) => path,
             Err(err) => {
-                self.analyzer.last_error = Some(err);
-                self.analyzer.feedback_notice = None;
+                self.analyzer.set_feedback_error(err);
                 return Task::none();
             }
         };
@@ -404,8 +434,7 @@ impl App {
         let run_id = self.analyzer.run_id;
         self.analyzer.phase = AnalyzerPhase::Running;
         self.analyzer.progress = None;
-        self.analyzer.last_error = None;
-        self.analyzer.feedback_notice = None;
+        self.analyzer.clear_feedback();
         self.last_frame = None;
 
         let cancel = CancelToken::new();
@@ -427,7 +456,7 @@ impl App {
     fn handle_cancel_analyze(&mut self) -> Task<Message> {
         if self.analyzer.is_running() {
             self.cancel_active_analyze();
-            self.analyzer.feedback_notice = Some("Analysis cancelled.".to_string());
+            self.analyzer.set_feedback_notice("Analysis cancelled.");
             self.push_log(LogCategory::Scan, true, "[analyzer] Analysis cancelled.");
         }
         Task::none()
@@ -460,12 +489,12 @@ impl App {
         match result {
             AnalyzeTaskResult::Completed(report) => self.apply_completed_analysis(report),
             AnalyzeTaskResult::Cancelled => {
-                self.analyzer.feedback_notice = Some("Analysis cancelled.".to_string());
+                self.analyzer.set_feedback_notice("Analysis cancelled.");
                 self.push_log(LogCategory::Scan, true, "[analyzer] Analysis cancelled.");
             }
             AnalyzeTaskResult::Failed(err) => {
-                self.analyzer.last_error = Some(format!("Analysis failed: {err}"));
-                self.analyzer.feedback_notice = None;
+                self.analyzer
+                    .set_feedback_error(format!("Analysis failed: {err}"));
                 self.push_log(
                     LogCategory::Error,
                     false,
@@ -490,8 +519,7 @@ impl App {
         self.analyzer.target_input = report.root_path.to_string_lossy().into_owned();
         self.analyzer.current_node = report.tree.root_id();
         self.analyzer.visible_entries_limit = MAX_VISIBLE_ENTRIES;
-        self.analyzer.last_error = None;
-        self.analyzer.feedback_notice = None;
+        self.analyzer.clear_feedback();
         self.analyzer.report = Some(report);
         self.analyzer.refresh_view_cache();
     }
@@ -506,7 +534,7 @@ impl App {
         if valid_dir {
             self.analyzer.current_node = node_id;
             self.analyzer.visible_entries_limit = MAX_VISIBLE_ENTRIES;
-            self.analyzer.feedback_notice = None;
+            self.analyzer.clear_feedback_notice();
             self.analyzer.refresh_view_cache();
         }
         Task::none()
@@ -516,7 +544,7 @@ impl App {
         if let Some(parent_id) = self.analyzer.focused_node().and_then(|n| n.parent) {
             self.analyzer.current_node = parent_id;
             self.analyzer.visible_entries_limit = MAX_VISIBLE_ENTRIES;
-            self.analyzer.feedback_notice = None;
+            self.analyzer.clear_feedback_notice();
             self.analyzer.refresh_view_cache();
         }
         Task::none()
@@ -530,8 +558,8 @@ impl App {
 
     fn handle_analyzer_copy_path(&mut self, path: PathBuf) -> Task<Message> {
         let display = shorten_home_path(&path, self.home_dir.as_deref());
-        self.analyzer.last_error = None;
-        self.analyzer.feedback_notice = Some(format!("Path copied to clipboard: {display}"));
+        self.analyzer
+            .set_feedback_notice(format!("Path copied to clipboard: {display}"));
         iced::clipboard::write(path.to_string_lossy().into_owned())
     }
 
@@ -543,25 +571,30 @@ impl App {
                 return Task::none();
             }
         };
+        let reveal_gen = self.analyzer.bump_feedback_generation();
         spawn_worker(
             "bit-janitor-reveal",
             "File manager reveal",
             move || run_reveal_command(program, &args),
             Err,
-            move |res| Message::AnalyzerRevealFinished(path, res),
+            move |res| Message::AnalyzerRevealFinished(reveal_gen, path, res),
         )
     }
 
     fn handle_analyzer_reveal_finished(
         &mut self,
+        feedback_gen: u64,
         path: PathBuf,
         result: Result<(), String>,
     ) -> Task<Message> {
+        if feedback_gen != self.analyzer.feedback_generation {
+            return Task::none();
+        }
         match result {
             Ok(()) => {
                 let display = shorten_home_path(&path, self.home_dir.as_deref());
-                self.analyzer.last_error = None;
-                self.analyzer.feedback_notice = Some(format!("Opened in file manager: {display}"));
+                self.analyzer
+                    .set_feedback_notice(format!("Opened in file manager: {display}"));
             }
             Err(err) => self.record_analyzer_reveal_error(err),
         }
@@ -569,8 +602,7 @@ impl App {
     }
 
     fn record_analyzer_reveal_error(&mut self, err: String) {
-        self.analyzer.feedback_notice = None;
-        self.analyzer.last_error = Some(err.clone());
+        self.analyzer.set_feedback_error(err.clone());
         self.push_log(LogCategory::Error, false, format!("[analyzer] {err}"));
     }
 }

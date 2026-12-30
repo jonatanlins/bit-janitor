@@ -193,9 +193,17 @@ impl OverflowWalkState {
         self.stack.iter().any(|f| f.category_rollup.is_some())
     }
 
-    fn active_category_rollup_mut(&mut self) -> Option<&mut OverflowCategoryRollup> {
+    fn topmost_open_frame_index(&self) -> Option<usize> {
+        self.stack.iter().rposition(|frame| frame.stream.is_some())
+    }
+
+    fn active_category_rollup_up_to_mut(
+        &mut self,
+        max_frame_idx: usize,
+    ) -> Option<&mut OverflowCategoryRollup> {
         self.stack
             .iter_mut()
+            .take(max_frame_idx.saturating_add(1))
             .find_map(|f| f.category_rollup.as_mut())
     }
 }
@@ -226,6 +234,38 @@ pub(crate) fn analyze_directory_tree_with_open_limit(
 ) -> Result<(AnalysisReport, OverflowWalkMetrics)> {
     let mut noop = |_: &AnalyzeProgress| {};
     analyze_directory_tree_inner(config, cancel, &mut noop, max_open_dirs.max(1))
+}
+
+#[cfg(test)]
+pub(crate) fn analyze_directory_tree_with_simulated_fd_cap(
+    config: &AnalyzerConfig,
+    cancel: &CancelToken,
+    max_open_dirs: usize,
+    simulated_fd_cap: usize,
+) -> Result<(AnalysisReport, OverflowWalkMetrics)> {
+    if config.max_nodes == 0 {
+        return Err(CleanerError::InvalidConfig(
+            "analyzer max_nodes must be at least 1".into(),
+        ));
+    }
+    cancel.check()?;
+    let started = Instant::now();
+    let (resolved_root, root_dev, root_fd) = validate_root(&config.root)?;
+    let mut noop = |_: &AnalyzeProgress| {};
+    let mut scanner = Scanner::new(
+        config,
+        cancel,
+        &mut noop,
+        resolved_root,
+        root_dev,
+        root_fd,
+        max_open_dirs.max(1),
+    );
+    scanner.simulated_overflow_fd_cap = Some(simulated_fd_cap);
+    scanner.run()?;
+    scanner.emit_final_progress()?;
+    let metrics = scanner.overflow_metrics;
+    Ok((scanner.finish(started), metrics))
 }
 
 fn analyze_directory_tree_inner(
@@ -312,6 +352,8 @@ struct Scanner<'a> {
     emitted_any: bool,
     last_emit: Instant,
     overflow_metrics: OverflowWalkMetricsSnapshot,
+    #[cfg(test)]
+    simulated_overflow_fd_cap: Option<usize>,
 }
 
 impl<'a> Scanner<'a> {
@@ -354,6 +396,8 @@ impl<'a> Scanner<'a> {
             emitted_any: false,
             last_emit: Instant::now(),
             overflow_metrics: OverflowWalkMetricsSnapshot::default(),
+            #[cfg(test)]
+            simulated_overflow_fd_cap: None,
         }
     }
 
@@ -664,7 +708,15 @@ impl<'a> Scanner<'a> {
         }
         let display_name = os_name.to_string_lossy().into_owned();
         if !meta.is_dir {
-            self.record_overflow_file(anchor_id, walk, entry_path, display_name, &meta);
+            let max_frame_idx = walk.stack.len().saturating_sub(1);
+            self.record_overflow_file(
+                anchor_id,
+                walk,
+                max_frame_idx,
+                entry_path,
+                display_name,
+                &meta,
+            );
             return Ok(());
         }
         self.descend_overflow_child(anchor_id, walk, c_name, entry_path, display_name)
@@ -689,16 +741,11 @@ impl<'a> Scanner<'a> {
                 },
             );
         }
-        let opened = {
-            let Some(stream) = walk.stack.last().and_then(|f| f.stream.as_ref()) else {
-                return Ok(());
-            };
-            stream.open_child_nofollow(c_name)
-        };
-        match opened {
-            Ok(child_stream) => {
+        match self.open_child_overflow_stream(walk, c_name) {
+            Ok(Some(child_stream)) => {
                 self.push_opened_overflow_child(walk, child_path, display_name, child_stream);
             }
+            Ok(None) => return Ok(()),
             Err(err) if is_fd_exhausted(&err) => {
                 self.spill_top_overflow_frame(
                     anchor_id,
@@ -712,6 +759,42 @@ impl<'a> Scanner<'a> {
             Err(_) => self.record_unreadable(anchor_id, child_path),
         }
         Ok(())
+    }
+
+    fn open_child_overflow_stream(
+        &self,
+        walk: &OverflowWalkState,
+        c_name: &CStr,
+    ) -> io::Result<Option<DirStream>> {
+        let Some(stream) = walk.stack.last().and_then(|f| f.stream.as_ref()) else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        if self
+            .simulated_overflow_fd_cap
+            .is_some_and(|cap| walk.open_streams.saturating_add(1) > cap)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        stream.open_child_nofollow(c_name).map(Some)
+    }
+
+    fn open_rel_overflow_stream(
+        &self,
+        #[cfg_attr(not(test), allow(unused_variables))] walk: &OverflowWalkState,
+        dir_path: &Path,
+    ) -> io::Result<DirStream> {
+        #[cfg(test)]
+        if let Some(cap) = self.simulated_overflow_fd_cap {
+            let needed = dir_path
+                .strip_prefix(&self.resolved_root)
+                .map(|rel| rel.components().count().clamp(1, 2))
+                .unwrap_or(1);
+            if walk.open_streams.saturating_add(needed) > cap {
+                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+            }
+        }
+        self.open_rel_nofollow_stream(dir_path)
     }
 
     fn push_opened_overflow_child(
@@ -738,8 +821,21 @@ impl<'a> Scanner<'a> {
         walk: &mut OverflowWalkState,
         first_pending: PendingOverflowDir,
     ) -> Result<()> {
+        let Some(frame_idx) = walk.stack.len().checked_sub(1) else {
+            return Ok(());
+        };
+        self.spill_overflow_frame_at(anchor_id, walk, frame_idx, Some(first_pending))
+    }
+
+    fn spill_overflow_frame_at(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+        frame_idx: usize,
+        first_pending: Option<PendingOverflowDir>,
+    ) -> Result<()> {
         let (dir_path, maybe_stream) = {
-            let Some(frame) = walk.stack.last_mut() else {
+            let Some(frame) = walk.stack.get_mut(frame_idx) else {
                 return Ok(());
             };
             (frame.path.clone(), frame.stream.take())
@@ -749,7 +845,7 @@ impl<'a> Scanner<'a> {
         };
         walk.open_streams = walk.open_streams.saturating_sub(1);
 
-        let mut pending = vec![first_pending];
+        let mut pending: Vec<PendingOverflowDir> = first_pending.into_iter().collect();
         while let Some(entry_res) = stream.next_entry() {
             self.tick_entry(&dir_path)?;
             match entry_res {
@@ -757,6 +853,7 @@ impl<'a> Scanner<'a> {
                     self.collect_spilled_entry(
                         anchor_id,
                         walk,
+                        frame_idx,
                         &dir_path,
                         &stream,
                         &c_name,
@@ -768,17 +865,19 @@ impl<'a> Scanner<'a> {
         }
         drop(stream);
         pending.reverse();
-        if let Some(frame) = walk.stack.last_mut() {
+        if let Some(frame) = walk.stack.get_mut(frame_idx) {
             frame.pending_dirs.extend(pending);
         }
         walk.record_pending_peak();
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_spilled_entry(
         &mut self,
         anchor_id: NodeId,
         walk: &mut OverflowWalkState,
+        frame_idx: usize,
         dir_path: &Path,
         stream: &DirStream,
         c_name: &CStr,
@@ -808,7 +907,7 @@ impl<'a> Scanner<'a> {
                 path: entry_path,
             });
         } else {
-            self.record_overflow_file(anchor_id, walk, entry_path, display_name, &meta);
+            self.record_overflow_file(anchor_id, walk, frame_idx, entry_path, display_name, &meta);
         }
     }
 
@@ -825,7 +924,7 @@ impl<'a> Scanner<'a> {
             self.finish_overflow_frame(anchor_id, walk, false);
             return Ok(());
         };
-        match self.open_rel_nofollow_stream(&pending.path) {
+        match self.open_pending_overflow_stream(anchor_id, walk, &pending.path)? {
             Ok(child_stream) => {
                 self.push_opened_overflow_child(
                     walk,
@@ -837,6 +936,28 @@ impl<'a> Scanner<'a> {
             Err(_) => self.record_unreadable(anchor_id, pending.path),
         }
         Ok(())
+    }
+
+    fn open_pending_overflow_stream(
+        &mut self,
+        anchor_id: NodeId,
+        walk: &mut OverflowWalkState,
+        dir_path: &Path,
+    ) -> Result<io::Result<DirStream>> {
+        loop {
+            match self.open_rel_overflow_stream(walk, dir_path) {
+                Ok(stream) => return Ok(Ok(stream)),
+                Err(err) if is_fd_exhausted(&err) => {
+                    // Component-by-component `open_rel_nofollow` holds two FDs across each step;
+                    // spill additional open ancestor frames to free enough descriptor capacity.
+                    let Some(open_idx) = walk.topmost_open_frame_index() else {
+                        return Ok(Err(err));
+                    };
+                    self.spill_overflow_frame_at(anchor_id, walk, open_idx, None)?;
+                }
+                Err(err) => return Ok(Err(err)),
+            }
+        }
     }
 
     fn finish_overflow_frame(
@@ -874,6 +995,7 @@ impl<'a> Scanner<'a> {
         &mut self,
         anchor_id: NodeId,
         walk: &mut OverflowWalkState,
+        max_frame_idx: usize,
         path: PathBuf,
         name: String,
         meta: &EntryMeta,
@@ -892,7 +1014,7 @@ impl<'a> Scanner<'a> {
                 apparent_bytes,
             });
         }
-        if let Some(rollup) = walk.active_category_rollup_mut() {
+        if let Some(rollup) = walk.active_category_rollup_up_to_mut(max_frame_idx) {
             rollup.allocated_bytes = rollup.allocated_bytes.saturating_add(allocated_bytes);
             rollup.apparent_bytes = rollup.apparent_bytes.saturating_add(apparent_bytes);
         } else if let Some(category) = file_category {

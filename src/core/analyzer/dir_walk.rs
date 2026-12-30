@@ -9,6 +9,7 @@ const DEFAULT_MAX_OPEN_OVERFLOW_DIRS: usize = 32;
 const MIN_OPEN_OVERFLOW_DIRS: usize = 16;
 const MAX_OPEN_OVERFLOW_DIRS: usize = 64;
 const RESERVED_PROCESS_FDS: u64 = 64;
+const MAX_READDIR_EINTR_RETRIES: u8 = 4;
 
 /// Metadata extracted via `fstat` / `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +105,7 @@ impl DirFd {
 /// Owned POSIX `DIR*` directory stream supporting descriptor-relative no-follow operations.
 pub(crate) struct DirStream {
     dir: NonNull<libc::DIR>,
+    exhausted: bool,
 }
 
 impl DirStream {
@@ -117,7 +119,10 @@ impl DirStream {
             drop(unsafe { OwnedFd::from_raw_fd(raw) });
             return Err(err);
         };
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            exhausted: false,
+        })
     }
 
     /// Returns the underlying directory file descriptor owned by this stream.
@@ -158,27 +163,52 @@ impl DirStream {
     }
 
     /// Reads the next directory entry name (skipping `.` and `..`).
+    ///
+    /// Error-handling policy:
+    /// - Transient `EINTR` failures are retried up to `MAX_READDIR_EINTR_RETRIES` times.
+    /// - Any other `readdir` error (or persistent `EINTR` beyond the retry budget) marks
+    ///   the stream exhausted, yields `Some(Err(err))` once, and returns `None` on all
+    ///   subsequent calls so directory scanners never loop on a stuck directory cursor.
     pub(crate) fn next_entry(&mut self) -> Option<io::Result<CString>> {
+        if self.exhausted {
+            return None;
+        }
+        let dir_ptr = self.dir.as_ptr();
+        Self::poll_next_entry(&mut self.exhausted, || read_next_dirent(dir_ptr))
+    }
+
+    fn poll_next_entry(
+        exhausted: &mut bool,
+        mut read_raw: impl FnMut() -> Option<io::Result<CString>>,
+    ) -> Option<io::Result<CString>> {
+        if *exhausted {
+            return None;
+        }
+        let mut eintr_retries = 0u8;
         loop {
-            clear_errno();
-            // SAFETY: `self.dir` is a valid open `DIR*` stream owned exclusively by `&mut self`.
-            let entry = unsafe { libc::readdir(self.dir.as_ptr()) };
-            if entry.is_null() {
-                let err = io::Error::last_os_error();
-                return (err.raw_os_error() != Some(0)).then_some(Err(err));
+            match read_raw() {
+                Some(Ok(name)) => {
+                    let bytes = name.to_bytes();
+                    if bytes == b"." || bytes == b".." {
+                        continue;
+                    }
+                    return Some(Ok(name));
+                }
+                Some(Err(err))
+                    if err.kind() == io::ErrorKind::Interrupted
+                        && eintr_retries < MAX_READDIR_EINTR_RETRIES =>
+                {
+                    eintr_retries += 1;
+                }
+                Some(Err(err)) => {
+                    *exhausted = true;
+                    return Some(Err(err));
+                }
+                None => {
+                    *exhausted = true;
+                    return None;
+                }
             }
-            // SAFETY: `entry` is non-null as returned by `readdir`; using `&raw const` avoids forming a
-            // Rust reference over the full fixed-size `d_name` array when `d_reclen` is shorter.
-            // POSIX guarantees `d_name` is NUL-terminated within the returned dirent.
-            let c_name = unsafe {
-                let name_ptr = (&raw const (*entry).d_name).cast::<libc::c_char>();
-                CStr::from_ptr(name_ptr)
-            };
-            let bytes = c_name.to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            return Some(Ok(c_name.to_owned()));
         }
     }
 }
@@ -249,6 +279,24 @@ fn os_str_to_cstring(name: &OsStr) -> io::Result<CString> {
     })
 }
 
+fn read_next_dirent(dir: *mut libc::DIR) -> Option<io::Result<CString>> {
+    clear_errno();
+    // SAFETY: `dir` is a valid open `DIR*` stream owned exclusively by the caller's `&mut DirStream`.
+    let entry = unsafe { libc::readdir(dir) };
+    if entry.is_null() {
+        let err = io::Error::last_os_error();
+        return (err.raw_os_error() != Some(0)).then_some(Err(err));
+    }
+    // SAFETY: `entry` is non-null as returned by `readdir`; using `&raw const` avoids forming a
+    // Rust reference over the full fixed-size `d_name` array when `d_reclen` is shorter.
+    // POSIX guarantees `d_name` is NUL-terminated within the returned dirent.
+    let c_name = unsafe {
+        let name_ptr = (&raw const (*entry).d_name).cast::<libc::c_char>();
+        CStr::from_ptr(name_ptr)
+    };
+    Some(Ok(c_name.to_owned()))
+}
+
 #[inline]
 fn widen_u64(value: impl Into<u64>) -> u64 {
     value.into()
@@ -279,5 +327,72 @@ fn clear_errno() {
     // SAFETY: `libc::__errno_location` returns a valid thread-local pointer to `errno` on Linux.
     unsafe {
         *libc::__errno_location() = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_next_entry_marks_stream_exhausted_after_persistent_error() {
+        let calls = std::cell::Cell::new(0usize);
+        let mut exhausted = false;
+        let mut reader = || {
+            calls.set(calls.get() + 1);
+            Some(Err(io::Error::from_raw_error_eio()))
+        };
+
+        let first = DirStream::poll_next_entry(&mut exhausted, &mut reader);
+        assert!(matches!(first, Some(Err(_))));
+        assert!(exhausted);
+        assert_eq!(calls.get(), 1);
+
+        let second = DirStream::poll_next_entry(&mut exhausted, &mut reader);
+        assert!(second.is_none());
+        assert_eq!(
+            calls.get(),
+            1,
+            "exhausted stream must not issue more readdir calls"
+        );
+    }
+
+    #[test]
+    fn poll_next_entry_retries_bounded_eintr_before_succeeding_or_exhausting() {
+        let mut exhausted = false;
+        let mut seq = vec![
+            Some(Ok(CString::new(".").expect("dot"))),
+            Some(Err(io::Error::from(io::ErrorKind::Interrupted))),
+            Some(Err(io::Error::from(io::ErrorKind::Interrupted))),
+            Some(Ok(CString::new("..").expect("dotdot"))),
+            Some(Ok(CString::new("keep.txt").expect("name"))),
+        ]
+        .into_iter();
+        let first = DirStream::poll_next_entry(&mut exhausted, || seq.next().flatten());
+        assert_eq!(first.expect("entry").expect("ok").as_c_str(), c"keep.txt");
+        assert!(!exhausted);
+
+        let mut persistent_eintr_calls = 0usize;
+        let err_res = DirStream::poll_next_entry(&mut exhausted, || {
+            persistent_eintr_calls += 1;
+            Some(Err(io::Error::from(io::ErrorKind::Interrupted)))
+        });
+        assert!(matches!(err_res, Some(Err(_))));
+        assert!(exhausted);
+        assert_eq!(
+            persistent_eintr_calls,
+            usize::from(MAX_READDIR_EINTR_RETRIES) + 1
+        );
+        assert!(DirStream::poll_next_entry(&mut exhausted, || unreachable!()).is_none());
+    }
+
+    trait IoErrorExt {
+        fn from_raw_error_eio() -> Self;
+    }
+
+    impl IoErrorExt for io::Error {
+        fn from_raw_error_eio() -> Self {
+            Self::from_raw_os_error(libc::EIO)
+        }
     }
 }

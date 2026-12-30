@@ -1221,3 +1221,48 @@ fn one_file_system_applies_only_to_directories() {
         true,
     ));
 }
+
+#[test]
+fn overflow_emfile_spills_additional_frame_for_multicomponent_reopen() {
+    let tmp = TempDir::new().expect("tempdir");
+    let canonical = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+
+    // Deep chain where `max_open_dirs = 16` would normally keep frames open,
+    // but simulated EMFILE at FD cap = 2 forces spilling multiple frames to reopen `d00/d01/...`.
+    let mut cursor = canonical.join("d00");
+    for depth in 1..8usize {
+        cursor = cursor.join(format!("d{depth:02}"));
+    }
+    write_bytes(&cursor.join("payload.bin"), 4_096);
+    write_bytes(&canonical.join("d00/root_sibling.bin"), 1_024);
+    write_bytes(&canonical.join("d00/d01/Caches/blob.bin"), 2_048);
+
+    let (report, metrics) = scanner::analyze_directory_tree_with_simulated_fd_cap(
+        &AnalyzerConfig::new(&canonical)
+            .with_metric(SizeMetric::Apparent)
+            .with_max_nodes(1),
+        &CancelToken::new(),
+        16,
+        2,
+    )
+    .expect("overflow EMFILE recovery scan");
+
+    assert!(report.summary.truncated);
+    assert_eq!(report.summary.unreadable_entries, 0);
+    assert_eq!(report.summary.file_count, 3);
+    assert_eq!(report.summary.dir_count, 9);
+    assert_eq!(report.summary.apparent_bytes, 4_096 + 1_024 + 2_048);
+    assert!(
+        metrics.peak_open_streams <= 2,
+        "peak_open_streams {} exceeded simulated cap 2",
+        metrics.peak_open_streams
+    );
+
+    let caches_total = report
+        .tree
+        .omitted_categories(NodeId::ROOT)
+        .iter()
+        .find(|entry| entry.category == FootprintCategory::Caches)
+        .map_or(0, |entry| entry.apparent_bytes);
+    assert_eq!(caches_total, 2_048);
+}

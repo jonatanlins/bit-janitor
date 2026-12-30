@@ -129,6 +129,7 @@ pub struct AnalyzerState {
     pub(crate) cached_direct_file_count: usize,
     pub last_error: Option<String>,
     pub feedback_notice: Option<String>,
+    pub feedback_generation: u64,
 }
 
 impl Default for AnalyzerState {
@@ -152,6 +153,7 @@ impl Default for AnalyzerState {
             cached_direct_file_count: 0,
             last_error: None,
             feedback_notice: None,
+            feedback_generation: 0,
         }
     }
 }
@@ -215,7 +217,7 @@ pub enum Message {
     AnalyzerShowMoreEntries,
     AnalyzerCopyPath(PathBuf),
     AnalyzerRevealPath(PathBuf),
-    AnalyzerRevealFinished(PathBuf, Result<(), String>),
+    AnalyzerRevealFinished(u64, PathBuf, Result<(), String>),
     AnalyzerDismissNotice,
 }
 

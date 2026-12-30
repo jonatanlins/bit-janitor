@@ -381,7 +381,9 @@ fn analyzer_reveal_command_reports_nonzero_exit_and_updates_state() {
     app.analyzer.feedback_notice = Some("previous".into());
 
     // Failure clears feedback_notice, populates last_error, and logs the error.
+    let gen1 = app.analyzer.bump_feedback_generation();
     let _ = app.update(Message::AnalyzerRevealFinished(
+        gen1,
         target.clone(),
         Err(err.clone()),
     ));
@@ -394,7 +396,8 @@ fn analyzer_reveal_command_reports_nonzero_exit_and_updates_state() {
     );
 
     // Success clears last_error and reports the opened path.
-    let _ = app.update(Message::AnalyzerRevealFinished(target, Ok(())));
+    let gen2 = app.analyzer.bump_feedback_generation();
+    let _ = app.update(Message::AnalyzerRevealFinished(gen2, target, Ok(())));
     assert!(app.analyzer.last_error.is_none());
     assert!(
         app.analyzer
@@ -402,6 +405,62 @@ fn analyzer_reveal_command_reports_nonzero_exit_and_updates_state() {
             .as_deref()
             .is_some_and(|msg| msg.contains("Opened in file manager: /tmp/example"))
     );
+}
+
+#[test]
+fn analyzer_reveal_ignores_stale_completions_after_feedback_updates() {
+    let tmp = TempDir::new().expect("tempdir");
+    let canonical = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let existing = canonical.join("folder");
+    fs::create_dir(&existing).expect("mkdir folder");
+
+    let (mut app, _initial_task) = App::boot();
+    app.home_dir = Some(canonical);
+
+    // 1. Capture the generation token issued when a Reveal request is dispatched.
+    let stale_gen = app.analyzer.bump_feedback_generation();
+
+    // 2. Empty-target validation updates last_error and invalidates the pending Reveal token.
+    let _ = app.update(Message::AnalyzerTargetChanged(String::new()));
+    let _ = app.update(Message::StartAnalyze);
+    let validation_err = app
+        .analyzer
+        .last_error
+        .clone()
+        .expect("empty target must set validation error");
+    assert!(app.analyzer.feedback_notice.is_none());
+
+    // 3. Stale Reveal completion must not clear the validation error.
+    let _ = app.update(Message::AnalyzerRevealFinished(
+        stale_gen,
+        existing.clone(),
+        Ok(()),
+    ));
+    assert_eq!(
+        app.analyzer.last_error.as_deref(),
+        Some(validation_err.as_str())
+    );
+    assert!(app.analyzer.feedback_notice.is_none());
+
+    // 4. Current-request Reveal opener errors are still preserved while older ones stay ignored.
+    let current_gen = app.analyzer.bump_feedback_generation();
+    assert_ne!(current_gen, stale_gen);
+    let _ = app.update(Message::AnalyzerRevealFinished(
+        stale_gen,
+        existing.clone(),
+        Err("stale error".to_string()),
+    ));
+    assert_eq!(
+        app.analyzer.last_error.as_deref(),
+        Some(validation_err.as_str())
+    );
+    let _ = app.update(Message::AnalyzerRevealFinished(
+        current_gen,
+        existing,
+        Err("opener failed".to_string()),
+    ));
+    assert_eq!(app.analyzer.last_error.as_deref(), Some("opener failed"));
+    assert!(app.analyzer.feedback_notice.is_none());
 }
 
 #[test]
