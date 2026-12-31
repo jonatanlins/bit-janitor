@@ -53,10 +53,12 @@ pub(super) fn parse_brew_cleanup_dry_run(output: &str) -> (usize, u64) {
     (count, freed_bytes)
 }
 
+/// Parses the freed-space summary: "would free" in dry-run output, "has freed" after a real cleanup.
 pub(super) fn parse_freed_line(line: &str) -> Option<u64> {
     let lower = line.to_ascii_lowercase();
-    let idx = lower.find("would free approximately ")?;
-    let rest = &line[idx + "would free approximately ".len()..];
+    let rest = ["would free approximately ", "has freed approximately "]
+        .iter()
+        .find_map(|marker| lower.find(marker).map(|idx| &line[idx + marker.len()..]))?;
     let size_slice = rest
         .split(" of ")
         .next()

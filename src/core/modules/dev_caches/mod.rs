@@ -5,7 +5,7 @@ mod tests;
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::format::join_display_paths;
-use crate::core::safety::{measure_path_bytes_cancellable, safe_remove_user_dir_contents};
+use crate::core::safety::{measure_paths_cancellable, safe_remove_user_dir_contents};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -76,11 +76,7 @@ impl DevCachesModule {
 
         match ctx.scan.runner.run(prog, args) {
             Ok(out) => {
-                let mut remaining = 0u64;
-                for d in target.dirs {
-                    remaining = remaining
-                        .saturating_add(measure_path_bytes_cancellable(d, &ctx.scan.cancel)?);
-                }
+                let remaining = measure_paths_cancellable(target.dirs, &ctx.scan.cancel)?;
                 let freed = item.size_bytes.saturating_sub(remaining);
                 session.record_cleaned(
                     item.id.clone(),
@@ -205,11 +201,7 @@ impl CleanerModule for DevCachesModule {
             if dirs.is_empty() {
                 continue;
             }
-            let mut total_size = 0u64;
-            for d in &dirs {
-                total_size =
-                    total_size.saturating_add(measure_path_bytes_cancellable(d, &ctx.cancel)?);
-            }
+            let total_size = measure_paths_cancellable(&dirs, &ctx.cancel)?;
             if total_size == 0 {
                 continue;
             }
