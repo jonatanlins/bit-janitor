@@ -44,7 +44,13 @@ fn scans_and_cleans_homebrew_unprivileged_with_brew_cli() {
                     "Would remove: /Users/alice/Library/Caches/Homebrew/downloads/pkg.tar.gz\n==> This operation would free approximately 50MB of disk space.\n",
                 )),
             )
-            .on_command("brew", &["cleanup", "-s"], Ok(CommandOutput::ok("Pruned\n"))),
+            .on_command(
+                "brew",
+                &["cleanup", "-s"],
+                Ok(CommandOutput::ok(
+                    "Pruned\n==> This operation has freed approximately 48MB of disk space.\n",
+                )),
+            ),
     );
 
     let ctx = ScanContext::for_macos_home(runner.clone(), home);
@@ -73,6 +79,7 @@ fn scans_and_cleans_homebrew_unprivileged_with_brew_cli() {
     let live = module.clean(&CleanContext::new(ctx), false).expect("live");
     assert!(live.errors.is_empty());
     assert_eq!(live.actions[0].status, ActionStatus::Cleaned);
+    assert_eq!(live.bytes_reclaimed, 48_000_000);
     assert!(runner.recorded_privileged_batches().is_empty());
     assert!(
         runner

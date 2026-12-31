@@ -477,3 +477,30 @@ fn assert_safe_direct_delete_under_enforces_strict_containment() {
     assert!(!child_dir.exists());
     assert!(outside_file.exists());
 }
+
+#[test]
+fn measured_size_ignores_sparse_holes_and_links_that_outlive_the_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = dir.path().join("cache");
+    let project = dir.path().join("project");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    let sparse = fs::File::create(cache.join("sparse.img")).unwrap();
+    sparse.set_len(1 << 30).unwrap();
+    assert!(measure_path_bytes(&cache) < 1 << 20);
+    fs::remove_file(cache.join("sparse.img")).unwrap();
+
+    // Both links inside the tree: the data is freed once.
+    fs::write(cache.join("a.bin"), vec![1u8; 1000]).unwrap();
+    fs::hard_link(cache.join("a.bin"), cache.join("b.bin")).unwrap();
+    assert_eq!(measure_path_bytes(&cache), 1000);
+    match inspect_user_clean_dir(&cache, dir.path(), "cache", |_| false) {
+        DirInspectOutcome::Safe(info) => assert_eq!(info.bytes, 1000),
+        other => panic!("expected Safe outcome, got {other:?}"),
+    }
+
+    // A third link elsewhere keeps the data alive, so deleting the tree frees nothing.
+    fs::hard_link(cache.join("a.bin"), project.join("a.bin")).unwrap();
+    assert_eq!(measure_path_bytes(&cache), 0);
+}
