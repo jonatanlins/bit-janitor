@@ -1,6 +1,6 @@
 use super::backend::{
     apply_backend_with_rollback, cleanup_alternate_backend_with_rollback, detect_backend,
-    disable_backend_with_rollback, inspect_backend, resolve_executable_path,
+    disable_backend_with_rollback, inspect_backend, resolve_executable_path, systemd,
 };
 use super::calc::{compute_next_run, is_due, local_datetime_on};
 use super::model::{
@@ -9,7 +9,8 @@ use super::model::{
 };
 use super::store::{
     SchedulePaths, acquire_config_lock, acquire_run_lock, append_history_entry,
-    clear_history as clear_history_file, load_config, load_history, save_config,
+    clear_history as clear_history_file, load_config, load_history, read_optional_bytes,
+    restore_optional_file, save_config, save_config_checked,
 };
 use crate::core::Engine;
 use crate::core::cancel::CancelToken;
@@ -30,6 +31,54 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static RUN_ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
+static SCHEDULE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_schedule_instance_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let pid = std::process::id();
+    let seq = SCHEDULE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(pid);
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    let hi = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(nanos);
+    h2.write_u64(seq);
+    h2.write_u32(pid);
+    let lo = h2.finish();
+
+    format!("{hi:016x}{lo:016x}-{seq}")
+}
+
+fn build_systemd_fallback_registration(
+    runtime: &ScheduleRuntime,
+    existing: Option<&ScheduleConfig>,
+) -> Option<systemd::SystemdFallbackRegistration> {
+    let prev = existing?;
+    if !prev.enabled || runtime.paths.systemd_user_dir.is_none() {
+        return None;
+    }
+    let exe = resolve_executable_path(&runtime.host_paths, runtime.executable_override.as_deref())
+        .ok()?;
+    let service_body = systemd::render_service_unit(&exe, &runtime.paths)
+        .ok()?
+        .into_bytes();
+    let timer_body = systemd::render_timer_unit(prev).into_bytes();
+    Some(systemd::SystemdFallbackRegistration {
+        service_body,
+        timer_body,
+        was_enabled: true,
+    })
+}
 
 /// Injectable host environment for all schedule inspection, mutation, and execution operations.
 #[derive(Debug, Clone)]
@@ -222,6 +271,8 @@ fn commit_config_under_lock(
     let history = load_history(&runtime.paths.history_file)?;
 
     let reset_timer_state = reconcile_schedule_timestamps(&mut config, existing, now);
+    let prev_config_bytes = read_optional_bytes(&runtime.paths.config_file)?;
+    let systemd_fallback = build_systemd_fallback_registration(runtime, existing);
 
     let backend_kind = runtime.detect_backend(runner);
     let primary_rollback = if config.enabled {
@@ -237,12 +288,19 @@ fn commit_config_under_lock(
             runner,
         )?
     } else {
-        disable_backend_with_rollback(backend_kind, &runtime.paths, runtime.uid, runner)?
+        disable_backend_with_rollback(
+            backend_kind,
+            &runtime.paths,
+            runtime.uid,
+            systemd_fallback.as_ref(),
+            runner,
+        )?
     };
     let alt_rollback = match cleanup_alternate_backend_with_rollback(
         backend_kind,
         &runtime.paths,
         runtime.systemd_runtime_available,
+        systemd_fallback.as_ref(),
         runner,
     ) {
         Ok(rb) => rb,
@@ -251,15 +309,21 @@ fn commit_config_under_lock(
             return Err(err.with_rollback_errors(rollback_errors));
         }
     };
-    if let Err(err) = save_config(&runtime.paths.config_file, &config) {
+    if let Err(write_err) = save_config_checked(&runtime.paths.config_file, &config) {
         let mut rollback_errors = Vec::new();
+        if write_err.replaced_target
+            && let Err(rb_err) =
+                restore_optional_file(&runtime.paths.config_file, prev_config_bytes.as_deref())
+        {
+            rollback_errors.push(rb_err);
+        }
         if let Err(mut errs) = alt_rollback.restore(runner) {
             rollback_errors.append(&mut errs);
         }
         if let Err(mut errs) = primary_rollback.restore(runner) {
             rollback_errors.append(&mut errs);
         }
-        return Err(err.with_rollback_errors(rollback_errors));
+        return Err(write_err.error.with_rollback_errors(rollback_errors));
     }
 
     Ok(build_status_with_history(
@@ -275,19 +339,30 @@ fn commit_config_under_lock(
 pub fn disable(runtime: &ScheduleRuntime, runner: &dyn CommandRunner) -> Result<ScheduleStatus> {
     let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
     let now = runtime.now();
-    let mut config =
-        load_config(&runtime.paths.config_file)?.unwrap_or_else(|| ScheduleConfig::default_at(now));
+    let existing = load_config(&runtime.paths.config_file)?;
+    let prev_config_bytes = read_optional_bytes(&runtime.paths.config_file)?;
+    let systemd_fallback = build_systemd_fallback_registration(runtime, existing.as_ref());
+    let mut config = existing.unwrap_or_else(|| ScheduleConfig::default_at(now));
+    if config.instance_id.is_empty() {
+        config.instance_id = generate_schedule_instance_id();
+    }
     let history = load_history(&runtime.paths.history_file)?;
     config.enabled = false;
     config.updated_at = now.with_timezone(&Utc);
 
     let backend_kind = runtime.detect_backend(runner);
-    let primary_rollback =
-        disable_backend_with_rollback(backend_kind, &runtime.paths, runtime.uid, runner)?;
+    let primary_rollback = disable_backend_with_rollback(
+        backend_kind,
+        &runtime.paths,
+        runtime.uid,
+        systemd_fallback.as_ref(),
+        runner,
+    )?;
     let alt_rollback = match cleanup_alternate_backend_with_rollback(
         backend_kind,
         &runtime.paths,
         runtime.systemd_runtime_available,
+        systemd_fallback.as_ref(),
         runner,
     ) {
         Ok(rb) => rb,
@@ -296,15 +371,21 @@ pub fn disable(runtime: &ScheduleRuntime, runner: &dyn CommandRunner) -> Result<
             return Err(err.with_rollback_errors(rollback_errors));
         }
     };
-    if let Err(err) = save_config(&runtime.paths.config_file, &config) {
+    if let Err(write_err) = save_config_checked(&runtime.paths.config_file, &config) {
         let mut rollback_errors = Vec::new();
+        if write_err.replaced_target
+            && let Err(rb_err) =
+                restore_optional_file(&runtime.paths.config_file, prev_config_bytes.as_deref())
+        {
+            rollback_errors.push(rb_err);
+        }
         if let Err(mut errs) = alt_rollback.restore(runner) {
             rollback_errors.append(&mut errs);
         }
         if let Err(mut errs) = primary_rollback.restore(runner) {
             rollback_errors.append(&mut errs);
         }
-        return Err(err.with_rollback_errors(rollback_errors));
+        return Err(write_err.error.with_rollback_errors(rollback_errors));
     }
     Ok(build_status_with_history(
         runtime,
@@ -790,6 +871,11 @@ fn reconcile_schedule_timestamps(
     existing: Option<&ScheduleConfig>,
     now: DateTime<Local>,
 ) -> bool {
+    config.instance_id = existing
+        .map(|prev| prev.instance_id.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(generate_schedule_instance_id);
     let reset_cadence = match existing {
         None => true,
         Some(prev) => (!prev.enabled && config.enabled) || cadence_changed(prev, config),
@@ -821,6 +907,7 @@ fn persist_post_run_timestamps(
         return Ok(());
     };
     if cadence_changed(snapshot, &latest)
+        || snapshot.instance_id != latest.instance_id
         || snapshot.cadence_generation != latest.cadence_generation
         || snapshot.anchor_date != latest.anchor_date
         || snapshot.last_scheduled_run_at != latest.last_scheduled_run_at

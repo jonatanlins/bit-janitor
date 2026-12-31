@@ -60,7 +60,6 @@ impl App {
         self.schedule.config.updated_at = now.with_timezone(&Utc);
         self.schedule.next_run_at = compute_next_run(&self.schedule.config, now);
         self.schedule.last_error = None;
-        self.schedule.pending_retry_config = None;
         self.schedule.pending_retry_edits = None;
         self.dispatch_schedule_save(vec![edit])
     }
@@ -144,10 +143,18 @@ impl App {
         let Some(edits) = self.schedule.pending_retry_edits.take() else {
             return Task::none();
         };
-        if let Some(cfg) = self.schedule.pending_retry_config.take() {
-            self.schedule.config = cfg;
-        }
         let now = Local::now();
+        let mut reanchor = false;
+        for edit in &edits {
+            if let Some(edit_reanchors) = edit.apply(&mut self.schedule.config) {
+                reanchor |= edit_reanchors;
+            }
+        }
+        if reanchor {
+            self.schedule.config.last_scheduled_run_at = None;
+            self.schedule.config.anchor_date = optimistic_anchor_date(&self.schedule.config, now);
+        }
+        self.schedule.config.normalize();
         self.schedule.config.updated_at = now.with_timezone(&Utc);
         self.schedule.next_run_at = compute_next_run(&self.schedule.config, now);
         self.schedule.last_error = None;
@@ -219,7 +226,6 @@ impl App {
     }
 
     fn record_schedule_save_error(&mut self, err: String) {
-        self.schedule.pending_retry_config = Some(self.schedule.config.clone());
         self.schedule.pending_retry_edits =
             Some(std::mem::take(&mut self.schedule.in_flight_edits));
         self.schedule.config = self.schedule.last_persisted_config.clone();
@@ -287,6 +293,7 @@ impl App {
                     false,
                     format!("[schedule] Run failed: {err}"),
                 );
+                return self.invalidate_or_refresh_smart_scan_after_scheduled_clean();
             }
         }
         Task::none()
@@ -374,7 +381,6 @@ impl App {
 
     fn dismiss_schedule_error(&mut self) {
         self.schedule.last_error = None;
-        self.schedule.pending_retry_config = None;
         self.schedule.pending_retry_edits = None;
         if matches!(self.schedule.save_status, ScheduleSaveStatus::Error(_)) {
             self.schedule.save_status = ScheduleSaveStatus::Idle;

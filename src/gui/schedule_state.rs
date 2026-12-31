@@ -280,7 +280,6 @@ pub struct ScheduleUiState {
     pub last_error: Option<String>,
     pub last_run_banner: Option<ScheduleRunBanner>,
     pub last_persisted_config: ScheduleConfig,
-    pub pending_retry_config: Option<ScheduleConfig>,
     pub in_flight_edits: Vec<ScheduleEdit>,
     pub queued_edits: Vec<ScheduleEdit>,
     pub pending_retry_edits: Option<Vec<ScheduleEdit>>,
@@ -311,7 +310,6 @@ impl Default for ScheduleUiState {
             save_status: ScheduleSaveStatus::Idle,
             last_error: None,
             last_run_banner: None,
-            pending_retry_config: None,
             in_flight_edits: Vec::new(),
             queued_edits: Vec::new(),
             pending_retry_edits: None,
@@ -348,7 +346,6 @@ impl ScheduleUiState {
     pub fn has_pending_save_error(&self) -> bool {
         matches!(self.save_status, ScheduleSaveStatus::Error(_))
             || self.pending_retry_edits.is_some()
-            || self.pending_retry_config.is_some()
     }
 
     pub fn apply_loaded_status(&mut self, status: ScheduleStatus, apply_history: bool) {
@@ -378,7 +375,6 @@ impl ScheduleUiState {
         }
         self.eligible_modules = status.eligible_modules;
         self.last_error = None;
-        self.pending_retry_config = None;
         self.pending_retry_edits = None;
         self.save_status = ScheduleSaveStatus::Idle;
     }

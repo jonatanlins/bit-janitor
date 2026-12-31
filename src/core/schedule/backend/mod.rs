@@ -440,17 +440,20 @@ pub fn disable_backend(
     uid: u32,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
-    disable_backend_with_rollback(kind, paths, uid, runner).map(|_| ())
+    disable_backend_with_rollback(kind, paths, uid, None, runner).map(|_| ())
 }
 
 pub(crate) fn disable_backend_with_rollback(
     kind: SchedulerBackendKind,
     paths: &SchedulePaths,
     uid: u32,
+    systemd_fallback: Option<&systemd::SystemdFallbackRegistration>,
     runner: &dyn CommandRunner,
 ) -> Result<BackendRollback> {
     match kind {
-        SchedulerBackendKind::SystemdUser => systemd::disable_with_rollback(paths, runner),
+        SchedulerBackendKind::SystemdUser => {
+            systemd::disable_with_rollback_with_fallback(paths, systemd_fallback, runner)
+        }
         SchedulerBackendKind::Cron => cron::disable_with_rollback(paths, runner),
         SchedulerBackendKind::Launchd => launchd::disable_with_rollback(paths, uid, runner),
         SchedulerBackendKind::Unavailable => Ok(BackendRollback::NoOp),
@@ -468,13 +471,14 @@ pub fn cleanup_alternate_backend(
     paths: &SchedulePaths,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
-    cleanup_alternate_backend_with_rollback(active, paths, false, runner).map(|_| ())
+    cleanup_alternate_backend_with_rollback(active, paths, false, None, runner).map(|_| ())
 }
 
 pub(crate) fn cleanup_alternate_backend_with_rollback(
     active: SchedulerBackendKind,
     paths: &SchedulePaths,
     systemd_runtime_available: bool,
+    systemd_fallback: Option<&systemd::SystemdFallbackRegistration>,
     runner: &dyn CommandRunner,
 ) -> Result<BackendRollback> {
     match active {
@@ -494,7 +498,7 @@ pub(crate) fn cleanup_alternate_backend_with_rollback(
                 };
             }
             if runner.command_exists("systemctl") {
-                systemd::disable_with_rollback(paths, runner)
+                systemd::disable_with_rollback_with_fallback(paths, systemd_fallback, runner)
             } else {
                 Err(CleanerError::SchedulerUnavailable(
                     "cannot switch to cron or disable on a booted systemd host while `systemctl` is unavailable to verify or stop any active systemd user timer".to_string(),

@@ -401,6 +401,8 @@ pub struct ScheduleConfig {
     pub excluded_modules: Vec<String>,
     #[serde(default)]
     pub opt_ins: Vec<OptInKind>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
     #[serde(default)]
     pub cadence_generation: u64,
     pub anchor_date: NaiveDate,
@@ -430,6 +432,7 @@ impl ScheduleConfig {
             retention: RetentionPolicy::default(),
             excluded_modules: Vec::new(),
             opt_ins: Vec::new(),
+            instance_id: String::new(),
             cadence_generation: 0,
             anchor_date: now.date_naive(),
             last_scheduled_run_at: None,
@@ -460,6 +463,11 @@ impl ScheduleConfig {
             )));
         }
         self.time.validate()?;
+        if self.instance_id.chars().any(char::is_control) {
+            return Err(CleanerError::InvalidConfig(
+                "schedule instance_id must not contain control characters".to_string(),
+            ));
+        }
         if !(1..=28).contains(&self.day_of_month) {
             return Err(CleanerError::InvalidConfig(format!(
                 "invalid schedule day_of_month `{}` (expected 1..=28)",

@@ -23,6 +23,7 @@ fn sample_config(freq: ScheduleFrequency) -> ScheduleConfig {
         retention: Default::default(),
         excluded_modules: Vec::new(),
         opt_ins: Vec::new(),
+        instance_id: String::new(),
         cadence_generation: 0,
         anchor_date: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
         last_scheduled_run_at: None,
@@ -2114,4 +2115,47 @@ fn systemd_apply_and_disable_propagate_stop_and_clean_state_errors_and_restore_w
     .unwrap_err();
     assert_eq!(fs::read_link(&fresh_wants).unwrap(), prior_target);
     let _ = wants_symlink;
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_replacing_flags_post_rename_sync_dir_failure() {
+    use crate::core::sys::current_uid;
+    use std::os::unix::fs::PermissionsExt;
+
+    if current_uid() == 0 {
+        return;
+    }
+
+    struct ModeGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let target = cfg_dir.join("schedule.json");
+    fs::write(&target, b"old\n").unwrap();
+
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let _guard = ModeGuard {
+        path: cfg_dir.clone(),
+        mode: 0o700,
+    };
+
+    let err = store::write_atomic_replacing(&target, b"new\n")
+        .expect_err("mode 0300 must fail sync_dir with EACCES");
+    assert!(
+        err.replaced_target,
+        "expected replaced_target=true after rename succeeded, got {err:?}"
+    );
+    assert!(matches!(err.error, CleanerError::Io { .. }));
+    drop(_guard);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
 }

@@ -3658,4 +3658,470 @@ fn stale_completion_preserves_reenabled_same_cadence_reset_but_allows_profile_ed
         Some(dec29_run_time.with_timezone(&Utc))
     );
     assert_eq!(prof_after.cadence_generation, prof_saved.cadence_generation);
+    assert_eq!(prof_after.instance_id, prof_saved.instance_id);
+    assert!(!prof_after.instance_id.is_empty());
+
+    // 3. Same-day early run (23:54 for 23:58 slot) followed by disable + re-enable at 23:55:
+    //    cadence, anchor_date, instance_id, and last_scheduled_run_at all remain equal, so ONLY
+    //    cadence_generation distinguishes the reset.
+    let dec29_early_run = local_dt(2026, 12, 29, 23, 54);
+    let dec29_same_day_reenable = local_dt(2026, 12, 29, 23, 55);
+    let tmp_same_day = tempfile::tempdir().unwrap();
+    let hp_same_day = HostPaths::for_home(HostPlatform::Linux, tmp_same_day.path().to_path_buf());
+    fs::create_dir_all(&hp_same_day.nix_store_dir).unwrap();
+    let rt_same_day = ScheduleRuntime::for_test(
+        rt_hook.capabilities.clone(),
+        hp_same_day,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_now(dec29_early_run);
+    let mut same_day_init = ScheduleConfig::default_at(dec29_early_run);
+    same_day_init.enabled = true;
+    same_day_init.frequency = ScheduleFrequency::Every2Days;
+    same_day_init.time = TimeOfDay::new(23, 58).unwrap();
+    let same_day_saved = save_and_apply(&rt_same_day, &r_setup, same_day_init)
+        .unwrap()
+        .config;
+    assert_eq!(
+        same_day_saved.anchor_date,
+        NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()
+    );
+    assert!(same_day_saved.last_scheduled_run_at.is_none());
+
+    let same_day_reenable_rt = rt_same_day.clone().with_now(dec29_same_day_reenable);
+    let same_day_fired = Arc::new(AtomicBool::new(false));
+    let same_day_fired_clone = Arc::clone(&same_day_fired);
+    let same_day_runner = Arc::new(OnCommandHookRunner {
+        hook: Mutex::new(Some(Box::new(move || {
+            same_day_fired_clone.store(true, Ordering::SeqCst);
+            let r = MockCommandRunner::new().with_available("crontab");
+            disable(&same_day_reenable_rt, &r).unwrap();
+            update_and_apply(&same_day_reenable_rt, &r, |c| {
+                c.enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        }))),
+    });
+    run_scheduled_clean(
+        &rt_same_day,
+        same_day_runner,
+        ScheduleTrigger::Scheduled,
+        false,
+    )
+    .unwrap();
+    assert!(same_day_fired.load(Ordering::SeqCst));
+    let same_day_after = store::load_config(&rt_same_day.paths.config_file)
+        .unwrap()
+        .unwrap();
+    assert_eq!(same_day_after.anchor_date, same_day_saved.anchor_date);
+    assert_eq!(same_day_after.instance_id, same_day_saved.instance_id);
+    assert!(same_day_after.last_scheduled_run_at.is_none());
+    assert_eq!(
+        same_day_after.cadence_generation,
+        same_day_saved.cadence_generation + 1
+    );
+}
+
+#[test]
+fn stale_completion_is_rejected_after_schedule_delete_and_recreate_with_same_cadence() {
+    struct OnCommandHookRunner {
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CommandRunner for OnCommandHookRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.run_allow_nonzero(program, args)
+        }
+        fn run_allow_nonzero(&self, _program: &str, _args: &[&str]) -> Result<CommandOutput> {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook();
+            }
+            Ok(CommandOutput::ok(""))
+        }
+        fn run_privileged_tasks(
+            &self,
+            _tasks: &[PrivilegedTask],
+        ) -> Result<Vec<PrivilegedTaskOutcome>> {
+            panic!("unexpected privileged call")
+        }
+        fn command_exists(&self, program: &str) -> bool {
+            matches!(program, "crontab" | "nix-collect-garbage")
+        }
+    }
+
+    let early_run_time = local_dt(2026, 12, 29, 3, 56);
+    let recreate_time = local_dt(2026, 12, 29, 3, 57);
+    let slot_time = local_dt(2026, 12, 29, 4, 0);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hp = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    fs::create_dir_all(&hp.nix_store_dir).unwrap();
+    let mut caps = HostCapabilities::linux(LinuxDistro::Other);
+    caps.has_nix = true;
+    let rt = ScheduleRuntime::for_test(caps, hp, PathBuf::from("/usr/bin/bit-janitor"))
+        .unwrap()
+        .with_now(early_run_time);
+    let setup_runner = MockCommandRunner::new().with_available("crontab");
+    let mut cfg = ScheduleConfig::default_at(early_run_time);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(4, 0).unwrap();
+    let initial = save_and_apply(&rt, &setup_runner, cfg.clone())
+        .unwrap()
+        .config;
+    assert_eq!(initial.cadence_generation, 1);
+    assert!(!initial.instance_id.is_empty());
+
+    let recreate_rt = rt.clone().with_now(recreate_time);
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_clone = Arc::clone(&fired);
+    let hook_runner = Arc::new(OnCommandHookRunner {
+        hook: Mutex::new(Some(Box::new(move || {
+            fired_clone.store(true, Ordering::SeqCst);
+            fs::remove_file(&recreate_rt.paths.config_file).unwrap();
+            let r = MockCommandRunner::new().with_available("crontab");
+            let mut recreated_cfg = ScheduleConfig::default_at(recreate_time);
+            recreated_cfg.enabled = true;
+            recreated_cfg.frequency = ScheduleFrequency::Daily;
+            recreated_cfg.time = TimeOfDay::new(4, 0).unwrap();
+            save_and_apply(&recreate_rt, &r, recreated_cfg).unwrap();
+        }))),
+    });
+
+    run_scheduled_clean(&rt, hook_runner, ScheduleTrigger::Scheduled, false).unwrap();
+    assert!(fired.load(Ordering::SeqCst));
+
+    let persisted = store::load_config(&rt.paths.config_file).unwrap().unwrap();
+    assert_eq!(persisted.cadence_generation, initial.cadence_generation);
+    assert_eq!(persisted.anchor_date, initial.anchor_date);
+    assert_ne!(persisted.instance_id, initial.instance_id);
+    assert!(
+        persisted.last_scheduled_run_at.is_none(),
+        "stale run from deleted schedule must not stamp recreated schedule"
+    );
+
+    // The recreated schedule must still run at its first 04:00 slot.
+    let slot_rt = rt.clone().with_now(slot_time);
+    let slot_runner = Arc::new(
+        MockCommandRunner::new()
+            .with_available("crontab")
+            .with_available("nix-collect-garbage"),
+    );
+    let res =
+        run_scheduled_clean(&slot_rt, slot_runner, ScheduleTrigger::Scheduled, false).unwrap();
+    assert!(matches!(res, ScheduledRunResult::Executed { .. }));
+}
+
+#[test]
+fn rollback_recreates_missing_systemd_units_when_loaded_timer_stopped_and_save_fails() {
+    struct LoadedTimerSaveFailRunner {
+        config_path: PathBuf,
+        crontab: Mutex<String>,
+        recorded: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl CommandRunner for LoadedTimerSaveFailRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            let out = self.run_allow_nonzero(program, args)?;
+            if !out.success() {
+                return Err(CleanerError::CommandFailed {
+                    program: program.to_string(),
+                    args: args.iter().map(|s| (*s).to_string()).collect(),
+                    status: Some(out.status_code),
+                    stderr: out.combined().trim().to_string(),
+                });
+            }
+            Ok(out)
+        }
+        fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.recorded.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            match program {
+                "systemctl" => match args {
+                    ["--user", "show-environment"] => Ok(CommandOutput {
+                        status_code: 1,
+                        stdout: String::new(),
+                        stderr: "Failed to connect to bus: No medium found".to_string(),
+                    }),
+                    ["--user", "is-active", systemd::SYSTEMD_TIMER_NAME] => {
+                        Ok(CommandOutput::ok("active\n"))
+                    }
+                    ["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME] => {
+                        Ok(CommandOutput {
+                            status_code: 1,
+                            stdout: String::new(),
+                            stderr: "Failed to disable unit: Unit file bit-janitor-scheduled-clean.timer does not exist.".to_string(),
+                        })
+                    }
+                    ["--user", ..] => Ok(CommandOutput::ok("")),
+                    _ => Err(CleanerError::CommandNotFound {
+                        program: program.to_string(),
+                    }),
+                },
+                "crontab" => match args {
+                    ["-l"] => Ok(CommandOutput::ok(self.crontab.lock().unwrap().clone())),
+                    ["-r"] => {
+                        self.crontab.lock().unwrap().clear();
+                        Ok(CommandOutput::ok(""))
+                    }
+                    [tmp_path] => {
+                        let installed = fs::read_to_string(tmp_path)
+                            .map_err(|e| CleanerError::io(tmp_path, e))?;
+                        *self.crontab.lock().unwrap() = installed;
+                        // Force save_config to fail right after cron + systemd cleanup succeed.
+                        if self.config_path.is_file() {
+                            fs::remove_file(&self.config_path).unwrap();
+                            fs::create_dir(&self.config_path).unwrap();
+                            fs::write(self.config_path.join("blocker"), b"x").unwrap();
+                        }
+                        Ok(CommandOutput::ok(""))
+                    }
+                    _ => Err(CleanerError::InvalidConfig(format!(
+                        "unexpected crontab args: {args:?}"
+                    ))),
+                },
+                _ => Err(CleanerError::CommandNotFound {
+                    program: program.to_string(),
+                }),
+            }
+        }
+        fn run_privileged_tasks(
+            &self,
+            _tasks: &[PrivilegedTask],
+        ) -> Result<Vec<PrivilegedTaskOutcome>> {
+            panic!("unexpected privileged call")
+        }
+        fn command_exists(&self, program: &str) -> bool {
+            matches!(program, "systemctl" | "crontab")
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let now = local_dt(2026, 12, 29, 14, 0);
+    let runtime = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        host_paths,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(3, 0).unwrap();
+    store::save_config(&runtime.paths.config_file, &cfg).unwrap();
+
+    let unit_dir = runtime.paths.systemd_user_dir.as_ref().unwrap();
+    let service_path = unit_dir.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_path = unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    assert!(!service_path.exists());
+    assert!(!timer_path.exists());
+
+    let runner = LoadedTimerSaveFailRunner {
+        config_path: runtime.paths.config_file.clone(),
+        crontab: Mutex::new("0 1 * * * /bin/existing\n".to_string()),
+        recorded: Mutex::new(Vec::new()),
+    };
+    let err = save_and_apply(&runtime, &runner, cfg).unwrap_err();
+    assert!(matches!(err, CleanerError::Io { .. }));
+
+    // Cron was rolled back cleanly.
+    assert_eq!(*runner.crontab.lock().unwrap(), "0 1 * * * /bin/existing\n");
+
+    // Missing systemd unit files were recreated before daemon-reload + enable --now.
+    let service_body = fs::read_to_string(&service_path).expect("service unit recreated");
+    let timer_body = fs::read_to_string(&timer_path).expect("timer unit recreated");
+    assert!(service_body.contains("/usr/bin/bit-janitor"));
+    assert!(timer_body.contains("OnCalendar=*-*-* 03:00:00"));
+
+    let cmds = runner.recorded.lock().unwrap().clone();
+    let stop_idx = cmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "stop", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("stop called on loaded timer");
+    let reload_idx = cmds
+        .iter()
+        .rposition(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("rollback daemon-reload called");
+    let enable_idx = cmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback enable --now called");
+    assert!(stop_idx < reload_idx && reload_idx < enable_idx);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_config_post_rename_sync_dir_failure_restores_previous_config_and_scheduler() {
+    use crate::core::sys::current_uid;
+    use std::os::unix::fs::PermissionsExt;
+
+    if current_uid() == 0 {
+        return;
+    }
+
+    struct ModeGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    struct InMemoryCronRunner {
+        crontab: Mutex<String>,
+    }
+    impl CommandRunner for InMemoryCronRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.run_allow_nonzero(program, args)
+        }
+        fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            match (program, args) {
+                ("crontab", ["-l"]) => {
+                    let cur = self.crontab.lock().unwrap().clone();
+                    if cur.is_empty() {
+                        Ok(CommandOutput {
+                            status_code: 1,
+                            stdout: String::new(),
+                            stderr: "no crontab for user".to_string(),
+                        })
+                    } else {
+                        Ok(CommandOutput::ok(cur))
+                    }
+                }
+                ("crontab", ["-r"]) => {
+                    self.crontab.lock().unwrap().clear();
+                    Ok(CommandOutput::ok(""))
+                }
+                ("crontab", [tmp_path]) => {
+                    let body =
+                        fs::read_to_string(tmp_path).map_err(|e| CleanerError::io(tmp_path, e))?;
+                    *self.crontab.lock().unwrap() = body;
+                    Ok(CommandOutput::ok(""))
+                }
+                _ => Err(CleanerError::CommandNotFound {
+                    program: program.to_string(),
+                }),
+            }
+        }
+        fn run_privileged_tasks(
+            &self,
+            _tasks: &[PrivilegedTask],
+        ) -> Result<Vec<PrivilegedTaskOutcome>> {
+            panic!("unexpected privileged call")
+        }
+        fn command_exists(&self, program: &str) -> bool {
+            program == "crontab"
+        }
+    }
+
+    let now = local_dt(2026, 12, 29, 14, 0);
+
+    // Case A: Existing enabled=false config -> enabling fails sync_dir -> restored to enabled=false.
+    let tmp_a = tempfile::tempdir().unwrap();
+    let rt_a = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_a.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_now(now);
+    let cron_a = InMemoryCronRunner {
+        crontab: Mutex::new("0 1 * * * /bin/existing\n".to_string()),
+    };
+    let mut cfg_disabled = ScheduleConfig::default_at(now);
+    cfg_disabled.enabled = false;
+    save_and_apply(&rt_a, &cron_a, cfg_disabled.clone()).unwrap();
+    let cfg_dir_a = rt_a.paths.config_file.parent().unwrap().to_path_buf();
+    fs::set_permissions(&cfg_dir_a, fs::Permissions::from_mode(0o300)).unwrap();
+    let guard_a = ModeGuard {
+        path: cfg_dir_a,
+        mode: 0o700,
+    };
+    let mut cfg_enable = cfg_disabled;
+    cfg_enable.enabled = true;
+    let err_a = save_and_apply(&rt_a, &cron_a, cfg_enable).unwrap_err();
+    drop(guard_a);
+    assert!(matches!(err_a, CleanerError::RollbackFailed { .. }));
+    assert_eq!(*cron_a.crontab.lock().unwrap(), "0 1 * * * /bin/existing\n");
+    assert!(
+        !store::load_config(&rt_a.paths.config_file)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    // Case B: No prior schedule.json -> enabling fails sync_dir -> schedule.json removed again.
+    let tmp_b = tempfile::tempdir().unwrap();
+    let rt_b = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_b.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_now(now);
+    let cron_b = InMemoryCronRunner {
+        crontab: Mutex::new(String::new()),
+    };
+    let cfg_dir_b = rt_b.paths.config_file.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&cfg_dir_b).unwrap();
+    fs::set_permissions(&cfg_dir_b, fs::Permissions::from_mode(0o300)).unwrap();
+    let guard_b = ModeGuard {
+        path: cfg_dir_b,
+        mode: 0o700,
+    };
+    let mut cfg_new = ScheduleConfig::default_at(now);
+    cfg_new.enabled = true;
+    let err_b = save_and_apply(&rt_b, &cron_b, cfg_new).unwrap_err();
+    drop(guard_b);
+    assert!(matches!(err_b, CleanerError::RollbackFailed { .. }));
+    assert!(cron_b.crontab.lock().unwrap().is_empty());
+    assert!(!rt_b.paths.config_file.exists());
+
+    // Case C: Existing enabled=true config -> disable fails sync_dir -> restored to enabled=true.
+    let tmp_c = tempfile::tempdir().unwrap();
+    let rt_c = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_c.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_now(now);
+    let cron_c = InMemoryCronRunner {
+        crontab: Mutex::new(String::new()),
+    };
+    let mut cfg_on = ScheduleConfig::default_at(now);
+    cfg_on.enabled = true;
+    save_and_apply(&rt_c, &cron_c, cfg_on).unwrap();
+    let active_cron = cron_c.crontab.lock().unwrap().clone();
+    assert!(active_cron.contains(cron::CRON_BEGIN_MARKER));
+    let cfg_dir_c = rt_c.paths.config_file.parent().unwrap().to_path_buf();
+    fs::set_permissions(&cfg_dir_c, fs::Permissions::from_mode(0o300)).unwrap();
+    let guard_c = ModeGuard {
+        path: cfg_dir_c,
+        mode: 0o700,
+    };
+    let err_c = disable(&rt_c, &cron_c).unwrap_err();
+    drop(guard_c);
+    assert!(matches!(err_c, CleanerError::RollbackFailed { .. }));
+    assert_eq!(*cron_c.crontab.lock().unwrap(), active_cron);
+    assert!(
+        store::load_config(&rt_c.paths.config_file)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
 }

@@ -303,17 +303,15 @@ fn save_error_reverts_unsaved_enable_and_retry_restores_intent() {
         app.schedule.last_error.as_deref(),
         Some("systemd --user unavailable")
     );
-    assert!(
-        app.schedule
-            .pending_retry_config
-            .as_ref()
-            .is_some_and(|c| c.enabled)
+    assert_eq!(
+        app.schedule.pending_retry_edits,
+        Some(vec![ScheduleEdit::ToggleEnabled(true)])
     );
 
     // Retry restores desired enabled=true and dispatches save
     let _ = app.update(Message::Schedule(ScheduleMessage::RetrySave));
     assert!(app.schedule.config.enabled);
-    assert!(app.schedule.pending_retry_config.is_none());
+    assert!(app.schedule.pending_retry_edits.is_none());
     assert!(app.schedule.save_in_flight);
     assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saving);
     let retry_rev = app.schedule.save_revision;
@@ -374,11 +372,8 @@ fn coalesced_save_failure_rolls_back_to_last_persisted_truth_not_stale_default()
     assert_eq!(app.schedule.config.frequency, ScheduleFrequency::Weekly);
     assert!(app.schedule.next_run_at.is_some());
     assert_eq!(
-        app.schedule
-            .pending_retry_config
-            .as_ref()
-            .map(|c| (c.enabled, c.frequency)),
-        Some((true, ScheduleFrequency::Daily))
+        app.schedule.pending_retry_edits,
+        Some(vec![ScheduleEdit::SetFrequency(ScheduleFrequency::Daily)])
     );
     assert_eq!(
         app.schedule.save_status,
@@ -389,7 +384,7 @@ fn coalesced_save_failure_rolls_back_to_last_persisted_truth_not_stale_default()
     let _ = app.update(Message::Schedule(ScheduleMessage::RetrySave));
     assert!(app.schedule.config.enabled);
     assert_eq!(app.schedule.config.frequency, ScheduleFrequency::Daily);
-    assert!(app.schedule.pending_retry_config.is_none());
+    assert!(app.schedule.pending_retry_edits.is_none());
     let rev3 = app.schedule.save_revision;
     let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
         revision: rev3,
@@ -525,11 +520,11 @@ fn non_enabled_save_failure_rolls_back_and_recovers_on_retry_or_dismiss() {
         Some(original_last_run)
     );
     assert_eq!(
-        app.schedule
-            .pending_retry_config
-            .as_ref()
-            .map(|c| (c.frequency, c.profile)),
-        Some((ScheduleFrequency::Monthly, ScheduleProfile::Complete))
+        app.schedule.pending_retry_edits,
+        Some(vec![
+            ScheduleEdit::SetProfile(ScheduleProfile::Complete),
+            ScheduleEdit::SetFrequency(ScheduleFrequency::Monthly),
+        ])
     );
 
     // Retry restores both frequency and profile
@@ -545,7 +540,7 @@ fn non_enabled_save_failure_rolls_back_and_recovers_on_retry_or_dismiss() {
     }));
     let _ = app.update(Message::Schedule(ScheduleMessage::DismissError));
     assert!(app.schedule.last_error.is_none());
-    assert!(app.schedule.pending_retry_config.is_none());
+    assert!(app.schedule.pending_retry_edits.is_none());
     assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Idle);
     assert_eq!(app.schedule.config.frequency, ScheduleFrequency::Every2Days);
     assert_eq!(app.schedule.config.profile, ScheduleProfile::Safe);
@@ -1361,7 +1356,6 @@ fn navigation_reload_preserves_pending_save_error_and_retry_edits() {
         app.schedule.pending_retry_edits,
         Some(vec![ScheduleEdit::ToggleEnabled(false)])
     );
-    assert!(app.schedule.pending_retry_config.is_some());
 
     // A failed reload while a save error is pending must not clobber the save error.
     let _ = app.update(Message::Schedule(ScheduleMessage::Refresh));
@@ -1380,7 +1374,6 @@ fn navigation_reload_preserves_pending_save_error_and_retry_edits() {
     assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
     assert!(app.schedule.last_error.is_none());
     assert!(app.schedule.pending_retry_edits.is_none());
-    assert!(app.schedule.pending_retry_config.is_none());
     assert!(!app.schedule.config.enabled);
 }
 
@@ -1536,4 +1529,154 @@ fn idle_schedule_status_distinguishes_enabled_from_active_backend() {
         idle_schedule_status(&app.schedule),
         IdleScheduleStatus::Active
     );
+}
+
+#[test]
+fn run_now_error_invalidates_smart_scan_and_preserves_error() {
+    use crate::core::types::{ModuleCategory, RetentionMode, RiskLevel, ScanItem, ScanReport};
+
+    let mut app = make_test_app();
+    let report = ScanReport {
+        module_id: "tmp".into(),
+        module_name: "Temp".into(),
+        module_description: "desc".into(),
+        category: ModuleCategory::default(),
+        retention_mode: RetentionMode::default(),
+        risk_level: RiskLevel::Safe,
+        requires_root: false,
+        available: true,
+        unavailable_reason: None,
+        items: vec![ScanItem::new("item-1", "Stale file", "desc", 2048)],
+        warnings: vec![],
+    };
+    app.selection =
+        CleanupSelection::from_reports_with_selection(vec![report], &Default::default());
+    assert_eq!(app.selection.summary().selected_item_count, 1);
+
+    let old_cancel = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.scan_id = 7;
+    app.active_scan_cancel = Some(old_cancel.clone());
+    app.schedule.is_running_now = true;
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Err(
+        "history write failed".into(),
+    ))));
+    assert!(
+        app.schedule
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("history write failed"))
+    );
+    assert_eq!(app.selection.summary().selected_item_count, 0);
+    assert!(old_cancel.is_cancelled());
+    assert!(app.scan_id > 7);
+    assert_eq!(app.phase, AppPhase::Scanning);
+
+    // When close_after_save is pending, invalidate selection without starting a new scan.
+    let closing_cancel = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.active_scan_cancel = Some(closing_cancel.clone());
+    app.schedule.close_after_save = true;
+    app.schedule.is_running_now = true;
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Err(
+        "history write failed again".into(),
+    ))));
+    assert!(closing_cancel.is_cancelled());
+    assert_eq!(app.phase, AppPhase::Idle);
+    assert!(app.active_scan_cancel.is_none());
+    assert!(
+        app.schedule
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("history write failed again"))
+    );
+}
+
+#[test]
+fn retry_save_replays_edits_onto_reloaded_config_so_profile_selection_is_not_dropped() {
+    let mut app = make_test_app();
+    let original_last_run = Utc::now();
+    let initial = ScheduleConfig {
+        enabled: true,
+        profile: ScheduleProfile::Safe,
+        time: TimeOfDay::new(3, 0).unwrap(),
+        last_scheduled_run_at: Some(original_last_run),
+        ..ScheduleConfig::default()
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(initial.clone(), vec![]),
+    ))));
+
+    // 1. Hour adjustment fails while profile is Safe.
+    let _ = app.update(Message::Schedule(ScheduleMessage::AdjustHour(1)));
+    let rev1 = app.schedule.save_revision;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev1,
+        result: Err("backend error".into()),
+    }));
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Safe);
+    assert_eq!(app.schedule.config.time.hour, 3);
+    assert_eq!(
+        app.schedule.pending_retry_edits,
+        Some(vec![ScheduleEdit::AdjustHour(1)])
+    );
+
+    // 2. CLI changes profile to Complete; reload brings in Complete while keeping retry edits.
+    let cli_complete = ScheduleConfig {
+        profile: ScheduleProfile::Complete,
+        ..initial
+    };
+    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(cli_complete.clone(), vec![]),
+    ))));
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Complete);
+    assert_eq!(
+        app.schedule.config.last_scheduled_run_at,
+        Some(original_last_run)
+    );
+
+    // 3. RetrySave replays AdjustHour(1) onto Complete and reanchors last_scheduled_run_at.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RetrySave));
+    let retry_rev = app.schedule.save_revision;
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Complete);
+    assert_eq!(app.schedule.config.time.hour, 4);
+    assert!(app.schedule.config.last_scheduled_run_at.is_none());
+
+    // 4. Before RetrySave finishes, user selects Safe -> MUST queue SetProfile(Safe).
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Safe,
+    )));
+    let safe_rev = app.schedule.save_revision;
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Safe);
+    assert!(app.schedule.pending_save);
+    assert_eq!(
+        app.schedule.queued_edits,
+        vec![ScheduleEdit::SetProfile(ScheduleProfile::Safe)]
+    );
+
+    // Complete retry save (Complete @ 04:00), then coalesced save (Safe @ 04:00).
+    let after_retry = ScheduleConfig {
+        time: TimeOfDay::new(4, 0).unwrap(),
+        last_scheduled_run_at: None,
+        ..cli_complete
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: retry_rev,
+        result: Ok(sample_status(after_retry.clone(), vec![])),
+    }));
+    assert!(app.schedule.save_in_flight);
+    let after_safe = ScheduleConfig {
+        profile: ScheduleProfile::Safe,
+        ..after_retry
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: safe_rev,
+        result: Ok(sample_status(after_safe, vec![])),
+    }));
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+    assert_eq!(app.schedule.config.profile, ScheduleProfile::Safe);
+    assert_eq!(app.schedule.config.time.hour, 4);
 }

@@ -7,7 +7,7 @@ use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
     BackendStatus, ScheduleConfig, ScheduleFrequency, SchedulerBackendKind,
 };
-use crate::core::schedule::store::{SchedulePaths, write_atomic};
+use crate::core::schedule::store::{SchedulePaths, write_atomic_replacing};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -129,7 +129,15 @@ pub(crate) fn apply_with_rollback(
     }
 
     let prev_plist = read_optional_file(&plist_path)?;
-    write_atomic(&plist_path, plist_xml.as_bytes())?;
+    if let Err(write_err) = write_atomic_replacing(&plist_path, plist_xml.as_bytes()) {
+        let mut rollback_errors = Vec::new();
+        if write_err.replaced_target
+            && let Err(rb_err) = restore_or_remove(&plist_path, prev_plist.as_deref())
+        {
+            rollback_errors.push(rb_err);
+        }
+        return Err(write_err.error.with_rollback_errors(rollback_errors));
+    }
 
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{LAUNCHD_LABEL}");

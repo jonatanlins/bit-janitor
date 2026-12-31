@@ -7,7 +7,7 @@ use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
     BackendStatus, ScheduleConfig, ScheduleFrequency, SchedulerBackendKind,
 };
-use crate::core::schedule::store::{SchedulePaths, write_atomic};
+use crate::core::schedule::store::{SchedulePaths, write_atomic_replacing};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -155,13 +155,26 @@ pub(crate) fn apply_with_rollback(
         false
     };
 
-    write_atomic(&service_path, service_body.as_bytes())?;
-    if let Err(err) = write_atomic(&timer_path, timer_body.as_bytes()) {
+    if let Err(write_err) = write_atomic_replacing(&service_path, service_body.as_bytes()) {
+        let mut rollback_errors = Vec::new();
+        if write_err.replaced_target
+            && let Err(rb_err) = restore_or_remove(&service_path, prev_service.as_deref())
+        {
+            rollback_errors.push(rb_err);
+        }
+        return Err(write_err.error.with_rollback_errors(rollback_errors));
+    }
+    if let Err(write_err) = write_atomic_replacing(&timer_path, timer_body.as_bytes()) {
         let mut rollback_errors = Vec::new();
         if let Err(rb_err) = restore_or_remove(&service_path, prev_service.as_deref()) {
             rollback_errors.push(rb_err);
         }
-        return Err(err.with_rollback_errors(rollback_errors));
+        if write_err.replaced_target
+            && let Err(rb_err) = restore_or_remove(&timer_path, prev_timer.as_deref())
+        {
+            rollback_errors.push(rb_err);
+        }
+        return Err(write_err.error.with_rollback_errors(rollback_errors));
     }
 
     let activate = (|| -> Result<()> {
@@ -230,8 +243,25 @@ pub fn disable(paths: &SchedulePaths, runner: &dyn CommandRunner) -> Result<()> 
     disable_with_rollback(paths, runner).map(|_| ())
 }
 
+/// Rendered systemd unit bodies used to recreate a loaded timer during rollback when its unit
+/// files were already missing on disk before stopping it.
+#[derive(Debug, Clone)]
+pub(crate) struct SystemdFallbackRegistration {
+    pub service_body: Vec<u8>,
+    pub timer_body: Vec<u8>,
+    pub was_enabled: bool,
+}
+
 pub(crate) fn disable_with_rollback(
     paths: &SchedulePaths,
+    runner: &dyn CommandRunner,
+) -> Result<BackendRollback> {
+    disable_with_rollback_with_fallback(paths, None, runner)
+}
+
+pub(crate) fn disable_with_rollback_with_fallback(
+    paths: &SchedulePaths,
+    fallback: Option<&SystemdFallbackRegistration>,
     runner: &dyn CommandRunner,
 ) -> Result<BackendRollback> {
     let (service_path, timer_path, wants_symlink_path) = unit_and_wants_paths(paths)?;
@@ -240,11 +270,7 @@ pub(crate) fn disable_with_rollback(
     let prev_wants_target = fs::read_link(&wants_symlink_path).ok();
     let was_enabled = wants_symlink_path.symlink_metadata().is_ok();
     let had_files = prev_service.is_some() || prev_timer.is_some();
-    let was_active = if prev_timer.is_some() {
-        query_timer_active_state(runner).0
-    } else {
-        false
-    };
+    let was_active = query_timer_active_state(runner).0;
 
     let disabled_ok = run_systemctl_tolerating_missing(
         runner,
@@ -258,15 +284,31 @@ pub(crate) fn disable_with_rollback(
         false
     };
 
-    let rollback = if had_files {
+    let loaded_unit_touched = disabled_ok || stopped_loaded_unit;
+    let restore_service = prev_service.or_else(|| {
+        loaded_unit_touched
+            .then(|| fallback.map(|fb| fb.service_body.clone()))
+            .flatten()
+    });
+    let restore_timer = prev_timer.or_else(|| {
+        loaded_unit_touched
+            .then(|| fallback.map(|fb| fb.timer_body.clone()))
+            .flatten()
+    });
+    let restore_enabled =
+        was_enabled || (loaded_unit_touched && fallback.is_some_and(|fb| fb.was_enabled));
+    let has_restorable_registration = had_files
+        || (loaded_unit_touched && (restore_service.is_some() || restore_timer.is_some()));
+
+    let rollback = if has_restorable_registration {
         BackendRollback::Systemd {
             service_path: service_path.clone(),
             timer_path: timer_path.clone(),
             wants_symlink_path: wants_symlink_path.clone(),
-            prev_service,
-            prev_timer,
+            prev_service: restore_service,
+            prev_timer: restore_timer,
             prev_wants_target,
-            was_enabled,
+            was_enabled: restore_enabled,
             was_active,
         }
     } else {

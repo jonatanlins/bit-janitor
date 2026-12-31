@@ -39,6 +39,7 @@ fn base_config(
         retention: Default::default(),
         excluded_modules: Vec::new(),
         opt_ins: Vec::new(),
+        instance_id: String::new(),
         cadence_generation: 0,
         anchor_date: NaiveDate::from_ymd_opt(anchor.0, anchor.1, anchor.2).unwrap(),
         last_scheduled_run_at: None,
@@ -130,6 +131,13 @@ fn config_validation_and_normalization_enforce_strict_invariants() {
         vec![OptInKind::ContainerVolumes, OptInKind::NixStoreOptimise]
     );
     assert!(cfg.validate().is_ok());
+
+    let mut bad_instance = cfg.clone();
+    bad_instance.instance_id = "bad\nid".to_string();
+    assert!(matches!(
+        bad_instance.validate(),
+        Err(CleanerError::InvalidConfig(_))
+    ));
 
     let mut bad_schema = cfg.clone();
     bad_schema.schema_version = 99;
@@ -418,4 +426,29 @@ fn local_datetime_on_clamps_unvalidated_time_without_panicking() {
         clamped.time(),
         chrono::NaiveTime::from_hms_opt(23, 59, 0).unwrap()
     );
+}
+
+#[test]
+fn schedule_config_deserializes_legacy_json_without_instance_id() {
+    let raw = r#"{
+        "schema_version": 1,
+        "enabled": true,
+        "frequency": "daily",
+        "time": { "hour": 4, "minute": 0 },
+        "weekday": "sun",
+        "day_of_month": 1,
+        "profile": "safe",
+        "retention": {},
+        "excluded_modules": [],
+        "opt_ins": [],
+        "cadence_generation": 1,
+        "anchor_date": "2026-12-29",
+        "updated_at": "2026-12-29T00:00:00Z"
+    }"#;
+    let parsed: ScheduleConfig = serde_json::from_str(raw).expect("legacy config parses");
+    assert_eq!(parsed.instance_id, "");
+    assert!(parsed.validate().is_ok());
+
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert!(!serialized.contains("instance_id"));
 }

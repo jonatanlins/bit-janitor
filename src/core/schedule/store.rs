@@ -146,26 +146,66 @@ fn create_dir_all_durable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically writes `contents` to `path` via a unique sibling temp file + `rename`.
-pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    write_atomic_with_seq(path, contents, &TEMP_FILE_SEQ)
+/// Error returned by checked atomic writes, indicating whether `rename` already replaced target.
+#[derive(Debug)]
+pub(crate) struct AtomicWriteError {
+    pub error: CleanerError,
+    pub replaced_target: bool,
 }
 
+impl AtomicWriteError {
+    fn before_replace(error: CleanerError) -> Self {
+        Self {
+            error,
+            replaced_target: false,
+        }
+    }
+
+    fn after_replace(error: CleanerError) -> Self {
+        Self {
+            error,
+            replaced_target: true,
+        }
+    }
+}
+
+/// Atomically writes `contents` to `path` via a unique sibling temp file + `rename`.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    write_atomic_replacing(path, contents).map_err(|err| err.error)
+}
+
+pub(crate) fn write_atomic_replacing(
+    path: &Path,
+    contents: &[u8],
+) -> std::result::Result<(), AtomicWriteError> {
+    write_atomic_checked(path, contents, &TEMP_FILE_SEQ)
+}
+
+#[cfg(test)]
 pub(crate) fn write_atomic_with_seq(
     path: &Path,
     contents: &[u8],
     seq_counter: &AtomicU64,
 ) -> Result<()> {
+    write_atomic_checked(path, contents, seq_counter).map_err(|err| err.error)
+}
+
+pub(crate) fn write_atomic_checked(
+    path: &Path,
+    contents: &[u8],
+    seq_counter: &AtomicU64,
+) -> std::result::Result<(), AtomicWriteError> {
     let parent = path.parent().ok_or_else(|| {
-        CleanerError::InvalidConfig(format!(
+        AtomicWriteError::before_replace(CleanerError::InvalidConfig(format!(
             "cannot atomically write path without parent directory: {}",
             path.display()
-        ))
+        )))
     })?;
-    create_dir_all_durable(parent)?;
+    create_dir_all_durable(parent).map_err(AtomicWriteError::before_replace)?;
 
     let (tmp_path, mut file) =
-        create_unique_temp_file(parent, ".bit-janitor-atomic", None, seq_counter)?;
+        create_unique_temp_file(parent, ".bit-janitor-atomic", None, seq_counter)
+            .map_err(AtomicWriteError::before_replace)?;
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(contents)?;
         file.sync_all()?;
@@ -175,15 +215,55 @@ pub(crate) fn write_atomic_with_seq(
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(CleanerError::io(&tmp_path, err));
+        return Err(AtomicWriteError::before_replace(CleanerError::io(
+            &tmp_path, err,
+        )));
     }
 
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(CleanerError::io(path, err));
+        return Err(AtomicWriteError::before_replace(CleanerError::io(
+            path, err,
+        )));
     }
-    sync_dir(parent)?;
+    sync_dir(parent).map_err(AtomicWriteError::after_replace)?;
     Ok(())
+}
+
+/// Reads a file's raw bytes if present, returning `Ok(None)` on `ErrorKind::NotFound`.
+pub(crate) fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CleanerError::io(path, err)),
+    }
+}
+
+/// Restores `path` to its prior bytes or removes it (syncing the parent directory) when absent.
+pub(crate) fn restore_optional_file(
+    path: &Path,
+    previous: Option<&[u8]>,
+) -> std::result::Result<(), String> {
+    match previous {
+        Some(bytes) => write_atomic(path, bytes)
+            .map_err(|err| format!("failed to restore {}: {err}", path.display())),
+        None => {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("failed to remove {}: {err}", path.display())),
+            }
+            if let Some(parent) = path.parent() {
+                sync_dir(parent).map_err(|err| {
+                    format!(
+                        "failed to sync parent directory after removing {}: {err}",
+                        path.display()
+                    )
+                })?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Writes a mode-`0600` temporary file inside `dir` and returns its path.
@@ -272,11 +352,21 @@ pub fn load_config(path: &Path) -> Result<Option<ScheduleConfig>> {
 
 /// Validates and atomically writes `config` to `path` as pretty-printed JSON.
 pub fn save_config(path: &Path, config: &ScheduleConfig) -> Result<()> {
-    config.validate()?;
+    save_config_checked(path, config).map_err(|err| err.error)
+}
+
+pub(crate) fn save_config_checked(
+    path: &Path,
+    config: &ScheduleConfig,
+) -> std::result::Result<(), AtomicWriteError> {
+    config
+        .validate()
+        .map_err(AtomicWriteError::before_replace)?;
     let mut json = serde_json::to_string_pretty(config)
-        .map_err(|err| CleanerError::SerializationError(format!("schedule config: {err}")))?;
+        .map_err(|err| CleanerError::SerializationError(format!("schedule config: {err}")))
+        .map_err(AtomicWriteError::before_replace)?;
     json.push('\n');
-    write_atomic(path, json.as_bytes())
+    write_atomic_replacing(path, json.as_bytes())
 }
 
 /// Loads scheduled clean history entries (newest first) from `path`.
