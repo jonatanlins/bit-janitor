@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -1198,6 +1199,116 @@ fn update_and_apply_serializes_with_config_lock_and_preserves_concurrent_disable
 }
 
 #[test]
+fn history_append_and_clear_serialize_on_history_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let caps = HostCapabilities::linux(LinuxDistro::Other);
+    let runtime =
+        ScheduleRuntime::for_test(caps, host_paths, PathBuf::from("/usr/bin/bit-janitor")).unwrap();
+
+    let history_lock_path = runtime.paths.history_lock_file();
+    assert_ne!(history_lock_path, runtime.paths.lock_file);
+    assert_ne!(history_lock_path, runtime.paths.config_lock_file());
+    assert_eq!(
+        history_lock_path,
+        runtime
+            .paths
+            .history_file
+            .with_file_name("schedule-history.lock")
+    );
+
+    let make_entry = |ts| {
+        build_history_entry(HistoryBuildInput {
+            started_at: ts,
+            finished_at: ts,
+            duration_ms: 10,
+            trigger: ScheduleTrigger::Scheduled,
+            profile: ScheduleProfile::Safe,
+            dry_run: false,
+            reports: &[],
+            scan_failures: Vec::new(),
+        })
+    };
+
+    let old_entry = make_entry(Utc.with_ymd_and_hms(2026, 12, 29, 3, 0, 0).unwrap());
+    let new_entry = make_entry(Utc.with_ymd_and_hms(2026, 12, 30, 3, 0, 0).unwrap());
+    append_history_entry(&runtime.paths.history_file, old_entry.clone()).unwrap();
+
+    // Holding schedule-history.lock blocks append_history_entry; once a clear finishes before
+    // release, the subsequent append must NOT restore the cleared old entry.
+    let guard = acquire_history_lock(&history_lock_path).unwrap();
+    let (append_started_tx, append_started_rx) = mpsc::channel();
+    let (append_done_tx, append_done_rx) = mpsc::channel();
+    let history_path = runtime.paths.history_file.clone();
+    let entry_for_thread = new_entry.clone();
+    let append_handle = thread::spawn(move || {
+        append_started_tx.send(()).unwrap();
+        let res = append_history_entry(&history_path, entry_for_thread);
+        append_done_tx.send(res).unwrap();
+    });
+
+    append_started_rx.recv().unwrap();
+    assert!(
+        append_done_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "append_history_entry must wait for schedule-history.lock"
+    );
+
+    let cleared = ScheduleHistoryFile {
+        schema_version: SCHEDULE_SCHEMA_VERSION,
+        entries: Vec::new(),
+    };
+    let cleared_json = serde_json::to_vec_pretty(&cleared).unwrap();
+    write_atomic(&runtime.paths.history_file, &cleared_json).unwrap();
+    drop(guard);
+
+    let appended = append_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("append_history_entry should finish once schedule-history.lock is released")
+        .unwrap();
+    append_handle.join().unwrap();
+
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0].id, new_entry.id);
+    let persisted = load_history(&runtime.paths.history_file).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, new_entry.id);
+    assert_ne!(persisted[0].id, old_entry.id);
+
+    // Holding schedule-history.lock also blocks clear_history until release.
+    let guard = acquire_history_lock(&history_lock_path).unwrap();
+    let (clear_started_tx, clear_started_rx) = mpsc::channel();
+    let (clear_done_tx, clear_done_rx) = mpsc::channel();
+    let rt_clear = runtime.clone();
+    let clear_handle = thread::spawn(move || {
+        clear_started_tx.send(()).unwrap();
+        let res = clear_history(&rt_clear);
+        clear_done_tx.send(res).unwrap();
+    });
+
+    clear_started_rx.recv().unwrap();
+    assert!(
+        clear_done_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "clear_history must wait for schedule-history.lock"
+    );
+    drop(guard);
+
+    clear_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("clear_history should finish once schedule-history.lock is released")
+        .unwrap();
+    clear_handle.join().unwrap();
+    assert!(
+        load_history(&runtime.paths.history_file)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn save_and_apply_fails_before_backend_or_config_mutation_when_history_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
     let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
@@ -1501,18 +1612,22 @@ fn switching_from_systemd_to_cron_removes_stale_unit_files_and_wants_symlink() {
     let wants_dir = unit_dir.join("timers.target.wants");
     fs::create_dir_all(&wants_dir).unwrap();
     let wants_link = wants_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    if wants_link.symlink_metadata().is_ok() {
+        fs::remove_file(&wants_link).unwrap();
+    }
     symlink(&timer_path, &wants_link).unwrap();
     assert!(service_path.is_file());
     assert!(timer_path.is_file());
     assert!(fs::symlink_metadata(&wants_link).is_ok());
 
-    // 2. systemd --user becomes unreachable; saving Weekly switches to cron and cleans unit files
+    // 2. Host has no booted systemd runtime; saving Weekly switches to cron and cleans unit files
+    let non_systemd_runtime = runtime.clone().with_systemd_runtime(false);
     runner.set_systemd_reachable(false);
     runner.clear_recorded();
     cfg.frequency = ScheduleFrequency::Weekly;
     cfg.weekday = Weekday::Wed;
     cfg.time = TimeOfDay::new(5, 15).unwrap();
-    let cron_status = save_and_apply(&runtime, &runner, cfg).unwrap();
+    let cron_status = save_and_apply(&non_systemd_runtime, &runner, cfg).unwrap();
     assert_eq!(cron_status.backend.backend, SchedulerBackendKind::Cron);
     assert!(cron_status.backend.installed);
     assert!(cron_status.backend.active);
@@ -1528,13 +1643,9 @@ fn switching_from_systemd_to_cron_removes_stale_unit_files_and_wants_symlink() {
         .into_iter()
         .filter(|(prog, _)| prog == "systemctl")
         .collect();
-    assert_eq!(
-        systemctl_calls,
-        vec![(
-            "systemctl".to_string(),
-            vec!["--user".to_string(), "show-environment".to_string()],
-        )],
-        "stale unit cleanup must NOT invoke systemctl beyond backend detection"
+    assert!(
+        systemctl_calls.is_empty(),
+        "stale unit cleanup on a non-systemd host must NOT invoke systemctl: {systemctl_calls:?}"
     );
 }
 
@@ -1642,19 +1753,23 @@ fn disable_and_saving_disabled_clean_up_stale_alternate_backend() {
     fs::write(&service_path, "service").unwrap();
     fs::write(&timer_path, "timer").unwrap();
     let wants_link = wants_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    if wants_link.symlink_metadata().is_ok() {
+        fs::remove_file(&wants_link).unwrap();
+    }
     symlink(&timer_path, &wants_link).unwrap();
 
+    let non_systemd_runtime = runtime.clone().with_systemd_runtime(false);
     runner.set_systemd_reachable(false);
     let mut cfg = ScheduleConfig::default_at(now);
     cfg.enabled = false;
-    save_and_apply(&runtime, &runner, cfg).unwrap();
+    save_and_apply(&non_systemd_runtime, &runner, cfg).unwrap();
     assert!(!service_path.exists());
     assert!(!timer_path.exists());
     assert!(fs::symlink_metadata(&wants_link).is_err());
 }
 
 type CommandHook = Box<dyn FnOnce() + Send>;
-type CommandMatcher = Box<dyn Fn(&str, &[&str]) -> bool + Send>;
+type CommandMatcher = Box<dyn Fn(&str, &[&str]) -> bool + Send + Sync>;
 
 /// Stateful mock runner covering `systemctl --user`, `crontab` (distinguishing absent crontab
 /// from an empty existing crontab), and `launchctl`, with an optional one-shot hook that fires
@@ -1664,6 +1779,7 @@ struct TransactionalMockRunner {
     has_systemctl: bool,
     has_crontab: bool,
     has_launchctl: bool,
+    systemd_active: Mutex<String>,
     crontab: Mutex<Option<String>>,
     recorded: Mutex<Vec<(String, Vec<String>)>>,
     trigger: Mutex<Option<(CommandMatcher, CommandHook)>>,
@@ -1675,6 +1791,7 @@ impl TransactionalMockRunner {
             has_systemctl: true,
             has_crontab: false,
             has_launchctl: false,
+            systemd_active: Mutex::new("active\n".to_string()),
             crontab: Mutex::new(None),
             recorded: Mutex::new(Vec::new()),
             trigger: Mutex::new(None),
@@ -1686,6 +1803,7 @@ impl TransactionalMockRunner {
             has_systemctl: false,
             has_crontab: true,
             has_launchctl: false,
+            systemd_active: Mutex::new("active\n".to_string()),
             crontab: Mutex::new(initial_crontab.map(str::to_string)),
             recorded: Mutex::new(Vec::new()),
             trigger: Mutex::new(None),
@@ -1697,16 +1815,21 @@ impl TransactionalMockRunner {
             has_systemctl: false,
             has_crontab: false,
             has_launchctl: true,
+            systemd_active: Mutex::new("active\n".to_string()),
             crontab: Mutex::new(None),
             recorded: Mutex::new(Vec::new()),
             trigger: Mutex::new(None),
         }
     }
 
+    fn set_systemd_active(&self, state: &str) {
+        *self.systemd_active.lock().unwrap() = state.to_string();
+    }
+
     fn fail_save_config_on(
         &self,
         config_file: PathBuf,
-        matcher: impl Fn(&str, &[&str]) -> bool + Send + 'static,
+        matcher: impl Fn(&str, &[&str]) -> bool + Send + Sync + 'static,
     ) {
         *self.trigger.lock().unwrap() = Some((
             Box::new(matcher),
@@ -1769,9 +1892,9 @@ impl CommandRunner for TransactionalMockRunner {
                 ["--user", "is-enabled", systemd::SYSTEMD_TIMER_NAME] => {
                     Ok(CommandOutput::ok("enabled\n"))
                 }
-                ["--user", "is-active", systemd::SYSTEMD_TIMER_NAME] => {
-                    Ok(CommandOutput::ok("active\n"))
-                }
+                ["--user", "is-active", systemd::SYSTEMD_TIMER_NAME] => Ok(CommandOutput::ok(
+                    self.systemd_active.lock().unwrap().clone(),
+                )),
                 ["--user", ..] => Ok(CommandOutput::ok("")),
                 _ => Err(CleanerError::CommandNotFound {
                     program: program.to_string(),
@@ -2001,6 +2124,9 @@ fn save_and_apply_rolls_back_cron_and_stale_systemd_when_save_config_fails() {
     fs::write(&service_path, "stale-service-body").unwrap();
     fs::write(&timer_path, "stale-timer-body").unwrap();
     let wants_link = wants_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    if wants_link.symlink_metadata().is_ok() {
+        fs::remove_file(&wants_link).unwrap();
+    }
     symlink(&timer_path, &wants_link).unwrap();
 
     let existing_job = "0 1 * * * /usr/local/bin/backup.sh\n";
@@ -2197,6 +2323,14 @@ fn happy_path_save_and_disable_issue_no_extra_scheduler_commands() {
                 "systemctl".to_string(),
                 vec![
                     "--user".to_string(),
+                    "is-active".to_string(),
+                    systemd::SYSTEMD_TIMER_NAME.to_string(),
+                ],
+            ),
+            (
+                "systemctl".to_string(),
+                vec![
+                    "--user".to_string(),
                     "disable".to_string(),
                     "--now".to_string(),
                     systemd::SYSTEMD_TIMER_NAME.to_string(),
@@ -2299,4 +2433,838 @@ fn happy_path_save_and_disable_issue_no_extra_scheduler_commands() {
             vec!["bootout".to_string(), service]
         )]
     );
+}
+
+enum RollbackFault {
+    NonZero { status_code: i32, stderr: String },
+    Error(String),
+}
+
+struct RollbackFailureMockRunner {
+    inner: TransactionalMockRunner,
+    armed: Arc<AtomicBool>,
+    match_cmd: CommandMatcher,
+    fault: RollbackFault,
+}
+
+impl RollbackFailureMockRunner {
+    fn new(
+        inner: TransactionalMockRunner,
+        match_cmd: impl Fn(&str, &[&str]) -> bool + Send + Sync + 'static,
+        fault: RollbackFault,
+    ) -> Self {
+        Self {
+            inner,
+            armed: Arc::new(AtomicBool::new(false)),
+            match_cmd: Box::new(match_cmd),
+            fault,
+        }
+    }
+
+    fn fail_save_config_and_arm_on(
+        &self,
+        config_file: PathBuf,
+        matcher: impl Fn(&str, &[&str]) -> bool + Send + Sync + 'static,
+    ) {
+        let armed = Arc::clone(&self.armed);
+        *self.inner.trigger.lock().unwrap() = Some((
+            Box::new(matcher),
+            Box::new(move || {
+                if config_file.is_file() {
+                    fs::remove_file(&config_file).unwrap();
+                }
+                fs::create_dir_all(&config_file).unwrap();
+                armed.store(true, Ordering::SeqCst);
+            }),
+        ));
+    }
+}
+
+impl CommandRunner for RollbackFailureMockRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        let out = self.run_allow_nonzero(program, args)?;
+        if !out.success() {
+            return Err(CleanerError::CommandFailed {
+                program: program.to_string(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                status: Some(out.status_code),
+                stderr: out.combined().trim().to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        if self.armed.load(Ordering::SeqCst) && (self.match_cmd)(program, args) {
+            self.inner.recorded.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            return match &self.fault {
+                RollbackFault::NonZero {
+                    status_code,
+                    stderr,
+                } => Ok(CommandOutput {
+                    status_code: *status_code,
+                    stdout: String::new(),
+                    stderr: stderr.clone(),
+                }),
+                RollbackFault::Error(msg) => Err(CleanerError::CommandFailed {
+                    program: program.to_string(),
+                    args: args.iter().map(|s| (*s).to_string()).collect(),
+                    status: None,
+                    stderr: msg.clone(),
+                }),
+            };
+        }
+        self.inner.run_allow_nonzero(program, args)
+    }
+
+    fn run_privileged_tasks(&self, tasks: &[PrivilegedTask]) -> Result<Vec<PrivilegedTaskOutcome>> {
+        self.inner.run_privileged_tasks(tasks)
+    }
+
+    fn command_exists(&self, program: &str) -> bool {
+        self.inner.command_exists(program)
+    }
+}
+
+#[test]
+fn rollback_failures_are_wrapped_with_primary_config_error() {
+    let now = local_dt(2026, 12, 29, 14, 0);
+
+    // 1. save_and_apply on systemd: daemon-reload exits nonzero during rollback
+    let tmp_sys = tempfile::tempdir().unwrap();
+    let rt_sys = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_sys.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+    let unit_dir = rt_sys.paths.systemd_user_dir.as_ref().unwrap();
+    let service_path = unit_dir.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_path = unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+
+    let sys_runner = RollbackFailureMockRunner::new(
+        TransactionalMockRunner::systemd_only(),
+        |prog, args| prog == "systemctl" && args == ["--user", "daemon-reload"],
+        RollbackFault::NonZero {
+            status_code: 1,
+            stderr: "bus disconnected".to_string(),
+        },
+    );
+    sys_runner.fail_save_config_and_arm_on(rt_sys.paths.config_file.clone(), |prog, args| {
+        prog == "systemctl" && args == ["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    });
+
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    let err_sys = save_and_apply(&rt_sys, &sys_runner, cfg.clone())
+        .expect_err("failed config save with failed rollback must return RollbackFailed");
+    let rendered_sys = err_sys.to_string();
+    assert!(matches!(
+        err_sys,
+        CleanerError::RollbackFailed {
+            ref primary,
+            ref rollback_errors,
+        } if matches!(primary.as_ref(), CleanerError::Io { .. })
+            && rollback_errors
+                .iter()
+                .any(|e| e.contains("daemon-reload") && e.contains("bus disconnected"))
+    ));
+    assert!(rendered_sys.contains(&rt_sys.paths.config_file.display().to_string()));
+    assert!(rendered_sys.contains("rollback also failed:"));
+    assert!(rendered_sys.contains("bus disconnected"));
+    assert!(!service_path.exists());
+    assert!(!timer_path.exists());
+
+    // 2. disable on systemd: daemon-reload returns Err during rollback; enable --now still runs
+    let tmp_dis = tempfile::tempdir().unwrap();
+    let rt_dis = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_dis.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+    let dis_unit_dir = rt_dis.paths.systemd_user_dir.as_ref().unwrap();
+    let dis_timer = dis_unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    let dis_wants_dir = dis_unit_dir.join("timers.target.wants");
+    let dis_wants_link = dis_wants_dir.join(systemd::SYSTEMD_TIMER_NAME);
+
+    let dis_runner = RollbackFailureMockRunner::new(
+        TransactionalMockRunner::systemd_only(),
+        |prog, args| prog == "systemctl" && args == ["--user", "daemon-reload"],
+        RollbackFault::Error("systemctl crashed".to_string()),
+    );
+    save_and_apply(&rt_dis, &dis_runner.inner, cfg.clone()).unwrap();
+    fs::create_dir_all(&dis_wants_dir).unwrap();
+    symlink(&dis_timer, &dis_wants_link).unwrap();
+    dis_runner.inner.clear_recorded();
+    dis_runner.fail_save_config_and_arm_on(rt_dis.paths.config_file.clone(), |prog, args| {
+        prog == "systemctl" && args == ["--user", "daemon-reload"]
+    });
+
+    let err_dis = disable(&rt_dis, &dis_runner)
+        .expect_err("failed disable config save with failed rollback must return RollbackFailed");
+    let rendered_dis = err_dis.to_string();
+    assert!(matches!(
+        err_dis,
+        CleanerError::RollbackFailed {
+            ref primary,
+            ref rollback_errors,
+        } if matches!(primary.as_ref(), CleanerError::Io { .. })
+            && rollback_errors
+                .iter()
+                .any(|e| e.contains("daemon-reload") && e.contains("systemctl crashed"))
+    ));
+    assert!(rendered_dis.contains(&rt_dis.paths.config_file.display().to_string()));
+    assert!(rendered_dis.contains("systemctl crashed"));
+    let dis_cmds = dis_runner.inner.recorded_commands();
+    let first_reload = dis_cmds
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("disable daemon-reload");
+    let rb_cmds = &dis_cmds[(first_reload + 1)..];
+    assert!(
+        rb_cmds
+            .iter()
+            .any(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+    );
+    assert!(rb_cmds.iter().any(|(p, a)| {
+        p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    }));
+
+    // 3. save_and_apply on launchd: bootstrap exits nonzero during rollback after plist restore
+    let tmp_mac = tempfile::tempdir().unwrap();
+    let rt_mac = ScheduleRuntime::for_test(
+        HostCapabilities::macos(),
+        HostPaths::for_home(HostPlatform::MacOs, tmp_mac.path().to_path_buf()),
+        PathBuf::from("/opt/homebrew/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_uid(501)
+    .with_now(now);
+    let plist_path = rt_mac
+        .paths
+        .launch_agents_dir
+        .as_ref()
+        .unwrap()
+        .join(launchd::LAUNCHD_PLIST_NAME);
+
+    let mac_runner = RollbackFailureMockRunner::new(
+        TransactionalMockRunner::launchd_only(),
+        |prog, args| prog == "launchctl" && args.first() == Some(&"bootstrap"),
+        RollbackFault::NonZero {
+            status_code: 5,
+            stderr: "Input/output error".to_string(),
+        },
+    );
+    save_and_apply(&rt_mac, &mac_runner.inner, cfg.clone()).unwrap();
+    let prior_plist = fs::read_to_string(&plist_path).unwrap();
+    mac_runner.fail_save_config_and_arm_on(rt_mac.paths.config_file.clone(), |prog, args| {
+        prog == "launchctl" && args.first() == Some(&"bootstrap")
+    });
+
+    let mut weekly = cfg.clone();
+    weekly.frequency = ScheduleFrequency::Weekly;
+    weekly.weekday = Weekday::Thu;
+    let err_mac = save_and_apply(&rt_mac, &mac_runner, weekly)
+        .expect_err("failed launchd config save with failed rollback must return RollbackFailed");
+    let rendered_mac = err_mac.to_string();
+    assert!(matches!(
+        err_mac,
+        CleanerError::RollbackFailed {
+            ref primary,
+            ref rollback_errors,
+        } if matches!(primary.as_ref(), CleanerError::Io { .. })
+            && rollback_errors
+                .iter()
+                .any(|e| e.contains("bootstrap") && e.contains("Input/output error"))
+    ));
+    assert!(rendered_mac.contains(&rt_mac.paths.config_file.display().to_string()));
+    assert!(rendered_mac.contains("Input/output error"));
+    assert_eq!(fs::read_to_string(&plist_path).unwrap(), prior_plist);
+
+    // 4. launchd rollback tolerates idempotent bootout exit 3 (not loaded) on fresh install
+    let tmp_mac_fresh = tempfile::tempdir().unwrap();
+    let rt_mac_fresh = ScheduleRuntime::for_test(
+        HostCapabilities::macos(),
+        HostPaths::for_home(HostPlatform::MacOs, tmp_mac_fresh.path().to_path_buf()),
+        PathBuf::from("/opt/homebrew/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_uid(501)
+    .with_now(now);
+    let fresh_plist_path = rt_mac_fresh
+        .paths
+        .launch_agents_dir
+        .as_ref()
+        .unwrap()
+        .join(launchd::LAUNCHD_PLIST_NAME);
+    let mac_fresh_runner = RollbackFailureMockRunner::new(
+        TransactionalMockRunner::launchd_only(),
+        |prog, args| prog == "launchctl" && args.first() == Some(&"bootout"),
+        RollbackFault::NonZero {
+            status_code: 3,
+            stderr: "No such process".to_string(),
+        },
+    );
+    mac_fresh_runner
+        .fail_save_config_and_arm_on(rt_mac_fresh.paths.config_file.clone(), |prog, args| {
+            prog == "launchctl" && args.first() == Some(&"bootstrap")
+        });
+    let err_mac_fresh = save_and_apply(&rt_mac_fresh, &mac_fresh_runner, cfg)
+        .expect_err("failed config save must return original Io error");
+    assert!(matches!(err_mac_fresh, CleanerError::Io { .. }));
+    assert!(!fresh_plist_path.exists());
+}
+
+#[test]
+fn systemd_rollback_restores_enablement_and_activity_independently() {
+    let now = local_dt(2026, 12, 29, 14, 0);
+
+    // 1. Enabled-but-inactive timer: rollback on disable runs `enable` + `stop`, never
+    //    `enable --now` or `start`.
+    let tmp_en_inact = tempfile::tempdir().unwrap();
+    let rt_en_inact = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_en_inact.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let unit_dir_1 = rt_en_inact.paths.systemd_user_dir.as_ref().unwrap();
+    let service_1 = unit_dir_1.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_1 = unit_dir_1.join(systemd::SYSTEMD_TIMER_NAME);
+    let wants_dir_1 = unit_dir_1.join("timers.target.wants");
+    let wants_link_1 = wants_dir_1.join(systemd::SYSTEMD_TIMER_NAME);
+
+    let runner_1 = TransactionalMockRunner::systemd_only();
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(3, 0).unwrap();
+    save_and_apply(&rt_en_inact, &runner_1, cfg.clone()).unwrap();
+    fs::create_dir_all(&wants_dir_1).unwrap();
+    symlink(&timer_1, &wants_link_1).unwrap();
+    let prior_service_1 = fs::read_to_string(&service_1).unwrap();
+    let prior_timer_1 = fs::read_to_string(&timer_1).unwrap();
+
+    runner_1.set_systemd_active("inactive\n");
+    runner_1.clear_recorded();
+    runner_1.fail_save_config_on(rt_en_inact.paths.config_file.clone(), |prog, args| {
+        prog == "systemctl" && args == ["--user", "daemon-reload"]
+    });
+
+    let err_1 = disable(&rt_en_inact, &runner_1)
+        .expect_err("save_config failure on disable must return an error");
+    assert!(matches!(err_1, CleanerError::Io { .. }));
+    assert_eq!(fs::read_to_string(&service_1).unwrap(), prior_service_1);
+    assert_eq!(fs::read_to_string(&timer_1).unwrap(), prior_timer_1);
+    assert_eq!(fs::read_link(&wants_link_1).unwrap(), timer_1);
+
+    let cmds_1 = runner_1.recorded_commands();
+    let first_reload_1 = cmds_1
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("disable daemon-reload");
+    let rb_cmds_1 = &cmds_1[(first_reload_1 + 1)..];
+    let rb_reload_1 = rb_cmds_1
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("rollback daemon-reload");
+    let rb_enable_1 = rb_cmds_1
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback enable");
+    let rb_stop_1 = rb_cmds_1
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "stop", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback stop");
+    assert!(rb_reload_1 < rb_enable_1);
+    assert!(rb_reload_1 < rb_stop_1);
+    assert!(
+        !rb_cmds_1.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        }),
+        "rollback of enabled-but-inactive timer must never run enable --now: {rb_cmds_1:?}"
+    );
+    assert!(
+        !rb_cmds_1.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "start", systemd::SYSTEMD_TIMER_NAME]
+        }),
+        "rollback of enabled-but-inactive timer must never run start: {rb_cmds_1:?}"
+    );
+
+    // 2. Disabled-but-active timer: rollback on non-cadence save_and_apply (reset_timer_state = false)
+    //    captures activity beforehand and runs `disable` + `start`, never `enable` or `enable --now`.
+    let tmp_dis_act = tempfile::tempdir().unwrap();
+    let rt_dis_act = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_dis_act.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let unit_dir_2 = rt_dis_act.paths.systemd_user_dir.as_ref().unwrap();
+    let service_2 = unit_dir_2.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_2 = unit_dir_2.join(systemd::SYSTEMD_TIMER_NAME);
+    let wants_link_2 = unit_dir_2
+        .join("timers.target.wants")
+        .join(systemd::SYSTEMD_TIMER_NAME);
+
+    let runner_2 = TransactionalMockRunner::systemd_only();
+    save_and_apply(&rt_dis_act, &runner_2, cfg.clone()).unwrap();
+    let prior_service_2 = fs::read_to_string(&service_2).unwrap();
+    let prior_timer_2 = fs::read_to_string(&timer_2).unwrap();
+    assert!(fs::symlink_metadata(&wants_link_2).is_err());
+
+    runner_2.clear_recorded();
+    runner_2.fail_save_config_on(rt_dis_act.paths.config_file.clone(), |prog, args| {
+        prog == "systemctl" && args == ["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    });
+
+    let mut excl_cfg = cfg.clone();
+    excl_cfg.excluded_modules = vec!["trash".to_string()];
+    let err_2 = save_and_apply(&rt_dis_act, &runner_2, excl_cfg)
+        .expect_err("save_config failure on non-cadence update must return an error");
+    assert!(matches!(err_2, CleanerError::Io { .. }));
+    assert_eq!(fs::read_to_string(&service_2).unwrap(), prior_service_2);
+    assert_eq!(fs::read_to_string(&timer_2).unwrap(), prior_timer_2);
+    assert!(fs::symlink_metadata(&wants_link_2).is_err());
+
+    let cmds_2 = runner_2.recorded_commands();
+    let first_enable_2 = cmds_2
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("apply enable --now");
+    let pre_apply_cmds_2 = &cmds_2[..first_enable_2];
+    assert!(
+        pre_apply_cmds_2.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME]
+        }),
+        "apply_with_rollback must query is-active even when reset_timer_state is false"
+    );
+    let rb_cmds_2 = &cmds_2[(first_enable_2 + 1)..];
+    let rb_reload_2 = rb_cmds_2
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("rollback daemon-reload");
+    let rb_disable_2 = rb_cmds_2
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "disable", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback disable");
+    let rb_start_2 = rb_cmds_2
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "start", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback start");
+    assert!(rb_reload_2 < rb_disable_2);
+    assert!(rb_reload_2 < rb_start_2);
+    assert!(
+        !rb_cmds_2.iter().any(|(p, a)| {
+            p == "systemctl"
+                && (a == &["--user", "enable", systemd::SYSTEMD_TIMER_NAME]
+                    || a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME])
+        }),
+        "rollback of disabled-but-active timer must never run enable: {rb_cmds_2:?}"
+    );
+
+    // 3. Enabled-and-active timer: rollback on disable runs `enable --now`.
+    let tmp_en_act = tempfile::tempdir().unwrap();
+    let rt_en_act = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        HostPaths::for_home(HostPlatform::Linux, tmp_en_act.path().to_path_buf()),
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let unit_dir_3 = rt_en_act.paths.systemd_user_dir.as_ref().unwrap();
+    let service_3 = unit_dir_3.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_3 = unit_dir_3.join(systemd::SYSTEMD_TIMER_NAME);
+    let wants_dir_3 = unit_dir_3.join("timers.target.wants");
+    let wants_link_3 = wants_dir_3.join(systemd::SYSTEMD_TIMER_NAME);
+
+    let runner_3 = TransactionalMockRunner::systemd_only();
+    save_and_apply(&rt_en_act, &runner_3, cfg).unwrap();
+    fs::create_dir_all(&wants_dir_3).unwrap();
+    symlink(&timer_3, &wants_link_3).unwrap();
+    let prior_service_3 = fs::read_to_string(&service_3).unwrap();
+    let prior_timer_3 = fs::read_to_string(&timer_3).unwrap();
+
+    runner_3.clear_recorded();
+    runner_3.fail_save_config_on(rt_en_act.paths.config_file.clone(), |prog, args| {
+        prog == "systemctl" && args == ["--user", "daemon-reload"]
+    });
+
+    let err_3 = disable(&rt_en_act, &runner_3)
+        .expect_err("save_config failure on disable must return an error");
+    assert!(matches!(err_3, CleanerError::Io { .. }));
+    assert_eq!(fs::read_to_string(&service_3).unwrap(), prior_service_3);
+    assert_eq!(fs::read_to_string(&timer_3).unwrap(), prior_timer_3);
+    assert_eq!(fs::read_link(&wants_link_3).unwrap(), timer_3);
+
+    let cmds_3 = runner_3.recorded_commands();
+    let first_reload_3 = cmds_3
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("disable daemon-reload");
+    let rb_cmds_3 = &cmds_3[(first_reload_3 + 1)..];
+    let rb_reload_3 = rb_cmds_3
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("rollback daemon-reload");
+    let rb_enable_now_3 = rb_cmds_3
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback enable --now");
+    assert!(rb_reload_3 < rb_enable_now_3);
+    assert!(
+        !rb_cmds_3.iter().any(|(p, a)| {
+            p == "systemctl"
+                && (a == &["--user", "enable", systemd::SYSTEMD_TIMER_NAME]
+                    || a == &["--user", "stop", systemd::SYSTEMD_TIMER_NAME]
+                    || a == &["--user", "disable", systemd::SYSTEMD_TIMER_NAME]
+                    || a == &["--user", "start", systemd::SYSTEMD_TIMER_NAME])
+        }),
+        "rollback of enabled-and-active timer should only run enable --now: {rb_cmds_3:?}"
+    );
+}
+
+struct BootedSystemdCronFallbackRunner {
+    has_systemctl: bool,
+    disable_result: Option<(i32, String)>,
+    crontab: Mutex<String>,
+    recorded: Mutex<Vec<(String, Vec<String>)>>,
+    watch_paths: Vec<PathBuf>,
+    files_existed_on_disable: Mutex<Option<bool>>,
+}
+
+impl BootedSystemdCronFallbackRunner {
+    fn new(
+        has_systemctl: bool,
+        disable_result: Option<(i32, String)>,
+        initial_crontab: &str,
+        watch_paths: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            has_systemctl,
+            disable_result,
+            crontab: Mutex::new(initial_crontab.to_string()),
+            recorded: Mutex::new(Vec::new()),
+            watch_paths,
+            files_existed_on_disable: Mutex::new(None),
+        }
+    }
+
+    fn current_crontab(&self) -> String {
+        self.crontab.lock().unwrap().clone()
+    }
+
+    fn recorded_commands(&self) -> Vec<(String, Vec<String>)> {
+        self.recorded.lock().unwrap().clone()
+    }
+
+    fn clear_recorded(&self) {
+        self.recorded.lock().unwrap().clear();
+    }
+
+    fn files_existed_on_disable(&self) -> Option<bool> {
+        *self.files_existed_on_disable.lock().unwrap()
+    }
+}
+
+impl CommandRunner for BootedSystemdCronFallbackRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        let out = self.run_allow_nonzero(program, args)?;
+        if !out.success() {
+            return Err(CleanerError::CommandFailed {
+                program: program.to_string(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                status: Some(out.status_code),
+                stderr: out.combined().trim().to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        self.recorded.lock().unwrap().push((
+            program.to_string(),
+            args.iter().map(|s| (*s).to_string()).collect(),
+        ));
+        match program {
+            "systemctl" => match args {
+                ["--user", "show-environment"] => Ok(CommandOutput {
+                    status_code: 1,
+                    stdout: String::new(),
+                    stderr: "Failed to connect to bus: No medium found".to_string(),
+                }),
+                ["--user", "is-active", systemd::SYSTEMD_TIMER_NAME] => {
+                    Ok(CommandOutput::ok("active\n"))
+                }
+                ["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME] => {
+                    let all_exist = self
+                        .watch_paths
+                        .iter()
+                        .all(|p| p.symlink_metadata().is_ok());
+                    *self.files_existed_on_disable.lock().unwrap() = Some(all_exist);
+                    match &self.disable_result {
+                        Some((status_code, stderr)) => Ok(CommandOutput {
+                            status_code: *status_code,
+                            stdout: String::new(),
+                            stderr: stderr.clone(),
+                        }),
+                        None => Ok(CommandOutput::ok("")),
+                    }
+                }
+                ["--user", ..] => Ok(CommandOutput::ok("")),
+                _ => Err(CleanerError::CommandNotFound {
+                    program: program.to_string(),
+                }),
+            },
+            "crontab" => match args {
+                ["-l"] => Ok(CommandOutput::ok(self.crontab.lock().unwrap().clone())),
+                ["-r"] => {
+                    self.crontab.lock().unwrap().clear();
+                    Ok(CommandOutput::ok(""))
+                }
+                [tmp_path] => {
+                    let installed =
+                        fs::read_to_string(tmp_path).map_err(|e| CleanerError::io(tmp_path, e))?;
+                    *self.crontab.lock().unwrap() = installed;
+                    Ok(CommandOutput::ok(""))
+                }
+                _ => Err(CleanerError::InvalidConfig(format!(
+                    "unexpected crontab args: {args:?}"
+                ))),
+            },
+            _ => Err(CleanerError::CommandNotFound {
+                program: program.to_string(),
+            }),
+        }
+    }
+
+    fn run_privileged_tasks(
+        &self,
+        _tasks: &[PrivilegedTask],
+    ) -> Result<Vec<PrivilegedTaskOutcome>> {
+        Ok(Vec::new())
+    }
+
+    fn command_exists(&self, program: &str) -> bool {
+        match program {
+            "systemctl" => self.has_systemctl,
+            "crontab" => true,
+            _ => false,
+        }
+    }
+}
+
+fn seed_managed_systemd_units(runtime: &ScheduleRuntime) -> (PathBuf, PathBuf, PathBuf) {
+    let unit_dir = runtime.paths.systemd_user_dir.as_ref().unwrap();
+    let service_path = unit_dir.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_path = unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    let wants_dir = unit_dir.join("timers.target.wants");
+    fs::create_dir_all(&wants_dir).unwrap();
+    fs::write(&service_path, "managed-service-body").unwrap();
+    fs::write(&timer_path, "managed-timer-body").unwrap();
+    let wants_link = wants_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    if wants_link.symlink_metadata().is_ok() {
+        fs::remove_file(&wants_link).unwrap();
+    }
+    symlink(&timer_path, &wants_link).unwrap();
+    (service_path, timer_path, wants_link)
+}
+
+#[test]
+fn switching_to_cron_on_systemd_host_fails_and_rolls_back_when_disable_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let now = local_dt(2026, 12, 29, 14, 0);
+    let runtime = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        host_paths,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let (service_path, timer_path, wants_link) = seed_managed_systemd_units(&runtime);
+    let existing_job = "0 1 * * * /usr/local/bin/backup.sh\n";
+    let runner = BootedSystemdCronFallbackRunner::new(
+        true,
+        Some((
+            1,
+            "Failed to connect to bus: Connection refused".to_string(),
+        )),
+        existing_job,
+        vec![service_path.clone(), timer_path.clone(), wants_link.clone()],
+    );
+
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(3, 0).unwrap();
+
+    let err = save_and_apply(&runtime, &runner, cfg)
+        .expect_err("failing systemctl --user disable --now on a booted systemd host must error");
+    assert!(matches!(
+        err,
+        CleanerError::CommandFailed {
+            ref program,
+            ref args,
+            status: Some(1),
+            ..
+        } if program == "systemctl"
+            && args == &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    ));
+    assert_eq!(runner.files_existed_on_disable(), Some(true));
+    assert_eq!(runner.current_crontab(), existing_job);
+    assert_eq!(
+        fs::read_to_string(&service_path).unwrap(),
+        "managed-service-body"
+    );
+    assert_eq!(
+        fs::read_to_string(&timer_path).unwrap(),
+        "managed-timer-body"
+    );
+    assert_eq!(fs::read_link(&wants_link).unwrap(), timer_path);
+    assert!(!runtime.paths.config_file.exists());
+}
+
+#[test]
+fn switching_to_cron_and_disabling_on_systemd_host_stop_timer_before_removing_units() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let now = local_dt(2026, 12, 29, 14, 0);
+    let runtime = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        host_paths,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    // 1. save_and_apply switching to cron stops/disables timer before deleting unit files
+    let (service_path, timer_path, wants_link) = seed_managed_systemd_units(&runtime);
+    let runner = BootedSystemdCronFallbackRunner::new(
+        true,
+        None,
+        "",
+        vec![service_path.clone(), timer_path.clone(), wants_link.clone()],
+    );
+
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(3, 0).unwrap();
+    let status = save_and_apply(&runtime, &runner, cfg).unwrap();
+    assert_eq!(status.backend.backend, SchedulerBackendKind::Cron);
+    assert_eq!(runner.files_existed_on_disable(), Some(true));
+    assert!(!service_path.exists());
+    assert!(!timer_path.exists());
+    assert!(cron::has_managed_cron_block(&runner.current_crontab()));
+
+    let cmds = runner.recorded_commands();
+    let disable_idx = cmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("must call systemctl --user disable --now before removing units");
+    let reload_idx = cmds
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("must call systemctl --user daemon-reload after removing units");
+    assert!(disable_idx < reload_idx);
+
+    // 2. disable() from the same fallback shell also stops/disables timer before removing units
+    let (service_path_2, timer_path_2, wants_link_2) = seed_managed_systemd_units(&runtime);
+    let disable_runner = BootedSystemdCronFallbackRunner::new(
+        true,
+        None,
+        &runner.current_crontab(),
+        vec![service_path_2.clone(), timer_path_2.clone(), wants_link_2],
+    );
+    disable_runner.clear_recorded();
+    let disabled = disable(&runtime, &disable_runner).unwrap();
+    assert!(!disabled.config.enabled);
+    assert_eq!(disable_runner.files_existed_on_disable(), Some(true));
+    assert!(!service_path_2.exists());
+    assert!(!timer_path_2.exists());
+    assert!(!cron::has_managed_cron_block(
+        &disable_runner.current_crontab()
+    ));
+    assert!(disable_runner.recorded_commands().iter().any(|(p, a)| {
+        p == "systemctl" && a == &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    }));
+}
+
+#[test]
+fn switching_to_cron_on_systemd_host_without_systemctl_fails_and_rolls_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let now = local_dt(2026, 12, 29, 14, 0);
+    let runtime = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        host_paths,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let (service_path, timer_path, wants_link) = seed_managed_systemd_units(&runtime);
+    let existing_job = "0 1 * * * /usr/local/bin/backup.sh\n";
+    let runner = BootedSystemdCronFallbackRunner::new(
+        false,
+        None,
+        existing_job,
+        vec![service_path.clone(), timer_path.clone(), wants_link.clone()],
+    );
+
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(3, 0).unwrap();
+
+    let err = save_and_apply(&runtime, &runner, cfg)
+        .expect_err("missing systemctl on booted systemd host with managed units must fail");
+    assert!(matches!(err, CleanerError::SchedulerUnavailable(_)));
+    assert_eq!(runner.current_crontab(), existing_job);
+    assert_eq!(
+        fs::read_to_string(&service_path).unwrap(),
+        "managed-service-body"
+    );
+    assert_eq!(
+        fs::read_to_string(&timer_path).unwrap(),
+        "managed-timer-body"
+    );
+    assert_eq!(fs::read_link(&wants_link).unwrap(), timer_path);
+    assert!(!runtime.paths.config_file.exists());
 }

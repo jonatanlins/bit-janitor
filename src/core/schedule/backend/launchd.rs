@@ -1,4 +1,7 @@
-use super::{BackendRollback, read_optional_file, restore_or_remove, validate_scheduler_path};
+use super::{
+    BackendRollback, read_optional_file, restore_or_remove, run_rollback_cmd,
+    validate_scheduler_path,
+};
 use crate::core::command::{CommandOutput, CommandRunner};
 use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
@@ -136,8 +139,11 @@ pub(crate) fn apply_with_rollback(
     let bootout_out = match runner.run_allow_nonzero("launchctl", &["bootout", service.as_str()]) {
         Ok(out) => out,
         Err(err) => {
-            restore_or_remove(&plist_path, prev_plist.as_deref());
-            return Err(err);
+            let mut rollback_errors = Vec::new();
+            if let Err(rb_err) = restore_or_remove(&plist_path, prev_plist.as_deref()) {
+                rollback_errors.push(rb_err);
+            }
+            return Err(err.with_rollback_errors(rollback_errors));
         }
     };
     let booted_out = bootout_out.success();
@@ -146,14 +152,22 @@ pub(crate) fn apply_with_rollback(
         "launchctl",
         &["bootstrap", domain.as_str(), plist_str.as_str()],
     ) {
-        restore_or_remove(&plist_path, prev_plist.as_deref());
-        if prev_plist.is_some() && booted_out {
-            let _ = runner.run_allow_nonzero(
+        let mut rollback_errors = Vec::new();
+        if let Err(rb_err) = restore_or_remove(&plist_path, prev_plist.as_deref()) {
+            rollback_errors.push(rb_err);
+        }
+        if prev_plist.is_some()
+            && booted_out
+            && let Err(rb_err) = run_rollback_cmd(
+                runner,
                 "launchctl",
                 &["bootstrap", domain.as_str(), plist_str.as_str()],
-            );
+                |_| false,
+            )
+        {
+            rollback_errors.push(rb_err);
         }
-        return Err(err);
+        return Err(err.with_rollback_errors(rollback_errors));
     }
     Ok(BackendRollback::Launchd {
         plist_path,
@@ -167,6 +181,7 @@ pub(crate) fn apply_with_rollback(
 ///
 /// Propagates real `launchctl bootout` failures instead of deleting the plist while the agent
 /// remains loaded; only tolerates exit codes/messages indicating the agent is not loaded.
+/// Attempts to re-bootstrap the retained plist if removal fails after a successful `bootout`.
 pub fn disable(paths: &SchedulePaths, uid: u32, runner: &dyn CommandRunner) -> Result<()> {
     disable_with_rollback(paths, uid, runner).map(|_| ())
 }
@@ -193,7 +208,22 @@ pub(crate) fn disable_with_rollback(
     match fs::remove_file(&plist_path) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(CleanerError::io(&plist_path, err)),
+        Err(err) => {
+            let mut rollback_errors = Vec::new();
+            if was_loaded && prev_plist.is_some() {
+                let domain = format!("gui/{uid}");
+                let plist_str = plist_path.to_string_lossy().into_owned();
+                if let Err(rb_err) = run_rollback_cmd(
+                    runner,
+                    "launchctl",
+                    &["bootstrap", domain.as_str(), plist_str.as_str()],
+                    |_| false,
+                ) {
+                    rollback_errors.push(rb_err);
+                }
+            }
+            return Err(CleanerError::io(&plist_path, err).with_rollback_errors(rollback_errors));
+        }
     }
     if prev_plist.is_none() && !was_loaded {
         return Ok(BackendRollback::NoOp);
@@ -206,7 +236,7 @@ pub(crate) fn disable_with_rollback(
     })
 }
 
-fn is_launchd_not_loaded(out: &CommandOutput) -> bool {
+pub(super) fn is_launchd_not_loaded(out: &CommandOutput) -> bool {
     if matches!(out.status_code, 3 | 113) {
         return true;
     }

@@ -228,18 +228,27 @@ fn commit_config_under_lock(
     } else {
         disable_backend_with_rollback(backend_kind, &runtime.paths, runtime.uid, runner)?
     };
-    let alt_rollback =
-        match cleanup_alternate_backend_with_rollback(backend_kind, &runtime.paths, runner) {
-            Ok(rb) => rb,
-            Err(err) => {
-                primary_rollback.restore(runner);
-                return Err(err);
-            }
-        };
+    let alt_rollback = match cleanup_alternate_backend_with_rollback(
+        backend_kind,
+        &runtime.paths,
+        runtime.systemd_runtime_available,
+        runner,
+    ) {
+        Ok(rb) => rb,
+        Err(err) => {
+            let rollback_errors = primary_rollback.restore(runner).err().unwrap_or_default();
+            return Err(err.with_rollback_errors(rollback_errors));
+        }
+    };
     if let Err(err) = save_config(&runtime.paths.config_file, &config) {
-        alt_rollback.restore(runner);
-        primary_rollback.restore(runner);
-        return Err(err);
+        let mut rollback_errors = Vec::new();
+        if let Err(mut errs) = alt_rollback.restore(runner) {
+            rollback_errors.append(&mut errs);
+        }
+        if let Err(mut errs) = primary_rollback.restore(runner) {
+            rollback_errors.append(&mut errs);
+        }
+        return Err(err.with_rollback_errors(rollback_errors));
     }
 
     Ok(build_status_with_history(
@@ -264,18 +273,27 @@ pub fn disable(runtime: &ScheduleRuntime, runner: &dyn CommandRunner) -> Result<
     let backend_kind = runtime.detect_backend(runner);
     let primary_rollback =
         disable_backend_with_rollback(backend_kind, &runtime.paths, runtime.uid, runner)?;
-    let alt_rollback =
-        match cleanup_alternate_backend_with_rollback(backend_kind, &runtime.paths, runner) {
-            Ok(rb) => rb,
-            Err(err) => {
-                primary_rollback.restore(runner);
-                return Err(err);
-            }
-        };
+    let alt_rollback = match cleanup_alternate_backend_with_rollback(
+        backend_kind,
+        &runtime.paths,
+        runtime.systemd_runtime_available,
+        runner,
+    ) {
+        Ok(rb) => rb,
+        Err(err) => {
+            let rollback_errors = primary_rollback.restore(runner).err().unwrap_or_default();
+            return Err(err.with_rollback_errors(rollback_errors));
+        }
+    };
     if let Err(err) = save_config(&runtime.paths.config_file, &config) {
-        alt_rollback.restore(runner);
-        primary_rollback.restore(runner);
-        return Err(err);
+        let mut rollback_errors = Vec::new();
+        if let Err(mut errs) = alt_rollback.restore(runner) {
+            rollback_errors.append(&mut errs);
+        }
+        if let Err(mut errs) = primary_rollback.restore(runner) {
+            rollback_errors.append(&mut errs);
+        }
+        return Err(err.with_rollback_errors(rollback_errors));
     }
     Ok(build_status_with_history(
         runtime,

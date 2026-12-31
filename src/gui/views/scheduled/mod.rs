@@ -39,7 +39,8 @@ fn scheduled_top_bar(app: &App) -> Element<'_, Message> {
         && !schedule.save_in_flight
         && !schedule.is_running_now
         && !schedule.is_clearing_history;
-    let can_run_now = !schedule.is_loading
+    let can_run_now = schedule.has_loaded
+        && !schedule.is_loading
         && !schedule.is_running_now
         && app.phase != AppPhase::Cleaning
         && !schedule.save_in_flight

@@ -70,6 +70,14 @@ pub enum CleanerError {
     /// Another scheduled clean process already holds the run lock.
     #[error("scheduled clean lock unavailable: {0}")]
     ScheduleLocked(String),
+
+    /// Wraps a primary failure with one or more rollback restoration errors so neither is lost.
+    #[error("{primary}; rollback also failed: {}", rollback_errors.join("; "))]
+    RollbackFailed {
+        #[source]
+        primary: Box<CleanerError>,
+        rollback_errors: Vec<String>,
+    },
 }
 
 impl CleanerError {
@@ -78,6 +86,18 @@ impl CleanerError {
         Self::Io {
             path: path.into(),
             source,
+        }
+    }
+
+    /// Attaches rollback restoration errors to this primary error, leaving it unchanged when empty.
+    pub fn with_rollback_errors(self, rollback_errors: Vec<String>) -> Self {
+        if rollback_errors.is_empty() {
+            self
+        } else {
+            Self::RollbackFailed {
+                primary: Box::new(self),
+                rollback_errors,
+            }
         }
     }
 }

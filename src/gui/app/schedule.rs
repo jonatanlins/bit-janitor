@@ -75,6 +75,7 @@ impl App {
         self.schedule.save_in_flight = true;
         self.schedule.pending_save = false;
         self.schedule.in_flight_edits = edits.clone();
+        self.schedule.save_started_history_rev = self.schedule.history_revision;
         self.spawn_save_schedule_task(edits, self.schedule.save_revision)
     }
 
@@ -87,6 +88,7 @@ impl App {
         }
         self.schedule.is_loading = true;
         self.schedule.last_error = None;
+        self.schedule.load_started_history_rev = self.schedule.history_revision;
         self.spawn_load_schedule_task()
     }
 
@@ -94,16 +96,26 @@ impl App {
         self.schedule.is_loading = false;
         if self.schedule.save_in_flight || self.schedule.pending_save {
             if let Ok(status) = result {
+                self.schedule.has_loaded = true;
                 self.schedule.last_persisted_config = status.config;
                 self.schedule.backend = Some(status.backend);
-                self.schedule.history = status.history;
+                if !self.schedule.is_clearing_history
+                    && self.schedule.load_started_history_rev == self.schedule.history_revision
+                {
+                    self.schedule.history = status.history;
+                }
                 self.schedule.eligible_modules = status.eligible_modules;
             }
             return Task::none();
         }
 
         match result {
-            Ok(status) => self.schedule.apply_status(status),
+            Ok(status) => {
+                let apply_history = !self.schedule.is_clearing_history
+                    && self.schedule.load_started_history_rev == self.schedule.history_revision;
+                self.schedule
+                    .apply_status_with_history(status, apply_history);
+            }
             Err(err) => {
                 self.schedule.last_error = Some(format!("Failed to load schedule: {err}"));
                 self.push_log(
@@ -140,9 +152,14 @@ impl App {
     ) -> Task<Message> {
         if self.schedule.pending_save {
             let next_edits = if let Ok(status) = result {
+                self.schedule.has_loaded = true;
                 self.schedule.last_persisted_config = status.config;
                 self.schedule.backend = Some(status.backend);
-                self.schedule.history = status.history;
+                if !self.schedule.is_clearing_history
+                    && self.schedule.save_started_history_rev == self.schedule.history_revision
+                {
+                    self.schedule.history = status.history;
+                }
                 self.schedule.eligible_modules = status.eligible_modules;
                 std::mem::take(&mut self.schedule.queued_edits)
             } else {
@@ -154,6 +171,7 @@ impl App {
             self.schedule.save_in_flight = true;
             self.schedule.save_status = ScheduleSaveStatus::Saving;
             self.schedule.in_flight_edits = next_edits.clone();
+            self.schedule.save_started_history_rev = self.schedule.history_revision;
             return self.spawn_save_schedule_task(next_edits, self.schedule.save_revision);
         }
 
@@ -165,12 +183,17 @@ impl App {
         match result {
             Ok(status) => {
                 self.schedule.in_flight_edits.clear();
-                self.schedule.apply_status(status);
+                let apply_history = !self.schedule.is_clearing_history
+                    && self.schedule.save_started_history_rev == self.schedule.history_revision;
+                self.schedule
+                    .apply_status_with_history(status, apply_history);
                 self.schedule.save_status = ScheduleSaveStatus::Saved;
                 if self.schedule.close_after_save {
                     self.schedule.close_after_save = false;
                     if self.phase != AppPhase::Cleaning && !self.schedule.is_running_now {
                         self.show_close_during_clean_modal = false;
+                        self.cancel_active_scan();
+                        self.cancel_active_analyze();
                         return iced::exit();
                     }
                 }
@@ -204,6 +227,7 @@ impl App {
     fn handle_schedule_run_now(&mut self) -> Task<Message> {
         if self.schedule.is_running_now
             || self.schedule.is_loading
+            || !self.schedule.has_loaded
             || self.phase == AppPhase::Cleaning
             || self.schedule.save_in_flight
             || self.schedule.is_clearing_history
@@ -280,6 +304,7 @@ impl App {
             summary: entry.summary.clone(),
         });
         self.schedule.prepend_history_entry(entry);
+        self.schedule.history_revision = self.schedule.history_revision.wrapping_add(1);
     }
 
     fn handle_schedule_clear_history(&mut self) -> Task<Message> {
@@ -287,6 +312,8 @@ impl App {
             || self.schedule.is_running_now
             || self.schedule.is_clearing_history
             || self.schedule.is_loading
+            || self.schedule.save_in_flight
+            || self.schedule.pending_save
         {
             return Task::none();
         }
@@ -299,6 +326,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.schedule.history.clear();
+                self.schedule.history_revision = self.schedule.history_revision.wrapping_add(1);
                 self.schedule.last_error = None;
             }
             Err(err) => {

@@ -1,7 +1,9 @@
-use crate::core::command::{CommandOutput, HostPlatform, MockCommandRunner};
+use crate::core::command::{CommandOutput, CommandRunner, HostPlatform, MockCommandRunner};
 use crate::core::error::CleanerError;
 use crate::core::platform::HostPaths;
-use crate::core::schedule::backend::{cron, launchd, nix_stable_candidates, systemd};
+use crate::core::schedule::backend::{
+    BackendRollback, cron, launchd, nix_stable_candidates, systemd,
+};
 use crate::core::schedule::*;
 use chrono::{NaiveDate, TimeZone, Utc};
 use std::fs;
@@ -243,12 +245,24 @@ fn systemd_backend_renders_escapes_applies_inspects_and_disables() {
     );
 
     let weird_exe = Path::new("/opt/100% \"quoted\"\\bit-janitor");
-    let svc = systemd::render_service_unit(weird_exe).unwrap();
+    let custom_xdg_paths = SchedulePaths {
+        config_file: PathBuf::from("/home/alice/my 100% \"cfg\"\\dir/bit-janitor/schedule.json"),
+        history_file: PathBuf::from(
+            "/var/tmp/my 50% \"state\"\\dir/bit-janitor/schedule-history.json",
+        ),
+        lock_file: PathBuf::from("/var/tmp/my 50% \"state\"\\dir/bit-janitor/schedule.lock"),
+        systemd_user_dir: None,
+        launch_agents_dir: None,
+        log_file: PathBuf::from("/var/tmp/my 50% \"state\"\\dir/bit-janitor/scheduled-clean.log"),
+    };
+    let svc = systemd::render_service_unit(weird_exe, &custom_xdg_paths).unwrap();
+    assert!(svc.contains(r#"Environment="XDG_CONFIG_HOME=/home/alice/my 100%% \"cfg\"\\dir""#));
+    assert!(svc.contains(r#"Environment="XDG_STATE_HOME=/var/tmp/my 50%% \"state\"\\dir""#));
     assert!(
         svc.contains(r#"ExecStart="/opt/100%% \"quoted\"\\bit-janitor" schedule run --scheduled"#)
     );
     assert!(svc.contains("IOSchedulingClass=idle"));
-    assert!(systemd::render_service_unit(Path::new("/bad\npath")).is_err());
+    assert!(systemd::render_service_unit(Path::new("/bad\npath"), &sched_paths).is_err());
 
     let runner = MockCommandRunner::new()
         .on_command(
@@ -539,6 +553,238 @@ fn systemd_clean_state_is_active_detection_and_rollback_work() {
 }
 
 #[test]
+fn systemd_disable_rolls_back_when_daemon_reload_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailDaemonReloadRunner {
+        inner: MockCommandRunner,
+        service_path: PathBuf,
+        timer_path: PathBuf,
+        wants_symlink_path: PathBuf,
+        reload_calls: AtomicUsize,
+        fail_rollback_reload: bool,
+    }
+
+    impl FailDaemonReloadRunner {
+        fn handle_daemon_reload(
+            &self,
+            allow_nonzero: bool,
+        ) -> crate::core::error::Result<CommandOutput> {
+            let idx = self.reload_calls.fetch_add(1, Ordering::SeqCst);
+            let stderr = if idx == 0 {
+                assert!(
+                    !self.service_path.exists(),
+                    "service unit should be deleted before daemon-reload"
+                );
+                assert!(
+                    !self.timer_path.exists(),
+                    "timer unit should be deleted before daemon-reload"
+                );
+                "primary daemon-reload failed"
+            } else if self.fail_rollback_reload {
+                "rollback daemon-reload failed"
+            } else {
+                return Ok(CommandOutput::ok(""));
+            };
+
+            if allow_nonzero {
+                Ok(CommandOutput {
+                    status_code: 1,
+                    stdout: String::new(),
+                    stderr: stderr.to_string(),
+                })
+            } else {
+                Err(CleanerError::CommandFailed {
+                    program: "systemctl".to_string(),
+                    args: vec!["--user".to_string(), "daemon-reload".to_string()],
+                    status: Some(1),
+                    stderr: stderr.to_string(),
+                })
+            }
+        }
+    }
+
+    impl CommandRunner for FailDaemonReloadRunner {
+        fn run(&self, program: &str, args: &[&str]) -> crate::core::error::Result<CommandOutput> {
+            let out = self.inner.run(program, args)?;
+            if program == "systemctl" && matches!(args, ["--user", "daemon-reload"]) {
+                return self.handle_daemon_reload(false);
+            }
+            Ok(out)
+        }
+
+        fn run_allow_nonzero(
+            &self,
+            program: &str,
+            args: &[&str],
+        ) -> crate::core::error::Result<CommandOutput> {
+            let out = self.inner.run_allow_nonzero(program, args)?;
+            if program == "systemctl"
+                && matches!(
+                    args,
+                    ["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME]
+                )
+            {
+                let _ = fs::remove_file(&self.wants_symlink_path);
+            }
+            if program == "systemctl" && matches!(args, ["--user", "daemon-reload"]) {
+                return self.handle_daemon_reload(true);
+            }
+            Ok(out)
+        }
+
+        fn run_privileged_tasks(
+            &self,
+            tasks: &[crate::core::types::PrivilegedTask],
+        ) -> crate::core::error::Result<Vec<crate::core::privilege::PrivilegedTaskOutcome>>
+        {
+            self.inner.run_privileged_tasks(tasks)
+        }
+
+        fn command_exists(&self, program: &str) -> bool {
+            self.inner.command_exists(program)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let sched_paths = SchedulePaths::resolve(HostPlatform::Linux, &host_paths).unwrap();
+    let unit_dir = sched_paths.systemd_user_dir.as_ref().unwrap();
+    let service_path = unit_dir.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_path = unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    let wants_symlink_path = unit_dir
+        .join("timers.target.wants")
+        .join(systemd::SYSTEMD_TIMER_NAME);
+    let service_body = "[Unit]\nDescription=svc\n";
+    let timer_body = "[Unit]\nDescription=tmr\n";
+
+    let seed_units = || {
+        fs::create_dir_all(wants_symlink_path.parent().unwrap()).unwrap();
+        fs::write(&service_path, service_body).unwrap();
+        fs::write(&timer_path, timer_body).unwrap();
+        let _ = fs::remove_file(&wants_symlink_path);
+        std::os::unix::fs::symlink(&timer_path, &wants_symlink_path).unwrap();
+    };
+
+    let make_inner = || {
+        MockCommandRunner::new()
+            .with_available("systemctl")
+            .on_command(
+                "systemctl",
+                &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME],
+                Ok(CommandOutput::ok("active\n")),
+            )
+    };
+
+    // 1. Primary daemon-reload fails after unit deletion, rollback succeeds:
+    //    restores both unit files + wants symlink, runs daemon-reload + enable --now,
+    //    and returns the original daemon-reload error.
+    seed_units();
+    let ok_inner = make_inner();
+    let ok_runner = FailDaemonReloadRunner {
+        inner: ok_inner.clone(),
+        service_path: service_path.clone(),
+        timer_path: timer_path.clone(),
+        wants_symlink_path: wants_symlink_path.clone(),
+        reload_calls: AtomicUsize::new(0),
+        fail_rollback_reload: false,
+    };
+    let err = systemd::disable_with_rollback(&sched_paths, &ok_runner).unwrap_err();
+    match err {
+        CleanerError::CommandFailed {
+            program,
+            args,
+            status,
+            stderr,
+        } => {
+            assert_eq!(program, "systemctl");
+            assert_eq!(args, vec!["--user", "daemon-reload"]);
+            assert_eq!(status, Some(1));
+            assert_eq!(stderr, "primary daemon-reload failed");
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&service_path).unwrap(), service_body);
+    assert_eq!(fs::read_to_string(&timer_path).unwrap(), timer_body);
+    assert_eq!(fs::read_link(&wants_symlink_path).unwrap(), timer_path);
+    let ok_cmds = ok_inner.recorded_commands();
+    let first_reload_idx = ok_cmds
+        .iter()
+        .position(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("primary daemon-reload called");
+    let rollback_reload_idx = ok_cmds
+        .iter()
+        .rposition(|(p, a)| p == "systemctl" && a == &["--user", "daemon-reload"])
+        .expect("rollback daemon-reload called");
+    let enable_idx = ok_cmds
+        .iter()
+        .position(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        })
+        .expect("rollback enable --now called");
+    assert!(first_reload_idx < rollback_reload_idx);
+    assert!(rollback_reload_idx < enable_idx);
+
+    // 2. Rollback daemon-reload also fails:
+    //    returns RollbackFailed containing both the original error and the rollback error.
+    seed_units();
+    let fail_inner = make_inner();
+    let fail_runner = FailDaemonReloadRunner {
+        inner: fail_inner.clone(),
+        service_path: service_path.clone(),
+        timer_path: timer_path.clone(),
+        wants_symlink_path: wants_symlink_path.clone(),
+        reload_calls: AtomicUsize::new(0),
+        fail_rollback_reload: true,
+    };
+    let err = systemd::disable_with_rollback(&sched_paths, &fail_runner).unwrap_err();
+    match &err {
+        CleanerError::RollbackFailed {
+            primary,
+            rollback_errors,
+        } => {
+            match primary.as_ref() {
+                CleanerError::CommandFailed {
+                    program,
+                    args,
+                    status,
+                    stderr,
+                } => {
+                    assert_eq!(program, "systemctl");
+                    assert_eq!(args, &["--user", "daemon-reload"]);
+                    assert_eq!(*status, Some(1));
+                    assert_eq!(stderr, "primary daemon-reload failed");
+                }
+                other => panic!("expected CommandFailed primary error, got {other:?}"),
+            }
+            assert!(
+                rollback_errors.iter().any(|e| {
+                    e.contains("systemctl --user daemon-reload")
+                        && e.contains("rollback daemon-reload failed")
+                }),
+                "expected rollback daemon-reload error in {rollback_errors:?}"
+            );
+        }
+        other => panic!("expected RollbackFailed, got {other:?}"),
+    }
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("primary daemon-reload failed"),
+        "missing primary error in {rendered}"
+    );
+    assert!(
+        rendered.contains("rollback daemon-reload failed"),
+        "missing rollback error in {rendered}"
+    );
+    assert_eq!(fs::read_to_string(&service_path).unwrap(), service_body);
+    assert_eq!(fs::read_to_string(&timer_path).unwrap(), timer_body);
+    assert_eq!(fs::read_link(&wants_symlink_path).unwrap(), timer_path);
+    assert!(fail_inner.recorded_commands().iter().any(|(p, a)| {
+        p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+    }));
+}
+
+#[test]
 fn cron_backend_preserves_user_entries_and_installs_via_temp_file() {
     let tmp = tempfile::tempdir().unwrap();
     let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
@@ -726,6 +972,118 @@ fn cron_rejects_unterminated_marker_handles_busybox_and_uses_crontab_r_when_empt
 }
 
 #[test]
+fn cron_install_and_disable_rollback_fall_back_when_config_dir_unwritable() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Place `config_file` under an existing regular file so creating a temp file in
+    // `config_file.parent()` fails deterministically (even as root in a Nix sandbox).
+    let cfg_blocker = tmp.path().join("cfg-file");
+    fs::write(&cfg_blocker, b"not a directory").unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let paths = SchedulePaths {
+        config_file: cfg_blocker.join("schedule.json"),
+        history_file: state_dir.join("schedule-history.json"),
+        lock_file: state_dir.join("schedule.lock"),
+        systemd_user_dir: None,
+        launch_agents_dir: None,
+        log_file: state_dir.join("scheduled-clean.log"),
+    };
+
+    let sample_crontab = format!(
+        "{}\n15 3 * * * '/usr/bin/bit-janitor' schedule run --scheduled\n{}\n",
+        cron::CRON_BEGIN_MARKER,
+        cron::CRON_END_MARKER
+    );
+
+    // 1. Direct `install_user_crontab` falls back to `lock_file.parent()` and removes temp file.
+    let install_runner = MockCommandRunner::new().on_program("crontab", Ok(CommandOutput::ok("")));
+    cron::install_user_crontab(&paths, &sample_crontab, &install_runner).unwrap();
+    let install_cmds = install_runner.recorded_commands();
+    assert_eq!(install_cmds.len(), 1);
+    assert_eq!(install_cmds[0].0, "crontab");
+    assert_eq!(install_cmds[0].1.len(), 1);
+    let installed_tmp = Path::new(&install_cmds[0].1[0]);
+    assert_eq!(installed_tmp.parent(), Some(state_dir.as_path()));
+    assert!(
+        !installed_tmp.exists(),
+        "fallback temp crontab must be removed"
+    );
+
+    // 2. `install_user_crontab` also removes temp file when `crontab` fails.
+    let fail_runner =
+        MockCommandRunner::new().on_program("crontab", Err("crontab failed".to_string()));
+    assert!(matches!(
+        cron::install_user_crontab(&paths, &sample_crontab, &fail_runner),
+        Err(CleanerError::CommandFailed { .. })
+    ));
+    let fail_cmds = fail_runner.recorded_commands();
+    assert_eq!(fail_cmds.len(), 1);
+    let failed_tmp = Path::new(&fail_cmds[0].1[0]);
+    assert_eq!(failed_tmp.parent(), Some(state_dir.as_path()));
+    assert!(
+        !failed_tmp.exists(),
+        "temp crontab must be removed on error"
+    );
+
+    // 3. `disable_with_rollback` removes sole managed entry via `crontab -r`, and rollback
+    //    `BackendRollback::Cron::restore` restores it via the fallback state dir cleanly.
+    let disable_runner = MockCommandRunner::new()
+        .on_command(
+            "crontab",
+            &["-l"],
+            Ok(CommandOutput::ok(sample_crontab.as_str())),
+        )
+        .on_command("crontab", &["-r"], Ok(CommandOutput::ok("")));
+    let rollback = cron::disable_with_rollback(&paths, &disable_runner).unwrap();
+    assert!(matches!(rollback, BackendRollback::Cron { .. }));
+    assert!(
+        disable_runner
+            .recorded_commands()
+            .iter()
+            .any(|(p, a)| p == "crontab" && a == &["-r"])
+    );
+
+    let restore_runner = MockCommandRunner::new().on_program("crontab", Ok(CommandOutput::ok("")));
+    rollback.restore(&restore_runner).unwrap();
+    let restore_cmds = restore_runner.recorded_commands();
+    assert_eq!(restore_cmds.len(), 1);
+    assert_eq!(restore_cmds[0].0, "crontab");
+    assert_eq!(restore_cmds[0].1.len(), 1);
+    let restored_tmp = Path::new(&restore_cmds[0].1[0]);
+    assert_eq!(restored_tmp.parent(), Some(state_dir.as_path()));
+    assert!(
+        !restored_tmp.exists(),
+        "rollback temp crontab must be removed"
+    );
+
+    let leftovers: Vec<_> = fs::read_dir(&state_dir).unwrap().collect();
+    assert!(
+        leftovers.is_empty(),
+        "state dir must have no leftover temp files"
+    );
+
+    // 4. When both config and lock parents are unwritable, falls back to `std::env::temp_dir()`.
+    let lock_blocker = tmp.path().join("lock-file");
+    fs::write(&lock_blocker, b"not a directory").unwrap();
+    let both_blocked_paths = SchedulePaths {
+        lock_file: lock_blocker.join("schedule.lock"),
+        ..paths.clone()
+    };
+    let env_tmp_runner = MockCommandRunner::new().on_program("crontab", Ok(CommandOutput::ok("")));
+    cron::install_user_crontab(&both_blocked_paths, &sample_crontab, &env_tmp_runner).unwrap();
+    let env_tmp_cmds = env_tmp_runner.recorded_commands();
+    assert_eq!(env_tmp_cmds.len(), 1);
+    let env_tmp_path = Path::new(&env_tmp_cmds[0].1[0]);
+    let expected_env_tmp = std::env::temp_dir();
+    assert_eq!(env_tmp_path.parent(), Some(expected_env_tmp.as_path()));
+    assert!(
+        !env_tmp_path.exists(),
+        "env temp_dir fallback crontab must be removed"
+    );
+}
+
+#[test]
 fn cron_shell_quote_escapes_percent_outside_single_quotes_for_busybox_and_cronie() {
     let cases = [
         ("/opt/100%/bit-janitor", r"'/opt/100'\%'/bit-janitor'"),
@@ -876,14 +1234,19 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
         format!("{quoted_lhs_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ='Europe/Berlin'\n{end}\n")
     );
 
+    // Quoted whitespace is preserved by Cronie's `load_env` and treated as non-empty.
+    for ws_rhs in ["\"  \"", "'  '"] {
+        let ws_crontab = format!("CRON_TZ={ws_rhs}\n0 2 * * * /usr/local/bin/job.sh\n");
+        let ws_updated = cron::upsert_managed_cron_block(&ws_crontab, entry).unwrap();
+        assert_eq!(
+            ws_updated,
+            format!("{ws_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ={ws_rhs}\n{end}\n"),
+            "quoted whitespace CRON_TZ={ws_rhs} should be treated as active"
+        );
+    }
+
     // 4. CRON_TZ=UTC followed by clearing assignment emits NO CRON_TZ lines inside managed block.
-    for clear_line in [
-        "CRON_TZ=",
-        "CRON_TZ=   ",
-        "CRON_TZ=\"\"",
-        "CRON_TZ=''",
-        "CRON_TZ=\"  \"",
-    ] {
+    for clear_line in ["CRON_TZ=", "CRON_TZ=   ", "CRON_TZ=\"\"", "CRON_TZ=''"] {
         let cleared = format!("CRON_TZ=UTC\n0 1 * * * /bin/a\n{clear_line}\n0 2 * * * /bin/b\n");
         let updated = cron::upsert_managed_cron_block(&cleared, entry).unwrap();
         assert_eq!(
@@ -1091,6 +1454,168 @@ fn launchd_rolls_back_on_bootstrap_failure_and_propagates_real_bootout_errors() 
 }
 
 #[test]
+fn launchd_disable_rebootstraps_retained_plist_when_remove_fails() {
+    struct SwapPlistOnBootoutRunner {
+        inner: MockCommandRunner,
+        plist_path: PathBuf,
+    }
+
+    impl CommandRunner for SwapPlistOnBootoutRunner {
+        fn run(&self, program: &str, args: &[&str]) -> crate::core::error::Result<CommandOutput> {
+            self.inner.run(program, args)
+        }
+
+        fn run_allow_nonzero(
+            &self,
+            program: &str,
+            args: &[&str],
+        ) -> crate::core::error::Result<CommandOutput> {
+            let out = self.inner.run_allow_nonzero(program, args)?;
+            if program == "launchctl" && args.first().copied() == Some("bootout") {
+                fs::remove_file(&self.plist_path).unwrap();
+                fs::create_dir(&self.plist_path).unwrap();
+                fs::write(self.plist_path.join("blocker"), b"prevent unlink").unwrap();
+            }
+            Ok(out)
+        }
+
+        fn run_privileged_tasks(
+            &self,
+            tasks: &[crate::core::types::PrivilegedTask],
+        ) -> crate::core::error::Result<Vec<crate::core::privilege::PrivilegedTaskOutcome>>
+        {
+            self.inner.run_privileged_tasks(tasks)
+        }
+
+        fn command_exists(&self, program: &str) -> bool {
+            self.inner.command_exists(program)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::MacOs, tmp.path().to_path_buf());
+    let sched_paths = SchedulePaths::resolve(HostPlatform::MacOs, &host_paths).unwrap();
+    let plist_path = sched_paths
+        .launch_agents_dir
+        .as_ref()
+        .unwrap()
+        .join(launchd::LAUNCHD_PLIST_NAME);
+    let plist_str = plist_path.to_string_lossy().into_owned();
+    let uid = 501;
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{}", launchd::LAUNCHD_LABEL);
+
+    let reset_plist = |path: &Path| {
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "<plist>retained</plist>\n").unwrap();
+    };
+
+    // 1. bootstrap succeeds -> returns primary Io error and reloaded the retained plist.
+    reset_plist(&plist_path);
+    let ok_inner = MockCommandRunner::new()
+        .on_command(
+            "launchctl",
+            &["bootout", service.as_str()],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command(
+            "launchctl",
+            &["bootstrap", domain.as_str(), plist_str.as_str()],
+            Ok(CommandOutput::ok("")),
+        );
+    let ok_runner = SwapPlistOnBootoutRunner {
+        inner: ok_inner.clone(),
+        plist_path: plist_path.clone(),
+    };
+    let err = launchd::disable_with_rollback(&sched_paths, uid, &ok_runner).unwrap_err();
+    assert!(matches!(err, CleanerError::Io { .. }), "got {err:?}");
+    assert!(
+        ok_inner.recorded_commands().iter().any(|(p, a)| {
+            p == "launchctl" && a == &["bootstrap", domain.as_str(), plist_str.as_str()]
+        }),
+        "expected launchctl bootstrap rollback command"
+    );
+
+    // 2. bootstrap fails -> returns RollbackFailed containing both removal and bootstrap errors.
+    reset_plist(&plist_path);
+    let fail_inner = MockCommandRunner::new()
+        .on_command(
+            "launchctl",
+            &["bootout", service.as_str()],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command_status(
+            "launchctl",
+            &["bootstrap", domain.as_str(), plist_str.as_str()],
+            CommandOutput {
+                status_code: 5,
+                stdout: String::new(),
+                stderr: "Bootstrap failed: 5: Input/output error".to_string(),
+            },
+        );
+    let fail_runner = SwapPlistOnBootoutRunner {
+        inner: fail_inner.clone(),
+        plist_path: plist_path.clone(),
+    };
+    let err = launchd::disable_with_rollback(&sched_paths, uid, &fail_runner).unwrap_err();
+    match &err {
+        CleanerError::RollbackFailed {
+            primary,
+            rollback_errors,
+        } => {
+            assert!(
+                matches!(primary.as_ref(), CleanerError::Io { .. }),
+                "expected Io primary error, got {primary:?}"
+            );
+            assert!(
+                rollback_errors
+                    .iter()
+                    .any(|e| e.contains("launchctl bootstrap") && e.contains("Bootstrap failed")),
+                "expected bootstrap failure in rollback_errors, got {rollback_errors:?}"
+            );
+        }
+        other => panic!("expected RollbackFailed, got {other:?}"),
+    }
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains(&plist_str),
+        "missing plist path in {rendered}"
+    );
+    assert!(
+        rendered.contains("Bootstrap failed: 5: Input/output error"),
+        "missing bootstrap failure in {rendered}"
+    );
+
+    // 3. was_loaded == false (bootout returned exit 3 / not loaded) -> bootstrap is NOT called.
+    reset_plist(&plist_path);
+    let not_loaded_inner = MockCommandRunner::new().on_command_status(
+        "launchctl",
+        &["bootout", service.as_str()],
+        CommandOutput {
+            status_code: 3,
+            stdout: String::new(),
+            stderr: "No such process".to_string(),
+        },
+    );
+    let not_loaded_runner = SwapPlistOnBootoutRunner {
+        inner: not_loaded_inner.clone(),
+        plist_path,
+    };
+    let err = launchd::disable_with_rollback(&sched_paths, uid, &not_loaded_runner).unwrap_err();
+    assert!(matches!(err, CleanerError::Io { .. }), "got {err:?}");
+    assert!(
+        !not_loaded_inner
+            .recorded_commands()
+            .iter()
+            .any(|(p, a)| p == "launchctl" && a.first().map(String::as_str) == Some("bootstrap")),
+        "must not bootstrap agent that was not loaded"
+    );
+}
+
+#[test]
 fn validate_scheduler_path_rejects_relative_and_control_chars_and_nix_candidates_include_default() {
     let cfg = sample_config(ScheduleFrequency::Daily);
     let valid_log = Path::new("/var/log/bit-janitor.log");
@@ -1114,10 +1639,36 @@ fn validate_scheduler_path_rejects_relative_and_control_chars_and_nix_candidates
     ] {
         assert!(
             matches!(
-                systemd::render_service_unit(bad),
+                systemd::render_service_unit(bad, &valid_paths),
                 Err(CleanerError::InvalidConfig(_))
             ),
-            "systemd should reject {bad:?}"
+            "systemd should reject exe {bad:?}"
+        );
+        assert!(
+            matches!(
+                systemd::render_service_unit(
+                    valid_exe,
+                    &SchedulePaths {
+                        config_file: bad.join("bit-janitor/schedule.json"),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "systemd should reject config_home {bad:?}"
+        );
+        assert!(
+            matches!(
+                systemd::render_service_unit(
+                    valid_exe,
+                    &SchedulePaths {
+                        history_file: bad.join("bit-janitor/schedule-history.json"),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "systemd should reject state_home {bad:?}"
         );
         assert!(
             matches!(
@@ -1178,6 +1729,32 @@ fn validate_scheduler_path_rejects_relative_and_control_chars_and_nix_candidates
     }
 
     for missing_parent in [Path::new("/schedule.json"), Path::new("schedule.json")] {
+        assert!(
+            matches!(
+                systemd::render_service_unit(
+                    valid_exe,
+                    &SchedulePaths {
+                        config_file: missing_parent.to_path_buf(),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "systemd should reject config_file without config_home parent: {missing_parent:?}"
+        );
+        assert!(
+            matches!(
+                systemd::render_service_unit(
+                    valid_exe,
+                    &SchedulePaths {
+                        history_file: missing_parent.to_path_buf(),
+                        ..valid_paths.clone()
+                    }
+                ),
+                Err(CleanerError::InvalidConfig(_))
+            ),
+            "systemd should reject history_file without state_home parent: {missing_parent:?}"
+        );
         assert!(
             matches!(
                 cron::render_cron_command_line(

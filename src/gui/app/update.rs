@@ -309,7 +309,6 @@ impl App {
             return Task::none();
         }
         if self.schedule.save_in_flight || self.schedule.pending_save {
-            self.cancel_active_scan();
             self.schedule.close_after_save = true;
             self.show_close_during_clean_modal = true;
             return Task::none();

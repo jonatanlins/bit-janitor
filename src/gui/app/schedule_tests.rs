@@ -1,5 +1,6 @@
 use super::workers::apply_schedule_edits;
 use super::*;
+use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandOutput, HostPlatform, MockCommandRunner};
 use crate::core::platform::{HostCapabilities, HostPaths, LinuxDistro};
 use crate::core::schedule::backend::systemd;
@@ -439,6 +440,36 @@ fn run_now_is_ignored_while_loading() {
     let _ = app.update(Message::Schedule(ScheduleMessage::RunNow));
     assert!(!app.schedule.is_running_now);
     assert!(app.execution_logs.is_empty());
+}
+
+#[test]
+fn run_now_requires_successful_initial_load() {
+    let mut app = make_test_app();
+    app.schedule.has_loaded = false;
+    app.schedule.is_loading = true;
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Err(
+        "corrupt history".into(),
+    ))));
+    assert!(!app.schedule.is_loading);
+    assert!(!app.schedule.has_loaded);
+    assert!(app.schedule.last_error.is_some());
+
+    let err_before_run = app.schedule.last_error.clone();
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNow));
+    assert!(!app.schedule.is_running_now);
+    assert_eq!(app.schedule.last_error, err_before_run);
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::Refresh));
+    assert!(app.schedule.is_loading);
+
+    let status = sample_status(ScheduleConfig::default(), vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(status))));
+    assert!(app.schedule.has_loaded);
+    assert!(!app.schedule.is_loading);
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNow));
+    assert!(app.schedule.is_running_now);
 }
 
 #[test]
@@ -1101,4 +1132,182 @@ fn run_now_finished_keeps_close_modal_open_when_close_after_save_is_pending() {
     assert!(!app.schedule.is_running_now);
     assert!(app.schedule.close_after_save);
     assert!(app.show_close_during_clean_modal);
+}
+
+#[test]
+fn clear_history_is_ignored_while_save_in_flight_or_pending() {
+    let mut app = make_test_app();
+    app.schedule
+        .history
+        .push(sample_entry("run-1", RunOutcome::Success, 2048, vec![]));
+
+    app.schedule.save_in_flight = true;
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(!app.schedule.is_clearing_history);
+    assert_eq!(app.schedule.history.len(), 1);
+
+    app.schedule.save_in_flight = false;
+    app.schedule.pending_save = true;
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(!app.schedule.is_clearing_history);
+    assert_eq!(app.schedule.history.len(), 1);
+
+    app.schedule.pending_save = false;
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    assert!(app.schedule.is_clearing_history);
+}
+
+#[test]
+fn stale_save_completion_does_not_restore_cleared_history() {
+    let mut app = make_test_app();
+    let stale_entry = sample_entry("run-1", RunOutcome::Success, 2048, vec![]);
+    app.schedule.history.push(stale_entry.clone());
+    assert_eq!(app.schedule.history_revision, 0);
+
+    // Start save #1 and queue save #2 behind it.
+    let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(true)));
+    let rev1 = app.schedule.save_revision;
+    assert_eq!(app.schedule.save_started_history_rev, 0);
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Complete,
+    )));
+    let rev2 = app.schedule.save_revision;
+    assert!(app.schedule.save_in_flight);
+    assert!(app.schedule.pending_save);
+
+    // Clear history completes while save #1 is in flight.
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(app.schedule.history_revision, 1);
+
+    // pending_save branch: stale save #1 must not restore cleared entries.
+    let mut after_first = app.schedule.config.clone();
+    after_first.profile = ScheduleProfile::Safe;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev1,
+        result: Ok(sample_status(after_first, vec![stale_entry.clone()])),
+    }));
+    assert!(app.schedule.save_in_flight);
+    assert!(!app.schedule.pending_save);
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(app.schedule.save_started_history_rev, 1);
+
+    // Clear history completes again before final save #2 finishes.
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(app.schedule.history_revision, 2);
+
+    // Final Ok branch: stale save #2 must not restore cleared entries.
+    let final_cfg = app.schedule.config.clone();
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev2,
+        result: Ok(sample_status(final_cfg, vec![stale_entry])),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(
+        app.schedule.last_persisted_config.profile,
+        ScheduleProfile::Complete
+    );
+}
+
+#[test]
+fn stale_load_completion_does_not_restore_cleared_history() {
+    let mut app = make_test_app();
+    let stale_entry = sample_entry("run-1", RunOutcome::Success, 2048, vec![]);
+    app.schedule.history.push(stale_entry.clone());
+
+    // Refresh captures history_revision == 0.
+    let _ = app.update(Message::Schedule(ScheduleMessage::Refresh));
+    assert!(app.schedule.is_loading);
+    assert_eq!(app.schedule.load_started_history_rev, 0);
+
+    // History is cleared while the load is in flight.
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(app.schedule.history_revision, 1);
+
+    // Normal Loaded(Ok) branch: stale snapshot must not restore cleared entries.
+    let refreshed_cfg = ScheduleConfig {
+        frequency: ScheduleFrequency::Daily,
+        ..ScheduleConfig::default()
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(refreshed_cfg.clone(), vec![stale_entry.clone()]),
+    ))));
+    assert!(!app.schedule.is_loading);
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(app.schedule.config.frequency, ScheduleFrequency::Daily);
+
+    // Same check for the save_in_flight/pending_save branch of Loaded(Ok).
+    let _ = app.update(Message::Schedule(ScheduleMessage::Refresh));
+    assert_eq!(app.schedule.load_started_history_rev, 1);
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert_eq!(app.schedule.history_revision, 2);
+    app.schedule.save_in_flight = true;
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(refreshed_cfg, vec![stale_entry]),
+    ))));
+    assert!(!app.schedule.is_loading);
+    assert!(app.schedule.history.is_empty());
+    assert!(app.schedule.backend.is_some());
+}
+
+#[test]
+fn deferred_close_preserves_active_scan_until_actual_exit() {
+    let mut app = make_test_app();
+    let scan_cancel = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.scan_id = 7;
+    app.active_scan_cancel = Some(scan_cancel.clone());
+    app.schedule.save_in_flight = true;
+
+    // Deferring close during an in-flight save must leave the active scan intact.
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+    assert_eq!(app.phase, AppPhase::Scanning);
+    assert_eq!(app.scan_id, 7);
+    assert!(!scan_cancel.is_cancelled());
+    assert!(app.active_scan_cancel.is_some());
+
+    // Dismissing the close modal preserves the active scan so it can finish normally.
+    let _ = app.update(Message::DismissCloseModal);
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+    assert_eq!(app.phase, AppPhase::Scanning);
+    assert_eq!(app.scan_id, 7);
+    assert!(!scan_cancel.is_cancelled());
+    assert!(app.active_scan_cancel.is_some());
+
+    let _ = app.update(Message::ScanFinished(7, ScanTaskResult::Cancelled));
+    assert_eq!(app.phase, AppPhase::Idle);
+    assert!(app.active_scan_cancel.is_none());
+
+    // When a deferred close proceeds to exit after the final save succeeds, cancel the scan.
+    let exit_scan_cancel = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.scan_id = 8;
+    app.active_scan_cancel = Some(exit_scan_cancel.clone());
+    app.schedule.save_in_flight = true;
+    app.schedule.pending_save = false;
+    let rev = app.schedule.save_revision;
+
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.schedule.close_after_save);
+    assert!(app.show_close_during_clean_modal);
+    assert_eq!(app.phase, AppPhase::Scanning);
+    assert!(!exit_scan_cancel.is_cancelled());
+
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev,
+        result: Ok(sample_status(app.schedule.config.clone(), vec![])),
+    }));
+    assert!(!app.schedule.save_in_flight);
+    assert!(!app.schedule.close_after_save);
+    assert!(!app.show_close_during_clean_modal);
+    assert!(exit_scan_cancel.is_cancelled());
+    assert!(app.active_scan_cancel.is_none());
 }

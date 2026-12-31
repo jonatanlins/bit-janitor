@@ -5,8 +5,9 @@ use crate::core::schedule::model::{
     BackendStatus, ScheduleConfig, ScheduleFrequency, SchedulerBackendKind,
 };
 use crate::core::schedule::store::{SchedulePaths, write_private_temp_file};
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Opening marker delimiting BitJanitor's managed block in user crontab.
 pub const CRON_BEGIN_MARKER: &str = "# BEGIN bit-janitor scheduled-clean";
@@ -98,7 +99,8 @@ pub fn has_managed_cron_block(crontab: &str) -> bool {
 /// Returns the raw right-hand side of the last non-empty Cronie `CRON_TZ` assignment in `crontab`.
 ///
 /// Returns `None` when no `CRON_TZ` assignment is present or when the last assignment clears it
-/// (empty, whitespace-only, `""`, or `''`).
+/// (empty, unquoted whitespace-only, `""`, or `''`). Quoted whitespace such as `"  "` or `'  '`
+/// is preserved by Cronie's `load_env` and treated as non-empty.
 fn active_cron_tz_assignment(crontab: &str) -> Option<&str> {
     let mut active = None;
     for line in crontab.lines() {
@@ -123,7 +125,7 @@ fn active_cron_tz_assignment(crontab: &str) -> Option<&str> {
                     .and_then(|s| s.strip_suffix('\''))
             })
             .unwrap_or(raw_rhs);
-        active = if effective.trim().is_empty() {
+        active = if effective.is_empty() {
             None
         } else {
             Some(raw_rhs)
@@ -326,18 +328,56 @@ fn is_missing_crontab_message(combined: &str) -> bool {
         || (lower.contains("can't open") && lower.contains("no such file"))
 }
 
-pub(super) fn install_user_crontab(
+fn crontab_temp_dir_candidates(paths: &SchedulePaths) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    for candidate in [
+        paths.config_file.parent().map(Path::to_path_buf),
+        paths.lock_file.parent().map(Path::to_path_buf),
+        Some(env::temp_dir()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !candidate.as_os_str().is_empty() && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+fn create_crontab_temp_file(paths: &SchedulePaths, contents: &[u8]) -> Result<PathBuf> {
+    let candidates = crontab_temp_dir_candidates(paths);
+    let mut attempted = Vec::with_capacity(candidates.len());
+    let mut last_err = None;
+
+    for dir in &candidates {
+        match write_private_temp_file(dir, ".crontab", contents) {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                attempted.push(dir.display().to_string());
+                last_err = Some(err);
+            }
+        }
+    }
+
+    match last_err {
+        Some(err) => Err(CleanerError::InvalidConfig(format!(
+            "cannot create temporary crontab file in any candidate directory ({}): {err}",
+            attempted.join(", ")
+        ))),
+        None => Err(CleanerError::InvalidConfig(format!(
+            "cannot resolve crontab temp directory from {}",
+            paths.config_file.display()
+        ))),
+    }
+}
+
+pub(crate) fn install_user_crontab(
     paths: &SchedulePaths,
     contents: &str,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
-    let temp_dir = paths.config_file.parent().ok_or_else(|| {
-        CleanerError::InvalidConfig(format!(
-            "cannot resolve crontab temp directory from {}",
-            paths.config_file.display()
-        ))
-    })?;
-    let tmp_path = write_private_temp_file(temp_dir, ".crontab", contents.as_bytes())?;
+    let tmp_path = create_crontab_temp_file(paths, contents.as_bytes())?;
     let tmp_str = tmp_path.to_string_lossy().into_owned();
     let res = runner.run("crontab", &[tmp_str.as_str()]);
     let _ = fs::remove_file(&tmp_path);

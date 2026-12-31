@@ -265,9 +265,13 @@ pub struct ScheduleUiState {
     pub next_run_at: Option<DateTime<Utc>>,
     pub history: Vec<ScheduleHistoryEntry>,
     pub eligible_modules: Vec<EligibleModuleInfo>,
+    pub has_loaded: bool,
     pub is_loading: bool,
     pub is_running_now: bool,
     pub is_clearing_history: bool,
+    pub history_revision: u64,
+    pub save_started_history_rev: u64,
+    pub load_started_history_rev: u64,
     pub save_revision: u64,
     pub save_in_flight: bool,
     pub pending_save: bool,
@@ -293,9 +297,13 @@ impl Default for ScheduleUiState {
             next_run_at: None,
             history: Vec::new(),
             eligible_modules: Vec::new(),
+            has_loaded: false,
             is_loading: false,
             is_running_now: false,
             is_clearing_history: false,
+            history_revision: 0,
+            save_started_history_rev: 0,
+            load_started_history_rev: 0,
             save_revision: 0,
             save_in_flight: false,
             pending_save: false,
@@ -316,6 +324,7 @@ impl ScheduleUiState {
     pub fn for_capabilities(capabilities: &HostCapabilities) -> Self {
         Self {
             eligible_modules: eligible_modules_for(capabilities),
+            has_loaded: false,
             is_loading: true,
             backend_mode: ScheduleBackendMode::LiveHost,
             ..Self::default()
@@ -325,17 +334,26 @@ impl ScheduleUiState {
     /// Creates a hermetic [`ScheduleUiState`] for tests that avoids spawning live OS scheduler workers.
     pub fn for_test() -> Self {
         Self {
+            has_loaded: true,
+            is_loading: false,
             backend_mode: ScheduleBackendMode::NoOp,
             ..Self::default()
         }
     }
 
     pub fn apply_status(&mut self, status: ScheduleStatus) {
+        self.apply_status_with_history(status, true);
+    }
+
+    pub fn apply_status_with_history(&mut self, status: ScheduleStatus, apply_history: bool) {
+        self.has_loaded = true;
         self.last_persisted_config = status.config.clone();
         self.config = status.config;
         self.backend = Some(status.backend);
         self.next_run_at = status.next_run_at;
-        self.history = status.history;
+        if apply_history {
+            self.history = status.history;
+        }
         self.eligible_modules = status.eligible_modules;
         self.last_error = None;
         self.pending_retry_config = None;

@@ -102,6 +102,14 @@ impl SchedulePaths {
     pub fn config_lock_file(&self) -> PathBuf {
         self.lock_file.with_file_name("schedule-config.lock")
     }
+
+    /// Returns the advisory lock file path used to serialize schedule history mutations.
+    ///
+    /// Kept separate from `schedule.lock` and `schedule-config.lock` as a leaf lock so history
+    /// appends and clears never undo each other or introduce lock-order cycles.
+    pub fn history_lock_file(&self) -> PathBuf {
+        self.lock_file.with_file_name("schedule-history.lock")
+    }
 }
 
 /// Atomically writes `contents` to `path` via a unique sibling temp file + `rename`.
@@ -263,11 +271,16 @@ pub fn load_history(path: &Path) -> Result<Vec<ScheduleHistoryEntry>> {
     Ok(file.entries)
 }
 
+fn history_lock_path_for(history_path: &Path) -> PathBuf {
+    history_path.with_file_name("schedule-history.lock")
+}
+
 /// Prepends `entry` to the persisted history at `path`, capping to [`MAX_HISTORY_ENTRIES`].
 pub fn append_history_entry(
     path: &Path,
     entry: ScheduleHistoryEntry,
 ) -> Result<Vec<ScheduleHistoryEntry>> {
+    let _lock = acquire_history_lock(&history_lock_path_for(path))?;
     let mut entries = load_history(path)?;
     entries.insert(0, entry);
     entries.truncate(MAX_HISTORY_ENTRIES);
@@ -277,6 +290,7 @@ pub fn append_history_entry(
 
 /// Clears all persisted scheduled clean history entries at `path`.
 pub fn clear_history(path: &Path) -> Result<()> {
+    let _lock = acquire_history_lock(&history_lock_path_for(path))?;
     write_history_file(path, &[])
 }
 
@@ -300,6 +314,12 @@ pub struct ScheduleRunLock {
 /// RAII guard holding an exclusive blocking advisory lock on `schedule-config.lock`.
 #[derive(Debug)]
 pub struct ScheduleConfigLock {
+    _file: File,
+}
+
+/// RAII guard holding an exclusive blocking advisory lock on `schedule-history.lock`.
+#[derive(Debug)]
+pub struct ScheduleHistoryLock {
     _file: File,
 }
 
@@ -340,4 +360,15 @@ pub fn acquire_config_lock(lock_path: &Path) -> Result<ScheduleConfigLock> {
     file.lock()
         .map_err(|err| CleanerError::io(lock_path, err))?;
     Ok(ScheduleConfigLock { _file: file })
+}
+
+/// Acquires a blocking exclusive advisory lock at `lock_path` using safe [`File::lock`].
+///
+/// Serializes history appends and clears so a concurrent clear cannot be undone by an in-flight
+/// append writing back stale entries.
+pub fn acquire_history_lock(lock_path: &Path) -> Result<ScheduleHistoryLock> {
+    let file = open_lock_file(lock_path)?;
+    file.lock()
+        .map_err(|err| CleanerError::io(lock_path, err))?;
+    Ok(ScheduleHistoryLock { _file: file })
 }

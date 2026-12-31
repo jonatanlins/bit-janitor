@@ -26,6 +26,7 @@ pub use runner::{
     run_scheduled_clean, run_scheduled_clean_cancellable, save_and_apply, update_and_apply,
 };
 pub use store::{
-    ScheduleConfigLock, SchedulePaths, ScheduleRunLock, acquire_config_lock, acquire_run_lock,
-    append_history_entry, load_config, load_history, save_config, write_atomic,
+    ScheduleConfigLock, ScheduleHistoryLock, SchedulePaths, ScheduleRunLock, acquire_config_lock,
+    acquire_history_lock, acquire_run_lock, append_history_entry, load_config, load_history,
+    save_config, write_atomic,
 };

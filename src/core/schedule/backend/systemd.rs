@@ -1,5 +1,5 @@
 use super::{
-    BackendRollback, read_optional_file, restore_or_remove, restore_symlink,
+    BackendRollback, read_optional_file, restore_or_remove, restore_symlink, run_rollback_cmd,
     validate_scheduler_path,
 };
 use crate::core::command::CommandRunner;
@@ -18,8 +18,8 @@ pub const SYSTEMD_SERVICE_NAME: &str = "bit-janitor-scheduled-clean.service";
 /// Managed `systemd --user` timer unit filename.
 pub const SYSTEMD_TIMER_NAME: &str = "bit-janitor-scheduled-clean.timer";
 
-/// Escapes an executable path for embedding inside a double-quoted `ExecStart="..."` argument
-/// according to `systemd.syntax(7)` (including `%` specifier escaping).
+/// Escapes a value for embedding inside a double-quoted `ExecStart="..."` or `Environment="..."`
+/// setting according to `systemd.syntax(7)` (including `%` specifier escaping).
 pub fn escape_systemd_exec_arg(raw: &str) -> Result<String> {
     if raw.chars().any(char::is_control) {
         return Err(CleanerError::InvalidConfig(
@@ -56,9 +56,33 @@ pub fn render_on_calendar(config: &ScheduleConfig) -> String {
 }
 
 /// Renders `bit-janitor-scheduled-clean.service` unit contents.
-pub fn render_service_unit(executable: &Path) -> Result<String> {
+pub fn render_service_unit(executable: &Path, paths: &SchedulePaths) -> Result<String> {
     let raw_exe = validate_scheduler_path(executable, "executable")?;
+    let config_home = paths
+        .config_file
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            CleanerError::InvalidConfig(format!(
+                "cannot resolve XDG_CONFIG_HOME from {}",
+                paths.config_file.display()
+            ))
+        })?;
+    let state_home = paths
+        .history_file
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            CleanerError::InvalidConfig(format!(
+                "cannot resolve XDG_STATE_HOME from {}",
+                paths.history_file.display()
+            ))
+        })?;
+    let raw_cfg_home = validate_scheduler_path(config_home, "config_home")?;
+    let raw_state_home = validate_scheduler_path(state_home, "state_home")?;
     let escaped_exe = escape_systemd_exec_arg(&raw_exe)?;
+    let escaped_cfg_home = escape_systemd_exec_arg(&raw_cfg_home)?;
+    let escaped_state_home = escape_systemd_exec_arg(&raw_state_home)?;
     Ok(format!(
         "# Managed by BitJanitor — edits will be overwritten when schedule settings change.\n\
          [Unit]\n\
@@ -66,6 +90,8 @@ pub fn render_service_unit(executable: &Path) -> Result<String> {
          \n\
          [Service]\n\
          Type=oneshot\n\
+         Environment=\"XDG_CONFIG_HOME={escaped_cfg_home}\"\n\
+         Environment=\"XDG_STATE_HOME={escaped_state_home}\"\n\
          ExecStart=\"{escaped_exe}\" schedule run --scheduled\n\
          Nice=10\n\
          IOSchedulingClass=idle\n"
@@ -115,7 +141,7 @@ pub(crate) fn apply_with_rollback(
     runner: &dyn CommandRunner,
 ) -> Result<BackendRollback> {
     let (service_path, timer_path, wants_symlink_path) = unit_and_wants_paths(paths)?;
-    let service_body = render_service_unit(executable)?;
+    let service_body = render_service_unit(executable, paths)?;
     let timer_body = render_timer_unit(config);
 
     let prev_service = read_optional_file(&service_path)?;
@@ -123,17 +149,23 @@ pub(crate) fn apply_with_rollback(
     let prev_wants_target = fs::read_link(&wants_symlink_path).ok();
     let was_enabled = wants_symlink_path.symlink_metadata().is_ok();
     let had_previous_timer = prev_timer.is_some();
+    let was_active = if had_previous_timer {
+        query_timer_active_state(runner).0
+    } else {
+        false
+    };
 
     write_atomic(&service_path, service_body.as_bytes())?;
     if let Err(err) = write_atomic(&timer_path, timer_body.as_bytes()) {
-        restore_or_remove(&service_path, prev_service.as_deref());
-        return Err(err);
+        let mut rollback_errors = Vec::new();
+        if let Err(rb_err) = restore_or_remove(&service_path, prev_service.as_deref()) {
+            rollback_errors.push(rb_err);
+        }
+        return Err(err.with_rollback_errors(rollback_errors));
     }
 
-    let mut was_active = false;
     let activate = (|| -> Result<()> {
         if reset_timer_state && had_previous_timer {
-            was_active = query_timer_active_state(runner).0;
             let _ = runner.run_allow_nonzero("systemctl", &["--user", "stop", SYSTEMD_TIMER_NAME]);
         }
         runner.run("systemctl", &["--user", "daemon-reload"])?;
@@ -151,13 +183,29 @@ pub(crate) fn apply_with_rollback(
     })();
 
     if let Err(err) = activate {
-        restore_or_remove(&service_path, prev_service.as_deref());
-        restore_or_remove(&timer_path, prev_timer.as_deref());
-        let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
-        if was_active {
-            let _ = runner.run_allow_nonzero("systemctl", &["--user", "start", SYSTEMD_TIMER_NAME]);
+        let mut rollback_errors = Vec::new();
+        if let Err(rb_err) = restore_or_remove(&service_path, prev_service.as_deref()) {
+            rollback_errors.push(rb_err);
         }
-        return Err(err);
+        if let Err(rb_err) = restore_or_remove(&timer_path, prev_timer.as_deref()) {
+            rollback_errors.push(rb_err);
+        }
+        if let Err(rb_err) =
+            run_rollback_cmd(runner, "systemctl", &["--user", "daemon-reload"], |_| false)
+        {
+            rollback_errors.push(rb_err);
+        }
+        if was_active
+            && let Err(rb_err) = run_rollback_cmd(
+                runner,
+                "systemctl",
+                &["--user", "start", SYSTEMD_TIMER_NAME],
+                |_| false,
+            )
+        {
+            rollback_errors.push(rb_err);
+        }
+        return Err(err.with_rollback_errors(rollback_errors));
     }
     Ok(BackendRollback::Systemd {
         service_path,
@@ -187,6 +235,11 @@ pub(crate) fn disable_with_rollback(
     let prev_wants_target = fs::read_link(&wants_symlink_path).ok();
     let was_enabled = wants_symlink_path.symlink_metadata().is_ok();
     let had_files = prev_service.is_some() || prev_timer.is_some();
+    let was_active = if prev_timer.is_some() {
+        query_timer_active_state(runner).0
+    } else {
+        false
+    };
 
     let out = runner.run_allow_nonzero(
         "systemctl",
@@ -206,30 +259,51 @@ pub(crate) fn disable_with_rollback(
         });
     }
 
-    // Clear Persistent=true stamp file before uninstalling the timer unit (per systemd.timer(5)).
-    let _ = runner.run_allow_nonzero(
-        "systemctl",
-        &["--user", "clean", "--what=state", SYSTEMD_TIMER_NAME],
-    );
+    let rollback = if had_files {
+        BackendRollback::Systemd {
+            service_path: service_path.clone(),
+            timer_path: timer_path.clone(),
+            wants_symlink_path,
+            prev_service,
+            prev_timer,
+            prev_wants_target,
+            was_enabled,
+            was_active,
+        }
+    } else {
+        BackendRollback::NoOp
+    };
 
-    remove_if_present(&timer_path)?;
-    remove_if_present(&service_path)?;
-    if had_files || out.success() {
-        runner.run("systemctl", &["--user", "daemon-reload"])?;
+    let post_disable = (|| -> Result<()> {
+        // Clear Persistent=true stamp file before uninstalling the timer unit (per systemd.timer(5)).
+        let _ = runner.run_allow_nonzero(
+            "systemctl",
+            &["--user", "clean", "--what=state", SYSTEMD_TIMER_NAME],
+        );
+
+        remove_if_present(&timer_path)?;
+        remove_if_present(&service_path)?;
+        if had_files || out.success() {
+            runner.run("systemctl", &["--user", "daemon-reload"])?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = post_disable {
+        let rollback_errors = rollback.restore(runner).err().unwrap_or_default();
+        return Err(err.with_rollback_errors(rollback_errors));
     }
-    if !had_files {
-        return Ok(BackendRollback::NoOp);
-    }
-    Ok(BackendRollback::Systemd {
-        service_path,
-        timer_path,
-        wants_symlink_path,
-        prev_service,
-        prev_timer,
-        prev_wants_target,
-        was_enabled,
-        was_active: false,
-    })
+
+    Ok(rollback)
+}
+
+/// Returns `true` if any managed systemd user unit file or its `timers.target.wants` symlink
+/// exists (using `symlink_metadata` so dangling symlinks are detected).
+pub(crate) fn has_managed_unit_files(paths: &SchedulePaths) -> Result<bool> {
+    let (service_path, timer_path, wants_symlink_path) = unit_and_wants_paths(paths)?;
+    Ok(path_entry_exists(&service_path)?
+        || path_entry_exists(&timer_path)?
+        || path_entry_exists(&wants_symlink_path)?)
 }
 
 /// Removes stale managed unit files and the `timers.target.wants` enablement symlink without
@@ -250,12 +324,19 @@ pub(crate) fn cleanup_stale_unit_files_with_rollback(
         .and_then(|()| remove_if_present(&timer_path))
         .and_then(|()| remove_if_present(&service_path))
     {
-        restore_or_remove(&service_path, prev_service.as_deref());
-        restore_or_remove(&timer_path, prev_timer.as_deref());
-        if let Some(target) = prev_wants_target.as_deref() {
-            restore_symlink(&wants_symlink_path, target);
+        let mut rollback_errors = Vec::new();
+        if let Err(rb_err) = restore_or_remove(&service_path, prev_service.as_deref()) {
+            rollback_errors.push(rb_err);
         }
-        return Err(err);
+        if let Err(rb_err) = restore_or_remove(&timer_path, prev_timer.as_deref()) {
+            rollback_errors.push(rb_err);
+        }
+        if let Some(target) = prev_wants_target.as_deref()
+            && let Err(rb_err) = restore_symlink(&wants_symlink_path, target)
+        {
+            rollback_errors.push(rb_err);
+        }
+        return Err(err.with_rollback_errors(rollback_errors));
     }
     Ok(BackendRollback::StaleSystemdFiles {
         service_path,
@@ -362,12 +443,20 @@ fn unit_and_wants_paths(paths: &SchedulePaths) -> Result<(PathBuf, PathBuf, Path
     ))
 }
 
-fn is_missing_unit_message(combined: &str) -> bool {
+pub(super) fn is_missing_unit_message(combined: &str) -> bool {
     let lower = combined.to_ascii_lowercase();
     lower.contains("does not exist")
         || lower.contains("not found")
         || lower.contains("no such file")
         || lower.contains("not loaded")
+}
+
+fn path_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CleanerError::io(path, err)),
+    }
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {

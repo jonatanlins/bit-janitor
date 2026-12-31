@@ -70,7 +70,9 @@ fn history_header(app: &App) -> Element<'_, Message> {
     if count > 0 {
         let enabled = !app.schedule.is_clearing_history
             && !app.schedule.is_running_now
-            && !app.schedule.is_loading;
+            && !app.schedule.is_loading
+            && !app.schedule.save_in_flight
+            && !app.schedule.pending_save;
         header = header.push(clear_history_button(
             enabled,
             app.schedule.is_clearing_history,

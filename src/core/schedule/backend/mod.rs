@@ -4,7 +4,7 @@ pub mod systemd;
 
 use super::model::{BackendStatus, ScheduleConfig, SchedulerBackendKind};
 use super::store::{SchedulePaths, write_atomic};
-use crate::core::command::{CommandRunner, HostPlatform};
+use crate::core::command::{CommandOutput, CommandRunner, HostPlatform};
 use crate::core::error::{CleanerError, Result};
 use crate::core::platform::HostPaths;
 use std::env;
@@ -52,8 +52,13 @@ pub(crate) enum BackendRollback {
 impl BackendRollback {
     /// Best-effort restoration of the previously active OS scheduler state.
     ///
-    /// Ignores rollback errors so callers always return the original failure.
-    pub(crate) fn restore(&self, runner: &dyn CommandRunner) {
+    /// Runs every restoration step without aborting early and returns all encountered errors so
+    /// callers can surface rollback failures alongside the original error.
+    pub(crate) fn restore(
+        &self,
+        runner: &dyn CommandRunner,
+    ) -> std::result::Result<(), Vec<String>> {
+        let mut errors = Vec::new();
         match self {
             Self::Systemd {
                 service_path,
@@ -65,35 +70,110 @@ impl BackendRollback {
                 was_enabled,
                 was_active,
             } => {
-                if prev_timer.is_some() && *was_enabled {
-                    restore_or_remove(service_path, prev_service.as_deref());
-                    restore_or_remove(timer_path, prev_timer.as_deref());
-                    if let Some(target) = prev_wants_target.as_deref() {
-                        restore_symlink(wants_symlink_path, target);
+                if prev_timer.is_some() {
+                    if let Err(err) = restore_or_remove(service_path, prev_service.as_deref()) {
+                        errors.push(err);
                     }
-                    let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
-                    let _ = runner.run_allow_nonzero(
-                        "systemctl",
-                        &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME],
-                    );
-                } else if prev_timer.is_some() && *was_active {
-                    restore_or_remove(service_path, prev_service.as_deref());
-                    restore_or_remove(timer_path, prev_timer.as_deref());
-                    restore_or_remove_symlink(wants_symlink_path, prev_wants_target.as_deref());
-                    let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
-                    let _ = runner.run_allow_nonzero(
-                        "systemctl",
-                        &["--user", "start", systemd::SYSTEMD_TIMER_NAME],
-                    );
+                    if let Err(err) = restore_or_remove(timer_path, prev_timer.as_deref()) {
+                        errors.push(err);
+                    }
+                    if let Err(err) =
+                        restore_or_remove_symlink(wants_symlink_path, prev_wants_target.as_deref())
+                    {
+                        errors.push(err);
+                    }
+                    if let Err(err) =
+                        run_rollback_cmd(runner, "systemctl", &["--user", "daemon-reload"], |_| {
+                            false
+                        })
+                    {
+                        errors.push(err);
+                    }
+                    match (*was_enabled, *was_active) {
+                        (true, true) => {
+                            if let Err(err) = run_rollback_cmd(
+                                runner,
+                                "systemctl",
+                                &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME],
+                                |_| false,
+                            ) {
+                                errors.push(err);
+                            }
+                        }
+                        (true, false) => {
+                            if let Err(err) = run_rollback_cmd(
+                                runner,
+                                "systemctl",
+                                &["--user", "enable", systemd::SYSTEMD_TIMER_NAME],
+                                |_| false,
+                            ) {
+                                errors.push(err);
+                            }
+                            if let Err(err) = run_rollback_cmd(
+                                runner,
+                                "systemctl",
+                                &["--user", "stop", systemd::SYSTEMD_TIMER_NAME],
+                                |_| false,
+                            ) {
+                                errors.push(err);
+                            }
+                        }
+                        (false, true) => {
+                            if let Err(err) = run_rollback_cmd(
+                                runner,
+                                "systemctl",
+                                &["--user", "disable", systemd::SYSTEMD_TIMER_NAME],
+                                |_| false,
+                            ) {
+                                errors.push(err);
+                            }
+                            if let Err(err) = run_rollback_cmd(
+                                runner,
+                                "systemctl",
+                                &["--user", "start", systemd::SYSTEMD_TIMER_NAME],
+                                |_| false,
+                            ) {
+                                errors.push(err);
+                            }
+                        }
+                        (false, false) => {
+                            if let Err(err) = run_rollback_cmd(
+                                runner,
+                                "systemctl",
+                                &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME],
+                                |_| false,
+                            ) {
+                                errors.push(err);
+                            }
+                        }
+                    }
                 } else {
-                    let _ = runner.run_allow_nonzero(
+                    if let Err(err) = run_rollback_cmd(
+                        runner,
                         "systemctl",
                         &["--user", "disable", "--now", systemd::SYSTEMD_TIMER_NAME],
-                    );
-                    restore_or_remove(service_path, prev_service.as_deref());
-                    restore_or_remove(timer_path, prev_timer.as_deref());
-                    restore_or_remove_symlink(wants_symlink_path, prev_wants_target.as_deref());
-                    let _ = runner.run_allow_nonzero("systemctl", &["--user", "daemon-reload"]);
+                        |out| systemd::is_missing_unit_message(&out.combined()),
+                    ) {
+                        errors.push(err);
+                    }
+                    if let Err(err) = restore_or_remove(service_path, prev_service.as_deref()) {
+                        errors.push(err);
+                    }
+                    if let Err(err) = restore_or_remove(timer_path, prev_timer.as_deref()) {
+                        errors.push(err);
+                    }
+                    if let Err(err) =
+                        restore_or_remove_symlink(wants_symlink_path, prev_wants_target.as_deref())
+                    {
+                        errors.push(err);
+                    }
+                    if let Err(err) =
+                        run_rollback_cmd(runner, "systemctl", &["--user", "daemon-reload"], |_| {
+                            false
+                        })
+                    {
+                        errors.push(err);
+                    }
                 }
             }
             Self::Cron {
@@ -102,9 +182,13 @@ impl BackendRollback {
                 had_crontab,
             } => {
                 if !had_crontab && prev_crontab.trim().is_empty() {
-                    let _ = runner.run_allow_nonzero("crontab", &["-r"]);
-                } else {
-                    let _ = cron::install_user_crontab(paths, prev_crontab, runner);
+                    if let Err(err) =
+                        run_rollback_cmd(runner, "crontab", &["-r"], is_missing_crontab_output)
+                    {
+                        errors.push(err);
+                    }
+                } else if let Err(err) = cron::install_user_crontab(paths, prev_crontab, runner) {
+                    errors.push(format!("failed to restore crontab: {err}"));
                 }
             }
             Self::Launchd {
@@ -116,13 +200,27 @@ impl BackendRollback {
                 let domain = format!("gui/{uid}");
                 let service = format!("{domain}/{}", launchd::LAUNCHD_LABEL);
                 let plist_str = plist_path.to_string_lossy().into_owned();
-                let _ = runner.run_allow_nonzero("launchctl", &["bootout", service.as_str()]);
-                restore_or_remove(plist_path, prev_plist.as_deref());
-                if prev_plist.is_some() && *was_loaded {
-                    let _ = runner.run_allow_nonzero(
+                if let Err(err) = run_rollback_cmd(
+                    runner,
+                    "launchctl",
+                    &["bootout", service.as_str()],
+                    launchd::is_launchd_not_loaded,
+                ) {
+                    errors.push(err);
+                }
+                if let Err(err) = restore_or_remove(plist_path, prev_plist.as_deref()) {
+                    errors.push(err);
+                }
+                if prev_plist.is_some()
+                    && *was_loaded
+                    && let Err(err) = run_rollback_cmd(
+                        runner,
                         "launchctl",
                         &["bootstrap", domain.as_str(), plist_str.as_str()],
-                    );
+                        |_| false,
+                    )
+                {
+                    errors.push(err);
                 }
             }
             Self::StaleSystemdFiles {
@@ -133,13 +231,24 @@ impl BackendRollback {
                 prev_timer,
                 prev_wants_target,
             } => {
-                restore_or_remove(service_path, prev_service.as_deref());
-                restore_or_remove(timer_path, prev_timer.as_deref());
-                if let Some(target) = prev_wants_target.as_deref() {
-                    restore_symlink(wants_symlink_path, target);
+                if let Err(err) = restore_or_remove(service_path, prev_service.as_deref()) {
+                    errors.push(err);
+                }
+                if let Err(err) = restore_or_remove(timer_path, prev_timer.as_deref()) {
+                    errors.push(err);
+                }
+                if let Some(target) = prev_wants_target.as_deref()
+                    && let Err(err) = restore_symlink(wants_symlink_path, target)
+                {
+                    errors.push(err);
                 }
             }
             Self::NoOp => {}
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
         }
     }
 }
@@ -351,19 +460,21 @@ pub(crate) fn disable_backend_with_rollback(
 /// Removes any stale BitJanitor-managed trigger left on the alternate Linux scheduler backend.
 ///
 /// When `systemd --user` is active, removes any leftover managed cron block (if `crontab` is
-/// installed). When `cron` is active, deletes leftover systemd unit files and the
+/// installed). When `cron` is active, this assumes no live systemd runtime
+/// (`systemd_runtime_available = false`) and deletes leftover systemd unit files and the
 /// `timers.target.wants` symlink without invoking `systemctl`.
 pub fn cleanup_alternate_backend(
     active: SchedulerBackendKind,
     paths: &SchedulePaths,
     runner: &dyn CommandRunner,
 ) -> Result<()> {
-    cleanup_alternate_backend_with_rollback(active, paths, runner).map(|_| ())
+    cleanup_alternate_backend_with_rollback(active, paths, false, runner).map(|_| ())
 }
 
 pub(crate) fn cleanup_alternate_backend_with_rollback(
     active: SchedulerBackendKind,
     paths: &SchedulePaths,
+    systemd_runtime_available: bool,
     runner: &dyn CommandRunner,
 ) -> Result<BackendRollback> {
     match active {
@@ -374,7 +485,20 @@ pub(crate) fn cleanup_alternate_backend_with_rollback(
                 Ok(BackendRollback::NoOp)
             }
         }
-        SchedulerBackendKind::Cron => systemd::cleanup_stale_unit_files_with_rollback(paths),
+        SchedulerBackendKind::Cron => {
+            if !systemd::has_managed_unit_files(paths)? {
+                return Ok(BackendRollback::NoOp);
+            }
+            if !systemd_runtime_available {
+                systemd::cleanup_stale_unit_files_with_rollback(paths)
+            } else if runner.command_exists("systemctl") {
+                systemd::disable_with_rollback(paths, runner)
+            } else {
+                Err(CleanerError::SchedulerUnavailable(
+                    "cannot switch to cron or disable while managed systemd user units exist and `systemctl` is unavailable to stop the active timer".to_string(),
+                ))
+            }
+        }
         SchedulerBackendKind::Launchd | SchedulerBackendKind::Unavailable => {
             Ok(BackendRollback::NoOp)
         }
@@ -397,30 +521,85 @@ pub(super) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn restore_or_remove(path: &Path, previous: Option<&[u8]>) {
+pub(super) fn run_rollback_cmd(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[&str],
+    tolerate: impl FnOnce(&CommandOutput) -> bool,
+) -> std::result::Result<(), String> {
+    match runner.run_allow_nonzero(program, args) {
+        Ok(out) if out.success() || tolerate(&out) => Ok(()),
+        Ok(out) => {
+            let combined = out.combined();
+            let detail = combined.trim();
+            if detail.is_empty() {
+                Err(format!(
+                    "`{program} {}` exited with status {}",
+                    args.join(" "),
+                    out.status_code
+                ))
+            } else {
+                Err(format!(
+                    "`{program} {}` exited with status {}: {detail}",
+                    args.join(" "),
+                    out.status_code
+                ))
+            }
+        }
+        Err(err) => Err(format!("`{program} {}` failed: {err}", args.join(" "))),
+    }
+}
+
+fn is_missing_crontab_output(out: &CommandOutput) -> bool {
+    let lower = out.combined().to_ascii_lowercase();
+    lower.contains("no crontab for")
+        || (lower.contains("can't open") && lower.contains("no such file"))
+}
+
+pub(super) fn restore_or_remove(
+    path: &Path,
+    previous: Option<&[u8]>,
+) -> std::result::Result<(), String> {
     match previous {
-        Some(bytes) => {
-            let _ = write_atomic(path, bytes);
-        }
-        None => {
-            let _ = fs::remove_file(path);
-        }
+        Some(bytes) => write_atomic(path, bytes)
+            .map_err(|err| format!("failed to restore {}: {err}", path.display())),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+        },
     }
 }
 
-pub(super) fn restore_symlink(path: &Path, target: &Path) {
+pub(super) fn restore_symlink(path: &Path, target: &Path) -> std::result::Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     }
-    let _ = fs::remove_file(path);
-    let _ = symlink(target, path);
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed to remove {}: {err}", path.display())),
+    }
+    symlink(target, path).map_err(|err| {
+        format!(
+            "failed to restore symlink {} -> {}: {err}",
+            path.display(),
+            target.display()
+        )
+    })
 }
 
-fn restore_or_remove_symlink(path: &Path, target: Option<&Path>) {
+fn restore_or_remove_symlink(
+    path: &Path,
+    target: Option<&Path>,
+) -> std::result::Result<(), String> {
     match target {
         Some(t) => restore_symlink(path, t),
-        None => {
-            let _ = fs::remove_file(path);
-        }
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+        },
     }
 }
