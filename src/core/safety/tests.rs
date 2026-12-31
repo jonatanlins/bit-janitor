@@ -297,20 +297,20 @@ fn resolves_inspects_and_clears_filtered_user_dirs_safely() {
 }
 
 #[test]
-fn measure_path_bytes_cancellable_aborts_when_cancelled() {
+fn cancellable_measurements_abort_when_cancelled() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("blob.bin");
     fs::write(&file, vec![0u8; 64]).unwrap();
 
     let token = CancelToken::new();
     assert_eq!(
-        measure_path_bytes_cancellable(dir.path(), &token).expect("measure"),
+        measure_paths_cancellable(&[dir.path().to_path_buf()], &token).expect("measure"),
         64
     );
 
     token.cancel();
     assert!(matches!(
-        measure_path_bytes_cancellable(dir.path(), &token),
+        measure_paths_cancellable(&[dir.path().to_path_buf()], &token),
         Err(CleanerError::Cancelled)
     ));
     assert!(matches!(
@@ -551,4 +551,61 @@ fn clearing_a_subdirectory_swapped_for_a_symlink_never_leaves_the_root() {
         outcome.failures.as_slice(),
         [CleanerError::UnsafePath { .. }]
     ));
+}
+
+#[test]
+fn measured_size_ignores_sparse_holes_and_links_that_outlive_the_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = dir.path().join("cache");
+    let project = dir.path().join("project");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    let sparse = fs::File::create(cache.join("sparse.img")).unwrap();
+    sparse.set_len(1 << 30).unwrap();
+    assert!(measure_path_bytes(&cache) < 1 << 20);
+    fs::remove_file(cache.join("sparse.img")).unwrap();
+
+    // Both links inside the tree: the data is freed once.
+    fs::write(cache.join("a.bin"), vec![1u8; 1000]).unwrap();
+    fs::hard_link(cache.join("a.bin"), cache.join("b.bin")).unwrap();
+    assert_eq!(measure_path_bytes(&cache), 1000);
+    match inspect_user_clean_dir(&cache, dir.path(), "cache", |_| false) {
+        DirInspectOutcome::Safe(info) => assert_eq!(info.bytes, 1000),
+        other => panic!("expected Safe outcome, got {other:?}"),
+    }
+
+    // Links split across the paths of one item are all removed together.
+    let second = dir.path().join("second");
+    fs::create_dir_all(&second).unwrap();
+    fs::rename(cache.join("b.bin"), second.join("b.bin")).unwrap();
+    assert_eq!(measure_path_bytes(&cache), 0);
+    assert_eq!(
+        measure_paths_cancellable(&[cache.clone(), second.clone()], &CancelToken::new()).unwrap(),
+        1000
+    );
+    fs::rename(second.join("b.bin"), cache.join("b.bin")).unwrap();
+
+    // A third link elsewhere keeps the data alive, so deleting the tree frees nothing.
+    fs::hard_link(cache.join("a.bin"), project.join("a.bin")).unwrap();
+    assert_eq!(measure_path_bytes(&cache), 0);
+
+    // Overlapping paths must not count one link twice and mistake it for the outside one.
+    let nested = cache.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::remove_file(cache.join("b.bin")).unwrap();
+    fs::rename(cache.join("a.bin"), nested.join("a.bin")).unwrap();
+    assert_eq!(
+        measure_paths_cancellable(&[nested, cache], &CancelToken::new()).unwrap(),
+        0
+    );
+
+    // A symlink counts as the link itself, never as its target.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    fs::write(second.join("big.bin"), vec![1u8; 100_000]).unwrap();
+    assert_eq!(
+        measure_paths_cancellable([&link], &CancelToken::new()).unwrap(),
+        measure_path_bytes(&link)
+    );
 }

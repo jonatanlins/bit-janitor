@@ -7,7 +7,7 @@ use crate::core::error::Result;
 use crate::core::format::join_display_paths;
 use crate::core::platform::HostCapabilities;
 use crate::core::safety::{
-    RemovalOutcome, measure_path_bytes_cancellable, safe_remove_user_dir_contents,
+    RemovalOutcome, measure_paths_cancellable, safe_remove_user_dir_contents,
 };
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
@@ -108,11 +108,7 @@ impl CleanerModule for MacOsAppCachesModule {
             if dirs.is_empty() {
                 continue;
             }
-            let mut total_bytes = 0u64;
-            for d in &dirs {
-                total_bytes =
-                    total_bytes.saturating_add(measure_path_bytes_cancellable(d, &ctx.cancel)?);
-            }
+            let total_bytes = measure_paths_cancellable(&dirs, &ctx.cancel)?;
             if total_bytes == 0 {
                 continue;
             }
