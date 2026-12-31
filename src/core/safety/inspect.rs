@@ -95,14 +95,23 @@ pub fn measure_path_bytes(path: &Path) -> u64 {
 }
 
 /// Measures all paths belonging to one cleanup item like [`measure_path_bytes`], counting files
-/// hardlinked across them and aborting promptly when `cancel` fires.
+/// hardlinked across them and aborting promptly when `cancel` fires. Paths nested inside another
+/// one are measured only once.
 pub fn measure_paths_cancellable<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
     cancel: &CancelToken,
 ) -> Result<u64> {
+    let mut roots: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|path| canonical_or_normalized(path))
+        .collect();
+    // Component-wise order puts every path right after the ancestor that already covers it.
+    roots.sort();
+    roots.dedup_by(|path, ancestor| path.starts_with(ancestor));
+
     let mut size = ReclaimableSize::default();
-    for path in paths {
-        size.add_path(path, Some(cancel))?;
+    for root in &roots {
+        size.add_path(root, Some(cancel))?;
     }
     Ok(size.bytes())
 }

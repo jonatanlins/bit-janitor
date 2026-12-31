@@ -514,4 +514,14 @@ fn measured_size_ignores_sparse_holes_and_links_that_outlive_the_tree() {
     // A third link elsewhere keeps the data alive, so deleting the tree frees nothing.
     fs::hard_link(cache.join("a.bin"), project.join("a.bin")).unwrap();
     assert_eq!(measure_path_bytes(&cache), 0);
+
+    // Overlapping paths must not count one link twice and mistake it for the outside one.
+    let nested = cache.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::remove_file(cache.join("b.bin")).unwrap();
+    fs::rename(cache.join("a.bin"), nested.join("a.bin")).unwrap();
+    assert_eq!(
+        measure_paths_cancellable(&[nested, cache], &CancelToken::new()).unwrap(),
+        0
+    );
 }
