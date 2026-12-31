@@ -337,15 +337,20 @@ fn commit_config_under_lock(
 
 /// Disables the active schedule, unregisters it from the OS scheduler, and persists `enabled = false`.
 pub fn disable(runtime: &ScheduleRuntime, runner: &dyn CommandRunner) -> Result<ScheduleStatus> {
+    ensure_non_root(runtime.uid, "disable")?;
     let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
     let now = runtime.now();
     let existing = load_config(&runtime.paths.config_file)?;
     let prev_config_bytes = read_optional_bytes(&runtime.paths.config_file)?;
     let systemd_fallback = build_systemd_fallback_registration(runtime, existing.as_ref());
-    let mut config = existing.unwrap_or_else(|| ScheduleConfig::default_at(now));
-    if config.instance_id.is_empty() {
-        config.instance_id = generate_schedule_instance_id();
-    }
+    let mut config = match existing {
+        Some(prev) => prev,
+        None => {
+            let mut fresh = ScheduleConfig::default_at(now);
+            fresh.instance_id = generate_schedule_instance_id();
+            fresh
+        }
+    };
     let history = load_history(&runtime.paths.history_file)?;
     config.enabled = false;
     config.updated_at = now.with_timezone(&Utc);
@@ -398,6 +403,7 @@ pub fn disable(runtime: &ScheduleRuntime, runner: &dyn CommandRunner) -> Result<
 
 /// Clears all persisted run history entries.
 pub fn clear_history(runtime: &ScheduleRuntime) -> Result<()> {
+    ensure_non_root(runtime.uid, "clear history for")?;
     clear_history_file(&runtime.paths.history_file)
 }
 
@@ -871,22 +877,23 @@ fn reconcile_schedule_timestamps(
     existing: Option<&ScheduleConfig>,
     now: DateTime<Local>,
 ) -> bool {
-    config.instance_id = existing
-        .map(|prev| prev.instance_id.as_str())
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(generate_schedule_instance_id);
     let reset_cadence = match existing {
         None => true,
         Some(prev) => (!prev.enabled && config.enabled) || cadence_changed(prev, config),
     };
     if reset_cadence {
+        config.instance_id = existing
+            .map(|prev| prev.instance_id.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(generate_schedule_instance_id);
         config.cadence_generation = existing
             .map(|prev| prev.cadence_generation.wrapping_add(1))
             .unwrap_or(1);
         config.last_scheduled_run_at = None;
         config.anchor_date = initial_anchor_date(config, now);
     } else if let Some(prev) = existing {
+        config.instance_id = prev.instance_id.clone();
         config.cadence_generation = prev.cadence_generation;
         config.anchor_date = prev.anchor_date;
         config.last_scheduled_run_at = prev.last_scheduled_run_at;

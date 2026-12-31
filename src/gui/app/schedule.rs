@@ -29,6 +29,10 @@ impl App {
                 self.dismiss_schedule_error();
                 Task::none()
             }
+            ScheduleMessage::DismissOperationError => {
+                self.clear_operation_error();
+                Task::none()
+            }
             ScheduleMessage::DismissRunBanner => {
                 self.schedule.last_run_banner = None;
                 Task::none()
@@ -81,9 +85,7 @@ impl App {
 
     pub(super) fn begin_schedule_load(&mut self) -> Task<Message> {
         self.schedule.is_loading = true;
-        if !self.schedule.has_pending_save_error() {
-            self.schedule.last_error = None;
-        }
+        self.clear_operation_error();
         self.schedule.load_started_history_rev = self.schedule.history_revision;
         self.spawn_load_schedule_task()
     }
@@ -250,7 +252,7 @@ impl App {
             return Task::none();
         }
         self.schedule.is_running_now = true;
-        self.schedule.last_error = None;
+        self.clear_operation_error();
         self.schedule.last_run_banner = None;
         self.push_log(
             LogCategory::Clean,
@@ -365,7 +367,7 @@ impl App {
             Ok(()) => {
                 self.schedule.history.clear();
                 self.schedule.history_revision = self.schedule.history_revision.wrapping_add(1);
-                self.schedule.last_error = None;
+                self.clear_operation_error();
             }
             Err(err) => {
                 self.schedule.last_error = Some(format!("Failed to clear history: {err}"));
@@ -377,6 +379,13 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn clear_operation_error(&mut self) {
+        self.schedule.last_error = match &self.schedule.save_status {
+            ScheduleSaveStatus::Error(save_err) => Some(save_err.clone()),
+            _ => None,
+        };
     }
 
     fn dismiss_schedule_error(&mut self) {

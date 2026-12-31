@@ -246,6 +246,7 @@ pub enum ScheduleMessage {
     ClearHistory,
     HistoryCleared(Result<(), String>),
     DismissError,
+    DismissOperationError,
     DismissRunBanner,
 }
 

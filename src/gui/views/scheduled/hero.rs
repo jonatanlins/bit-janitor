@@ -15,8 +15,17 @@ use iced::{Alignment, Element, Fill, FillPortion};
 pub(super) fn section(app: &App) -> Element<'_, Message> {
     let mut col = column![hero_card(app)].spacing(12).width(Fill);
 
+    if let ScheduleSaveStatus::Error(save_err) = &app.schedule.save_status {
+        col = col.push(save_error_banner(save_err));
+    }
     if let Some(err) = &app.schedule.last_error {
-        col = col.push(error_banner(app, err));
+        let already_shown_as_save_error = matches!(
+            &app.schedule.save_status,
+            ScheduleSaveStatus::Error(save_err) if save_err == err
+        );
+        if !already_shown_as_save_error {
+            col = col.push(operation_error_banner(err));
+        }
     }
     if app.schedule.backend_unavailable()
         && let Some(backend) = &app.schedule.backend
@@ -303,28 +312,47 @@ fn outcome_pill<'a>(outcome: RunOutcome) -> Element<'a, Message> {
     }
 }
 
-fn error_banner<'a>(app: &'a App, err: &'a str) -> Element<'a, Message> {
+fn save_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
     let tone = BannerTone::error();
-    let mut row_el = row![
+    let row_el = row![
         icons::icon(icons::WARNING, 16.0, tone.fg),
         text(err).size(13).color(tone.fg).width(Fill),
+        link_action(
+            "Retry",
+            tone.fg,
+            Message::Schedule(ScheduleMessage::RetrySave),
+        ),
+        link_action(
+            "Dismiss",
+            tone.fg,
+            Message::Schedule(ScheduleMessage::DismissError),
+        ),
     ]
     .spacing(10)
     .align_y(Alignment::Start)
     .width(Fill);
 
-    if matches!(app.schedule.save_status, ScheduleSaveStatus::Error(_)) {
-        row_el = row_el.push(link_action(
-            "Retry",
+    container(row_el)
+        .padding([10, 14])
+        .width(Fill)
+        .style(tone.style())
+        .into()
+}
+
+fn operation_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
+    let tone = BannerTone::error();
+    let row_el = row![
+        icons::icon(icons::WARNING, 16.0, tone.fg),
+        text(err).size(13).color(tone.fg).width(Fill),
+        link_action(
+            "Dismiss",
             tone.fg,
-            Message::Schedule(ScheduleMessage::RetrySave),
-        ));
-    }
-    row_el = row_el.push(link_action(
-        "Dismiss",
-        tone.fg,
-        Message::Schedule(ScheduleMessage::DismissError),
-    ));
+            Message::Schedule(ScheduleMessage::DismissOperationError),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Start)
+    .width(Fill);
 
     container(row_el)
         .padding([10, 14])

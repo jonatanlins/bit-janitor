@@ -1680,3 +1680,114 @@ fn retry_save_replays_edits_onto_reloaded_config_so_profile_selection_is_not_dro
     assert_eq!(app.schedule.config.profile, ScheduleProfile::Safe);
     assert_eq!(app.schedule.config.time.hour, 4);
 }
+
+#[test]
+fn failed_save_recovery_persists_across_run_now_and_clear_history() {
+    use crate::gui::views::scheduled::view;
+
+    let mut app = make_test_app();
+    let initial = ScheduleConfig {
+        enabled: true,
+        profile: ScheduleProfile::Safe,
+        ..ScheduleConfig::default()
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(
+            initial.clone(),
+            vec![sample_entry("run-1", RunOutcome::Success, 1024, vec![])],
+        ),
+    ))));
+
+    // Induce a save failure so save_status = Error and pending_retry_edits is populated.
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetProfile(
+        ScheduleProfile::Complete,
+    )));
+    let failed_rev = app.schedule.save_revision;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: failed_rev,
+        result: Err("backend locked".into()),
+    }));
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert_eq!(
+        app.schedule.pending_retry_edits,
+        Some(vec![ScheduleEdit::SetProfile(ScheduleProfile::Complete)])
+    );
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+
+    // Run Now starting and succeeding keeps save error recovery visible.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNow));
+    assert!(app.schedule.is_running_now);
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+    assert!(app.schedule.pending_retry_edits.is_some());
+
+    let run_entry = sample_entry("run-2", RunOutcome::Success, 2048, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Ok(
+        ScheduledRunResult::Executed {
+            entry: run_entry,
+            dry_run: false,
+            reports: vec![],
+        },
+    ))));
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+    assert!(app.schedule.pending_retry_edits.is_some());
+    let _ = view(&app);
+
+    // Clear History succeeding keeps save error recovery visible.
+    let _ = app.update(Message::Schedule(ScheduleMessage::ClearHistory));
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert!(app.schedule.history.is_empty());
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+    assert!(app.schedule.pending_retry_edits.is_some());
+
+    // An unrelated Run Now failure shows separately without erasing save_status or retry edits.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Err(
+        "lock held".into(),
+    ))));
+    assert!(
+        app.schedule
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("lock held"))
+    );
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert!(app.schedule.pending_retry_edits.is_some());
+    let _ = view(&app);
+
+    // Dismissing the operation error restores last_error to the pending save error without dropping retries.
+    let _ = app.update(Message::Schedule(ScheduleMessage::DismissOperationError));
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert!(app.schedule.pending_retry_edits.is_some());
+
+    // RetrySave recovers cleanly and clears all save-error state.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RetrySave));
+    let retry_rev = app.schedule.save_revision;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: retry_rev,
+        result: Ok(sample_status(app.schedule.config.clone(), vec![])),
+    }));
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+    assert!(app.schedule.last_error.is_none());
+    assert!(app.schedule.pending_retry_edits.is_none());
+}

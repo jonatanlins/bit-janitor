@@ -285,6 +285,7 @@ pub(crate) fn disable_with_rollback_with_fallback(
     };
 
     let loaded_unit_touched = disabled_ok || stopped_loaded_unit;
+    let synthesized_missing_timer = prev_timer.is_none() && loaded_unit_touched;
     let restore_service = prev_service.or_else(|| {
         loaded_unit_touched
             .then(|| fallback.map(|fb| fb.service_body.clone()))
@@ -295,8 +296,11 @@ pub(crate) fn disable_with_rollback_with_fallback(
             .then(|| fallback.map(|fb| fb.timer_body.clone()))
             .flatten()
     });
-    let restore_enabled =
-        was_enabled || (loaded_unit_touched && fallback.is_some_and(|fb| fb.was_enabled));
+    let restore_enabled = if synthesized_missing_timer {
+        was_enabled || fallback.is_some_and(|fb| fb.was_enabled)
+    } else {
+        was_enabled
+    };
     let has_restorable_registration = had_files
         || (loaded_unit_touched && (restore_service.is_some() || restore_timer.is_some()));
 

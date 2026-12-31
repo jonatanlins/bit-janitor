@@ -14,7 +14,7 @@ use chrono::{Local, NaiveDate, TimeZone, Utc};
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -4123,5 +4123,212 @@ fn save_config_post_rename_sync_dir_failure_restores_previous_config_and_schedul
             .unwrap()
             .unwrap()
             .enabled
+    );
+}
+
+#[test]
+fn systemd_disable_rollback_preserves_disabled_but_active_when_unit_files_exist() {
+    struct SwapConfigOnDaemonReloadRunner {
+        config_path: PathBuf,
+        recorded: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl CommandRunner for SwapConfigOnDaemonReloadRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.run_allow_nonzero(program, args)
+        }
+        fn run_allow_nonzero(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.recorded.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            match (program, args) {
+                ("systemctl", ["--user", "show-environment"]) => Ok(CommandOutput::ok("")),
+                ("systemctl", ["--user", "is-active", systemd::SYSTEMD_TIMER_NAME]) => {
+                    Ok(CommandOutput::ok("active\n"))
+                }
+                ("systemctl", ["--user", "daemon-reload"]) => {
+                    if self.config_path.is_file() {
+                        fs::remove_file(&self.config_path).unwrap();
+                        fs::create_dir(&self.config_path).unwrap();
+                        fs::write(self.config_path.join("blocker"), b"x").unwrap();
+                    }
+                    Ok(CommandOutput::ok(""))
+                }
+                ("systemctl", ["--user", ..]) => Ok(CommandOutput::ok("")),
+                _ => Err(CleanerError::CommandNotFound {
+                    program: program.to_string(),
+                }),
+            }
+        }
+        fn run_privileged_tasks(
+            &self,
+            _tasks: &[PrivilegedTask],
+        ) -> Result<Vec<PrivilegedTaskOutcome>> {
+            panic!("unexpected privileged call")
+        }
+        fn command_exists(&self, program: &str) -> bool {
+            program == "systemctl"
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let now = local_dt(2026, 12, 29, 14, 0);
+    let runtime = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        host_paths,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_systemd_runtime(true)
+    .with_now(now);
+
+    let mut cfg = ScheduleConfig::default_at(now);
+    cfg.enabled = true;
+    cfg.frequency = ScheduleFrequency::Daily;
+    cfg.time = TimeOfDay::new(3, 0).unwrap();
+    store::save_config(&runtime.paths.config_file, &cfg).unwrap();
+
+    // Unit files exist, but timers.target.wants symlink does NOT exist (was_enabled == false).
+    let unit_dir = runtime.paths.systemd_user_dir.as_ref().unwrap();
+    fs::create_dir_all(unit_dir).unwrap();
+    let service_body =
+        systemd::render_service_unit(Path::new("/usr/bin/bit-janitor"), &runtime.paths).unwrap();
+    let timer_body = systemd::render_timer_unit(&cfg);
+    fs::write(unit_dir.join(systemd::SYSTEMD_SERVICE_NAME), &service_body).unwrap();
+    fs::write(unit_dir.join(systemd::SYSTEMD_TIMER_NAME), &timer_body).unwrap();
+
+    let runner = SwapConfigOnDaemonReloadRunner {
+        config_path: runtime.paths.config_file.clone(),
+        recorded: Mutex::new(Vec::new()),
+    };
+    let err = disable(&runtime, &runner).unwrap_err();
+    assert!(matches!(err, CleanerError::Io { .. }));
+
+    let cmds = runner.recorded.lock().unwrap().clone();
+    assert!(
+        cmds.iter()
+            .any(|(p, a)| p == "systemctl"
+                && a == &["--user", "disable", systemd::SYSTEMD_TIMER_NAME]),
+        "rollback must restore disabled state via `systemctl --user disable`"
+    );
+    assert!(
+        cmds.iter().any(
+            |(p, a)| p == "systemctl" && a == &["--user", "start", systemd::SYSTEMD_TIMER_NAME]
+        ),
+        "rollback must restore active state via `systemctl --user start`"
+    );
+    assert!(
+        !cmds.iter().any(|(p, a)| {
+            p == "systemctl" && a == &["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+        }),
+        "rollback must NOT call `enable --now` when unit was disabled before disable()"
+    );
+    assert_eq!(
+        fs::read_to_string(unit_dir.join(systemd::SYSTEMD_SERVICE_NAME)).unwrap(),
+        service_body
+    );
+    assert_eq!(
+        fs::read_to_string(unit_dir.join(systemd::SYSTEMD_TIMER_NAME)).unwrap(),
+        timer_body
+    );
+}
+
+#[test]
+fn disable_and_clear_history_reject_root_before_creating_locks_or_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let runtime = ScheduleRuntime::for_test(
+        HostCapabilities::linux(LinuxDistro::Other),
+        host_paths,
+        PathBuf::from("/usr/bin/bit-janitor"),
+    )
+    .unwrap()
+    .with_uid(0);
+    let runner = MockCommandRunner::new().with_available("crontab");
+
+    let err_disable = disable(&runtime, &runner).unwrap_err();
+    assert!(matches!(err_disable, CleanerError::InvalidConfig(_)));
+    assert!(!runtime.paths.config_lock_file().exists());
+    assert!(!runtime.paths.config_file.parent().unwrap().exists());
+    assert!(runner.recorded_commands().is_empty());
+
+    let err_clear = clear_history(&runtime).unwrap_err();
+    assert!(matches!(err_clear, CleanerError::InvalidConfig(_)));
+    assert!(!runtime.paths.history_lock_file().exists());
+    assert!(!runtime.paths.history_file.parent().unwrap().exists());
+}
+
+#[test]
+fn legacy_schedule_without_instance_id_persists_timestamps_across_profile_edit() {
+    struct OnCommandHookRunner {
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CommandRunner for OnCommandHookRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            self.run_allow_nonzero(program, args)
+        }
+        fn run_allow_nonzero(&self, _program: &str, _args: &[&str]) -> Result<CommandOutput> {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook();
+            }
+            Ok(CommandOutput::ok(""))
+        }
+        fn run_privileged_tasks(
+            &self,
+            _tasks: &[PrivilegedTask],
+        ) -> Result<Vec<PrivilegedTaskOutcome>> {
+            panic!("unexpected privileged call")
+        }
+        fn command_exists(&self, program: &str) -> bool {
+            matches!(program, "crontab" | "nix-collect-garbage")
+        }
+    }
+
+    let run_time = local_dt(2026, 12, 29, 3, 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let hp = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    fs::create_dir_all(&hp.nix_store_dir).unwrap();
+    let mut caps = HostCapabilities::linux(LinuxDistro::Other);
+    caps.has_nix = true;
+    let rt = ScheduleRuntime::for_test(caps, hp, PathBuf::from("/usr/bin/bit-janitor"))
+        .unwrap()
+        .with_now(run_time);
+
+    let mut legacy = ScheduleConfig::default_at(run_time);
+    legacy.enabled = true;
+    legacy.frequency = ScheduleFrequency::Every2Days;
+    legacy.time = TimeOfDay::new(3, 0).unwrap();
+    legacy.profile = ScheduleProfile::Safe;
+    legacy.instance_id.clear();
+    legacy.cadence_generation = 1;
+    store::save_config(&rt.paths.config_file, &legacy).unwrap();
+
+    let edit_rt = rt.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_clone = Arc::clone(&fired);
+    let runner = Arc::new(OnCommandHookRunner {
+        hook: Mutex::new(Some(Box::new(move || {
+            fired_clone.store(true, Ordering::SeqCst);
+            let r = MockCommandRunner::new().with_available("crontab");
+            update_and_apply(&edit_rt, &r, |c| {
+                c.profile = ScheduleProfile::Complete;
+                Ok(())
+            })
+            .unwrap();
+        }))),
+    });
+
+    run_scheduled_clean(&rt, runner, ScheduleTrigger::Scheduled, false).unwrap();
+    assert!(fired.load(Ordering::SeqCst));
+
+    let persisted = store::load_config(&rt.paths.config_file).unwrap().unwrap();
+    assert_eq!(persisted.profile, ScheduleProfile::Complete);
+    assert_eq!(persisted.instance_id, "");
+    assert_eq!(
+        persisted.last_scheduled_run_at,
+        Some(run_time.with_timezone(&Utc))
     );
 }

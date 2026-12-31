@@ -7,7 +7,7 @@ use crate::core::error::{CleanerError, Result};
 use crate::core::schedule::model::{
     BackendStatus, ScheduleConfig, ScheduleFrequency, SchedulerBackendKind,
 };
-use crate::core::schedule::store::{SchedulePaths, write_atomic_replacing};
+use crate::core::schedule::store::{SchedulePaths, acquire_run_lock, write_atomic_replacing};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -115,6 +115,18 @@ pub fn apply(
     apply_with_rollback(paths, config, executable, uid, runner).map(|_| ())
 }
 
+fn acquire_launchd_reload_lock(
+    paths: &SchedulePaths,
+    action: &str,
+) -> Result<crate::core::schedule::store::ScheduleRunLock> {
+    acquire_run_lock(&paths.lock_file).map_err(|err| match err {
+        CleanerError::ScheduleLocked(_) => CleanerError::ScheduleLocked(format!(
+            "Cannot {action} macOS LaunchAgent while a scheduled clean is running; try again after the current run completes"
+        )),
+        other => other,
+    })
+}
+
 pub(crate) fn apply_with_rollback(
     paths: &SchedulePaths,
     config: &ScheduleConfig,
@@ -128,7 +140,19 @@ pub(crate) fn apply_with_rollback(
         fs::create_dir_all(log_parent).map_err(|e| CleanerError::io(log_parent, e))?;
     }
 
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{LAUNCHD_LABEL}");
+    let plist_str = plist_path.to_string_lossy().into_owned();
     let prev_plist = read_optional_file(&plist_path)?;
+    if prev_plist.as_deref() == Some(plist_xml.as_bytes())
+        && runner
+            .run_allow_nonzero("launchctl", &["print", service.as_str()])
+            .is_ok_and(|out| out.success())
+    {
+        return Ok(BackendRollback::NoOp);
+    }
+
+    let _run_lock = acquire_launchd_reload_lock(paths, "reload")?;
     if let Err(write_err) = write_atomic_replacing(&plist_path, plist_xml.as_bytes()) {
         let mut rollback_errors = Vec::new();
         if write_err.replaced_target
@@ -138,10 +162,6 @@ pub(crate) fn apply_with_rollback(
         }
         return Err(write_err.error.with_rollback_errors(rollback_errors));
     }
-
-    let domain = format!("gui/{uid}");
-    let service = format!("{domain}/{LAUNCHD_LABEL}");
-    let plist_str = plist_path.to_string_lossy().into_owned();
 
     // Unload any previously registered instance first (ignore exit error when not yet loaded).
     let bootout_out = match runner.run_allow_nonzero("launchctl", &["bootout", service.as_str()]) {
@@ -200,6 +220,7 @@ pub(crate) fn disable_with_rollback(
     runner: &dyn CommandRunner,
 ) -> Result<BackendRollback> {
     let plist_path = plist_path(paths)?;
+    let _run_lock = acquire_launchd_reload_lock(paths, "unload")?;
     let prev_plist = read_optional_file(&plist_path)?;
     let service = format!("gui/{uid}/{LAUNCHD_LABEL}");
 

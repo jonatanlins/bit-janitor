@@ -2159,3 +2159,95 @@ fn write_atomic_replacing_flags_post_rename_sync_dir_failure() {
     drop(_guard);
     assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
 }
+
+#[test]
+fn launchd_skips_bootout_for_unchanged_loaded_plist_and_guards_active_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::MacOs, tmp.path().to_path_buf());
+    let sched_paths = SchedulePaths::resolve(HostPlatform::MacOs, &host_paths).unwrap();
+    let plist_path = sched_paths
+        .launch_agents_dir
+        .as_ref()
+        .unwrap()
+        .join(launchd::LAUNCHD_PLIST_NAME);
+    let plist_str = plist_path.to_string_lossy().into_owned();
+    let uid = 501;
+    let service = format!("gui/{uid}/{}", launchd::LAUNCHD_LABEL);
+    let exe = Path::new("/opt/homebrew/bin/bit-janitor");
+    let cfg = sample_config(ScheduleFrequency::Daily);
+    let rendered = launchd::render_plist(&cfg, exe, &sched_paths.log_file).unwrap();
+    fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+    fs::write(&plist_path, &rendered).unwrap();
+
+    // 1. Matching plist + loaded agent + active run lock -> NoOp without bootout/bootstrap.
+    let loaded_runner = MockCommandRunner::new().on_command(
+        "launchctl",
+        &["print", service.as_str()],
+        Ok(CommandOutput::ok("state = running")),
+    );
+    let run_guard = acquire_run_lock(&sched_paths.lock_file).unwrap();
+    let rb = launchd::apply_with_rollback(&sched_paths, &cfg, exe, uid, &loaded_runner).unwrap();
+    assert!(matches!(rb, BackendRollback::NoOp));
+    let cmds = loaded_runner.recorded_commands();
+    assert!(
+        cmds.iter()
+            .any(|(p, a)| p == "launchctl" && a == &["print", service.as_str()])
+    );
+    assert!(!cmds.iter().any(|(p, a)| p == "launchctl"
+        && matches!(a.first().map(String::as_str), Some("bootout" | "bootstrap"))));
+    drop(run_guard);
+
+    // 2. Matching plist + agent NOT loaded + lock free -> proceeds with bootout + bootstrap.
+    let unloaded_runner = MockCommandRunner::new()
+        .on_command_status(
+            "launchctl",
+            &["print", service.as_str()],
+            CommandOutput {
+                status_code: 113,
+                stdout: String::new(),
+                stderr: "Could not find service".to_string(),
+            },
+        )
+        .on_command(
+            "launchctl",
+            &["bootout", service.as_str()],
+            Ok(CommandOutput::ok("")),
+        )
+        .on_command(
+            "launchctl",
+            &["bootstrap", "gui/501", plist_str.as_str()],
+            Ok(CommandOutput::ok("")),
+        );
+    let rb2 = launchd::apply_with_rollback(&sched_paths, &cfg, exe, uid, &unloaded_runner).unwrap();
+    assert!(matches!(rb2, BackendRollback::Launchd { .. }));
+    let ucmds = unloaded_runner.recorded_commands();
+    assert!(
+        ucmds
+            .iter()
+            .any(|(p, a)| p == "launchctl" && a == &["bootout", service.as_str()])
+    );
+    assert!(
+        ucmds
+            .iter()
+            .any(|(p, a)| p == "launchctl" && a == &["bootstrap", "gui/501", plist_str.as_str()])
+    );
+
+    // 3. Cadence/time changed (plist differs) while run lock held -> ScheduleLocked, plist untouched.
+    let mut changed = cfg.clone();
+    changed.frequency = ScheduleFrequency::Weekly;
+    let locked_runner = MockCommandRunner::new();
+    let run_guard = acquire_run_lock(&sched_paths.lock_file).unwrap();
+    let err = launchd::apply_with_rollback(&sched_paths, &changed, exe, uid, &locked_runner)
+        .expect_err("reloading changed plist during active run must fail with ScheduleLocked");
+    assert!(matches!(err, CleanerError::ScheduleLocked(_)));
+    assert_eq!(fs::read_to_string(&plist_path).unwrap(), rendered);
+    assert!(locked_runner.recorded_commands().is_empty());
+
+    // 4. disable_with_rollback while run lock held -> ScheduleLocked, plist untouched, no bootout.
+    let err_dis = launchd::disable_with_rollback(&sched_paths, uid, &locked_runner)
+        .expect_err("unloading agent during active run must fail with ScheduleLocked");
+    assert!(matches!(err_dis, CleanerError::ScheduleLocked(_)));
+    assert_eq!(fs::read_to_string(&plist_path).unwrap(), rendered);
+    assert!(locked_runner.recorded_commands().is_empty());
+    drop(run_guard);
+}
