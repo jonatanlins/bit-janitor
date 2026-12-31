@@ -135,6 +135,7 @@ fn make_cli_runtime(
             used_bytes: 120 * 1024 * 1024 * 1024,
         }),
         scan_ctx,
+        schedule_runtime: None,
     }
 }
 

@@ -2,12 +2,13 @@ use bit_janitor::core::Engine;
 use bit_janitor::core::cancel::CancelToken;
 use bit_janitor::core::command::HostPlatform;
 use bit_janitor::core::platform::HostCapabilities;
+use bit_janitor::core::schedule::ScheduleFrequency;
 use bit_janitor::core::selection::CleanupSelection;
 use bit_janitor::core::sys::VolumeInfo;
 use bit_janitor::core::types::{ModuleCategory, RetentionMode, RiskLevel, ScanItem, ScanReport};
 use bit_janitor::gui::app::{
     AnalyzerState, App, AppPhase, LogCategory, LogFilter, Message, NavPage, ScanOutcome,
-    ScanTaskResult,
+    ScanTaskResult, ScheduleMessage, ScheduleSaveStatus, ScheduleUiState,
 };
 use bit_janitor::gui::copy;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ fn gui_app_state_transitions_and_copy_contract() {
         status_message: "Scanning...".into(),
         anim_phase: 0.0,
         last_frame: None,
+        schedule: ScheduleUiState::for_test(),
         analyzer: AnalyzerState::default(),
     };
 
@@ -136,6 +138,25 @@ fn gui_app_state_transitions_and_copy_contract() {
     // Navigation & Copy helpers
     let _ = app.update(Message::Navigate(NavPage::ExecutionLogs));
     assert_eq!(app.active_page, NavPage::ExecutionLogs);
+    let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
+    assert_eq!(app.active_page, NavPage::ScheduledClean);
+    assert!(app.schedule.is_loading);
+    // Edits are ignored until initial schedule load finishes
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetFrequency(
+        ScheduleFrequency::Every2Days,
+    )));
+    assert_eq!(app.schedule.save_revision, 0);
+    app.schedule.is_loading = false;
+    let _ = app.update(Message::Schedule(ScheduleMessage::SetFrequency(
+        ScheduleFrequency::Every2Days,
+    )));
+    assert_eq!(app.schedule.config.frequency, ScheduleFrequency::Every2Days);
+    assert_eq!(app.schedule.save_revision, 1);
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saving);
+    let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(true)));
+    assert!(app.schedule.config.enabled);
+    assert_eq!(app.schedule.save_revision, 2);
+    assert!(app.schedule.pending_save);
     assert_eq!(copy::privilege_badge(HostPlatform::Linux), "Polkit");
     assert_eq!(copy::privilege_badge(HostPlatform::MacOs), "Admin");
     assert_eq!(
@@ -195,6 +216,7 @@ fn gui_disk_analyzer_state_navigation_metric_toggle_and_cancellation_contract() 
         anim_phase: 0.0,
         last_frame: None,
         analyzer: AnalyzerState::for_home(Some(Path::new("/home/alice"))),
+        schedule: ScheduleUiState::for_test(),
     };
 
     // 1. Default AnalyzerState & navigation to NavPage::DiskAnalyzer

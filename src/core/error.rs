@@ -62,6 +62,22 @@ pub enum CleanerError {
     /// Failed to serialize structured CLI output.
     #[error("failed to serialize output: {0}")]
     SerializationError(String),
+
+    /// No supported OS scheduler backend is available on this host.
+    #[error("no supported OS scheduler backend is available: {0}")]
+    SchedulerUnavailable(String),
+
+    /// Another scheduled clean process already holds the run lock.
+    #[error("scheduled clean lock unavailable: {0}")]
+    ScheduleLocked(String),
+
+    /// Wraps a primary failure with one or more rollback restoration errors so neither is lost.
+    #[error("{primary}; rollback also failed: {}", rollback_errors.join("; "))]
+    RollbackFailed {
+        #[source]
+        primary: Box<CleanerError>,
+        rollback_errors: Vec<String>,
+    },
 }
 
 impl CleanerError {
@@ -70,6 +86,18 @@ impl CleanerError {
         Self::Io {
             path: path.into(),
             source,
+        }
+    }
+
+    /// Attaches rollback restoration errors to this primary error, leaving it unchanged when empty.
+    pub fn with_rollback_errors(self, rollback_errors: Vec<String>) -> Self {
+        if rollback_errors.is_empty() {
+            self
+        } else {
+            Self::RollbackFailed {
+                primary: Box::new(self),
+                rollback_errors,
+            }
         }
     }
 }

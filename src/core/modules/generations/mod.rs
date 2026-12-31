@@ -5,12 +5,13 @@ mod tests;
 
 pub use discovery::Generation;
 
+use crate::core::command::HostPlatform;
 use crate::core::error::Result;
 use crate::core::modules::nix_common::resolve_nix_bin;
 use crate::core::platform::{HostCapabilities, LinuxDistro};
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RetentionPolicy,
-    RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport,
+    RetentionUnit, RiskLevel, ScanContext, ScanItem, ScanReport, UnattendedSupport,
 };
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -170,6 +171,14 @@ impl CleanerModule for GenerationsModule {
 
     fn requires_root(&self) -> bool {
         true
+    }
+
+    fn unattended_support(&self, _platform: HostPlatform) -> UnattendedSupport {
+        UnattendedSupport {
+            safe_items: false,
+            moderate_items: true,
+            has_root_only_items: true,
+        }
     }
 
     fn is_relevant(&self, caps: &HostCapabilities) -> bool {

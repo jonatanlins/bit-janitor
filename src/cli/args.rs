@@ -1,3 +1,4 @@
+use super::schedule::ScheduleArgs;
 use crate::core::command::PrivilegeEscalator;
 use crate::core::error::{CleanerError, Result};
 use crate::core::format::parse_human_size;
@@ -55,6 +56,8 @@ pub enum Commands {
     Clean(CleanArgs),
     /// List cleaner modules detected for this host (or all built-in modules with --all).
     Modules(ModulesArgs),
+    /// Configure, inspect, or execute unattended scheduled cleans.
+    Schedule(ScheduleArgs),
     /// Analyze disk space usage by directory (strictly read-only).
     Analyze(AnalyzeArgs),
 }

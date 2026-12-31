@@ -7,6 +7,9 @@ use crate::core::platform::HostCapabilities;
 use crate::core::selection::CleanupSelection;
 use crate::core::sys::{DiskUsage, VolumeInfo};
 use crate::core::types::{CleanReport, ScanReport};
+pub use crate::gui::schedule_state::{
+    ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus, ScheduleUiState,
+};
 use chrono::Local;
 use iced::event::Event;
 use iced::time::Instant;
@@ -203,6 +206,7 @@ pub enum Message {
     ForceClose,
     AnimationTick(Instant),
     Event(Event),
+    Schedule(ScheduleMessage),
     AnalyzerTargetChanged(String),
     AnalyzerSelectPreset(PathBuf),
     StartAnalyze,
@@ -244,6 +248,7 @@ pub struct App {
     pub status_message: String,
     pub anim_phase: f32,
     pub last_frame: Option<Instant>,
+    pub schedule: ScheduleUiState,
     pub analyzer: AnalyzerState,
 }
 
@@ -328,6 +333,7 @@ impl App {
     pub(crate) fn dismiss_active_modal(&mut self) {
         if self.show_close_during_clean_modal {
             self.show_close_during_clean_modal = false;
+            self.schedule.close_after_save = false;
         } else if self.show_confirm_modal {
             self.show_confirm_modal = false;
         }

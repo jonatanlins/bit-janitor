@@ -2,7 +2,7 @@
 
 BitJanitor ships capability-aware cleaner modules. At startup, it inspects your OS, `/etc/os-release`, and installed tools (`Engine::for_capabilities`) so only relevant modules appear by default.
 
-Run `bit-janitor modules` to list active modules, or `bit-janitor modules --all` to inspect all built-in modules.
+Run `bit-janitor modules` to list active modules, or `bit-janitor modules --all` to inspect all built-in modules. During unattended [Scheduled Clean](./cli.md#scheduled-clean-schedule) runs, only unprivileged items from eligible modules execute; root-only modules and root items are skipped.
 
 ## Nix
 

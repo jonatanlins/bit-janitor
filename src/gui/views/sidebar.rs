@@ -5,11 +5,18 @@ use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, progress_bar, row, space, text};
 use iced::{Alignment, Element, Fill};
 
+#[derive(Debug, Clone, Copy)]
+enum NavBadgeTone {
+    Muted,
+    Primary,
+    Success,
+}
+
 struct NavItemSpec {
     label: &'static str,
     svg_bytes: &'static [u8],
     active: bool,
-    badge: Option<(String, bool)>,
+    badge: Option<(String, NavBadgeTone)>,
     target: NavPage,
 }
 
@@ -31,17 +38,27 @@ fn nav_item<'a>(spec: NavItemSpec) -> Element<'a, Message> {
         .align_y(Alignment::Center)
         .width(Fill);
 
-    if let Some((badge_text, highlight)) = spec.badge {
-        let fg = if highlight {
-            theme::PRIMARY
-        } else {
-            theme::ON_SURFACE_VARIANT
+    if let Some((badge_text, tone)) = spec.badge {
+        let (fg, bg, border) = match tone {
+            NavBadgeTone::Muted => (
+                theme::ON_SURFACE_VARIANT,
+                theme::SURFACE_CONTAINER,
+                theme::OUTLINE_VARIANT,
+            ),
+            NavBadgeTone::Primary => (
+                theme::PRIMARY,
+                theme::SURFACE_CONTAINER,
+                theme::OUTLINE_VARIANT,
+            ),
+            NavBadgeTone::Success => (
+                theme::ON_SECONDARY_CONTAINER,
+                theme::SECONDARY_CONTAINER,
+                theme::with_alpha(theme::SECONDARY, 0.4),
+            ),
         };
         let pill = container(text(badge_text).size(11).font(theme::FONT_MONO).color(fg))
             .padding([2, 6])
-            .style(move |_| {
-                theme::pill_badge_style(fg, theme::SURFACE_CONTAINER, theme::OUTLINE_VARIANT)
-            });
+            .style(move |_| theme::pill_badge_style(fg, bg, border));
         content = content.push(pill);
     }
 
@@ -80,6 +97,14 @@ fn brand_header<'a>() -> Element<'a, Message> {
     .into()
 }
 
+fn badge_tone_for_active(active: bool) -> NavBadgeTone {
+    if active {
+        NavBadgeTone::Primary
+    } else {
+        NavBadgeTone::Muted
+    }
+}
+
 fn nav_items(app: &App) -> Element<'_, Message> {
     let smart_scan_active = matches!(
         app.active_page,
@@ -88,6 +113,11 @@ fn nav_items(app: &App) -> Element<'_, Message> {
     let logs_active = app.active_page == NavPage::ExecutionLogs;
     let analyzer_active = app.active_page == NavPage::DiskAnalyzer;
     let scheduled_active = app.active_page == NavPage::ScheduledClean;
+    let scheduled_badge = app
+        .schedule
+        .config
+        .enabled
+        .then(|| ("On".to_string(), NavBadgeTone::Success));
 
     column![
         nav_item(NavItemSpec {
@@ -101,7 +131,10 @@ fn nav_items(app: &App) -> Element<'_, Message> {
             label: "Execution Logs",
             svg_bytes: icons::TERMINAL,
             active: logs_active,
-            badge: Some((app.execution_logs.len().to_string(), logs_active)),
+            badge: Some((
+                app.execution_logs.len().to_string(),
+                badge_tone_for_active(logs_active),
+            )),
             target: NavPage::ExecutionLogs,
         }),
         nav_item(NavItemSpec {
@@ -115,7 +148,7 @@ fn nav_items(app: &App) -> Element<'_, Message> {
             label: "Scheduled Clean",
             svg_bytes: icons::SCHEDULE,
             active: scheduled_active,
-            badge: Some(("Soon".to_string(), scheduled_active)),
+            badge: scheduled_badge,
             target: NavPage::ScheduledClean,
         }),
     ]

@@ -1,5 +1,6 @@
 mod human;
 mod json;
+mod schedule;
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +64,11 @@ pub(super) fn filtered_children<'a>(
         hidden_by_min_percent,
     }
 }
+pub use schedule::{
+    render_schedule_history_cleared_json, render_schedule_history_json, render_schedule_run_json,
+    render_schedule_status_json, write_schedule_history_human, write_schedule_run_human,
+    write_schedule_status_human,
+};
 
 /// Serializable description of a registered [`CleanerModule`](crate::core::types::CleanerModule).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPaths {
     pub home_dir: PathBuf,
+    pub xdg_config_home: Option<PathBuf>,
     pub xdg_cache_home: PathBuf,
     pub xdg_data_home: PathBuf,
     pub xdg_state_home: PathBuf,
@@ -149,44 +150,48 @@ impl HostPaths {
                 )
             })?;
 
-        let xdg_cache_home =
+        let xdg_cache =
             Self::resolve_xdg_dir(env::var_os("XDG_CACHE_HOME").as_deref(), &home, ".cache");
-        let xdg_data_home = Self::resolve_xdg_dir(
-            env::var_os("XDG_DATA_HOME").as_deref(),
-            &home,
-            ".local/share",
-        );
-        let xdg_state_home = Self::resolve_xdg_dir(
+        let xdg_state = Self::resolve_xdg_dir(
             env::var_os("XDG_STATE_HOME").as_deref(),
             &home,
             ".local/state",
         );
-        let legacy_hm_profiles_dir = Self::resolve_safe_username(env::var("USER").ok().as_deref())
-            .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
-        let go_cache = Self::resolve_gocache_for_platform(
-            env::var_os("GOCACHE").as_deref(),
-            &home,
-            &xdg_cache_home,
-            platform,
-        );
-        let npm_cache = Self::resolve_optional_abs_dir(env::var_os("NPM_CONFIG_CACHE").as_deref())
-            .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
 
         let mut paths = Self::system_defaults(platform);
         paths.xcode_dir = home.join("Library/Developer/Xcode");
         paths.homebrew_cache_dir = home.join("Library/Caches/Homebrew");
-        paths.hm_profiles_dir = xdg_state_home.join("nix/profiles");
-        paths.legacy_hm_profiles_dir = legacy_hm_profiles_dir;
+        paths.hm_profiles_dir = xdg_state.join("nix/profiles");
+        paths.legacy_hm_profiles_dir =
+            Self::resolve_safe_username(env::var("USER").ok().as_deref())
+                .map(|user| PathBuf::from("/nix/var/nix/profiles/per-user").join(user));
         paths.cargo_home =
             Self::resolve_xdg_dir(env::var_os("CARGO_HOME").as_deref(), &home, ".cargo");
         paths.go_path = Self::resolve_gopath(env::var_os("GOPATH").as_deref(), &home);
-        paths.go_cache = go_cache;
-        paths.npm_cache = npm_cache;
+        paths.go_cache = Self::resolve_gocache_for_platform(
+            env::var_os("GOCACHE").as_deref(),
+            &home,
+            &xdg_cache,
+            platform,
+        );
+        paths.npm_cache = Self::resolve_optional_abs_dir(
+            env::var_os("NPM_CONFIG_CACHE").as_deref(),
+        )
+        .or_else(|| Self::resolve_optional_abs_dir(env::var_os("npm_config_cache").as_deref()));
         paths.tmp_dirs = Self::resolve_tmp_dirs(platform, env::var_os("TMPDIR").as_deref(), &home);
+        paths.xdg_config_home = Some(Self::resolve_xdg_dir(
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            &home,
+            ".config",
+        ));
+        paths.xdg_data_home = Self::resolve_xdg_dir(
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            &home,
+            ".local/share",
+        );
         paths.home_dir = home;
-        paths.xdg_cache_home = xdg_cache_home;
-        paths.xdg_data_home = xdg_data_home;
-        paths.xdg_state_home = xdg_state_home;
+        paths.xdg_cache_home = xdg_cache;
+        paths.xdg_state_home = xdg_state;
         Ok(paths)
     }
 
@@ -199,6 +204,7 @@ impl HostPaths {
 
         Self {
             home_dir: PathBuf::new(),
+            xdg_config_home: None,
             xdg_cache_home: PathBuf::new(),
             xdg_data_home: PathBuf::new(),
             xdg_state_home: PathBuf::new(),
@@ -228,6 +234,7 @@ impl HostPaths {
 
     /// Constructs hermetic test paths rooted under `home_dir`.
     pub fn for_home(platform: HostPlatform, home_dir: PathBuf) -> Self {
+        let xdg_config_home = Some(home_dir.join(".config"));
         let xdg_cache_home = home_dir.join(".cache");
         let xdg_data_home = home_dir.join(".local/share");
         let xdg_state_home = home_dir.join(".local/state");
@@ -269,6 +276,7 @@ impl HostPaths {
             npm_cache: None,
             tmp_dirs: Vec::new(),
             home_dir,
+            xdg_config_home,
             xdg_cache_home,
             xdg_data_home,
             xdg_state_home,

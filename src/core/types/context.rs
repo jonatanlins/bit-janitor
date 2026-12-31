@@ -1,6 +1,7 @@
 use super::models::{CleanReport, ScanItem, ScanReport};
 use super::policy::{
     ItemSelection, ModuleCategory, OptInKind, RetentionMode, RiskLevel, ScanPolicy,
+    UnattendedSupport,
 };
 use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandRunner, HostPlatform};
@@ -227,6 +228,26 @@ pub trait CleanerModule: Send + Sync {
     fn requires_root(&self) -> bool;
     fn requires_root_for(&self, _platform: HostPlatform) -> bool {
         self.requires_root()
+    }
+    /// Describes which unprivileged items this module can clean in unattended scheduled runs.
+    fn unattended_support(&self, platform: HostPlatform) -> UnattendedSupport {
+        if self.requires_root_for(platform) {
+            UnattendedSupport::ROOT_ONLY
+        } else {
+            match self.risk_level() {
+                RiskLevel::Safe => UnattendedSupport {
+                    safe_items: true,
+                    moderate_items: false,
+                    has_root_only_items: false,
+                },
+                RiskLevel::Moderate => UnattendedSupport {
+                    safe_items: false,
+                    moderate_items: true,
+                    has_root_only_items: false,
+                },
+                RiskLevel::Caution => UnattendedSupport::default(),
+            }
+        }
     }
     /// Returns `true` when this module should be registered for a host with `caps`.
     fn is_relevant(&self, _caps: &HostCapabilities) -> bool {

@@ -140,12 +140,21 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-pub fn close_during_clean_view<'a>() -> Element<'a, Message> {
-    let notice = modal_notice_banner(
-        icons::WARNING,
-        "Active privileged or filesystem cleanup operations will not be cancelled and may finish in the background or leave caches partially cleared.",
-        BannerTone::warning(),
-    );
+pub fn close_during_clean_view<'a>(is_saving_schedule_only: bool) -> Element<'a, Message> {
+    let (title, subtitle, notice_text) = if is_saving_schedule_only {
+        (
+            "Saving Schedule Changes",
+            "BitJanitor will close automatically once your schedule edits finish saving.",
+            "Closing now may drop queued schedule edits or leave the OS scheduler out of sync with schedule.json.",
+        )
+    } else {
+        (
+            "Cleanup in Progress",
+            "Closing now will not cancel active cleanup tasks.",
+            "Active privileged or filesystem cleanup operations will not be cancelled and may finish in the background or leave caches partially cleared.",
+        )
+    };
+    let notice = modal_notice_banner(icons::WARNING, notice_text, BannerTone::warning());
     let keep_btn = button(
         text("Keep Waiting")
             .size(13)
@@ -166,13 +175,11 @@ pub fn close_during_clean_view<'a>() -> Element<'a, Message> {
     container(
         column![
             column![
-                text("Cleanup in Progress")
+                text(title)
                     .size(20)
                     .font(theme::FONT_SANS_SEMIBOLD)
                     .color(theme::ON_SURFACE),
-                text("Closing now will not cancel active cleanup tasks.")
-                    .size(13)
-                    .color(theme::ON_SURFACE_VARIANT),
+                text(subtitle).size(13).color(theme::ON_SURFACE_VARIANT),
             ]
             .spacing(4),
             rule::horizontal(1),

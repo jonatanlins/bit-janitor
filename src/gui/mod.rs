@@ -1,6 +1,7 @@
 pub mod app;
 pub mod copy;
 pub mod icons;
+pub mod schedule_state;
 pub mod state;
 pub mod theme;
 pub mod views;

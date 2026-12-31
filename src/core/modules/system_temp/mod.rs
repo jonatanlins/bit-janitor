@@ -9,7 +9,7 @@ use crate::core::session::ModuleCleanSession;
 use crate::core::sys::current_uid;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
-    ScanReport,
+    ScanReport, UnattendedSupport,
 };
 use tmp_scan::{TmpScanConfig, clean_tmp_item, scan_tmp_dir};
 
@@ -194,6 +194,14 @@ impl CleanerModule for SystemTempModule {
 
     fn requires_root_for(&self, platform: HostPlatform) -> bool {
         platform == HostPlatform::Linux
+    }
+
+    fn unattended_support(&self, platform: HostPlatform) -> UnattendedSupport {
+        UnattendedSupport {
+            safe_items: true,
+            moderate_items: false,
+            has_root_only_items: platform == HostPlatform::Linux,
+        }
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<ScanReport> {

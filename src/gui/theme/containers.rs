@@ -207,3 +207,33 @@ pub fn status_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
         ..container::Style::default()
     }
 }
+
+pub fn subtle_panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE_CONTAINER_LOW.into()),
+        text_color: Some(ON_SURFACE),
+        border: Border {
+            color: OUTLINE_VARIANT,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn radio_dot_style(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(if selected {
+            PRIMARY.into()
+        } else {
+            Color::TRANSPARENT.into()
+        }),
+        text_color: Some(if selected { ON_PRIMARY } else { OUTLINE }),
+        border: Border {
+            color: if selected { PRIMARY } else { OUTLINE },
+            width: 1.5,
+            radius: 9999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}

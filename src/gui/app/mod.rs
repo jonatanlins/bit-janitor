@@ -1,4 +1,7 @@
 mod analyzer;
+mod schedule;
+#[cfg(test)]
+mod schedule_tests;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -19,6 +22,7 @@ use std::sync::Arc;
 pub use crate::gui::state::{
     AnalyzeTaskResult, AnalyzerEntryFilter, AnalyzerPhase, AnalyzerState, App, AppPhase,
     CleanSummary, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome, ScanTaskResult,
+    ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus, ScheduleUiState,
 };
 
 fn modal_overlay<'a>(
@@ -57,6 +61,7 @@ impl App {
         let home_dir = HostPaths::from_host(HostPlatform::current())
             .ok()
             .map(|p| p.home_dir);
+        let schedule = ScheduleUiState::for_capabilities(&capabilities);
         let analyzer = AnalyzerState::for_home(home_dir.as_deref());
         let mut state = Self {
             engine,
@@ -81,6 +86,7 @@ impl App {
             status_message: "Scanning system...".to_string(),
             anim_phase: 0.0,
             last_frame: None,
+            schedule,
             analyzer,
         };
         state.push_log(
@@ -88,7 +94,11 @@ impl App {
             false,
             "BitJanitor ready. Starting initial smart scan...",
         );
-        (state, Task::done(Message::StartScan))
+        let load_schedule = state.spawn_load_schedule_task();
+        (
+            state,
+            Task::batch([Task::done(Message::StartScan), load_schedule]),
+        )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -108,7 +118,7 @@ impl App {
             NavPage::ModuleDetail(id) => views::detail::view(self, id),
             NavPage::ExecutionLogs => views::logs::view(self),
             NavPage::DiskAnalyzer => views::analyzer::view(self),
-            NavPage::ScheduledClean => views::roadmap::scheduled_clean_view(),
+            NavPage::ScheduledClean => views::scheduled::view(self),
         };
 
         let base: Element<'_, Message> = container(
@@ -128,9 +138,12 @@ impl App {
         .into();
 
         if self.show_close_during_clean_modal {
+            let is_saving_schedule_only = self.schedule.close_after_save
+                && self.phase != AppPhase::Cleaning
+                && !self.schedule.is_running_now;
             modal_overlay(
                 base,
-                views::modal::close_during_clean_view(),
+                views::modal::close_during_clean_view(is_saving_schedule_only),
                 Message::DismissCloseModal,
             )
         } else if self.show_confirm_modal {
