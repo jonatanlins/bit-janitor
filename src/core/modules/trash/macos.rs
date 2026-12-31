@@ -2,7 +2,7 @@ use super::TrashModule;
 use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::Result;
-use crate::core::safety::safe_remove_dir_contents_filtered;
+use crate::core::safety::{RemovalOutcome, safe_remove_dir_contents_filtered};
 use crate::core::types::ScanReport;
 use std::fs::{self, ReadDir};
 use std::io::ErrorKind;
@@ -96,6 +96,6 @@ fn open_macos_trash_dir(trash_dir: &Path) -> MacOsTrashDir {
     }
 }
 
-pub(super) fn empty_macos_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> {
+pub(super) fn empty_macos_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<RemovalOutcome> {
     safe_remove_dir_contents_filtered(trash_dir, Some(home_dir), |name| name == ".localized")
 }

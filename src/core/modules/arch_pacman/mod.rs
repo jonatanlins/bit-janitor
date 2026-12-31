@@ -6,7 +6,7 @@ mod tests;
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::platform::{HostCapabilities, LinuxDistro};
-use crate::core::safety::safe_remove_dir_contents_filtered;
+use crate::core::safety::{RemovalOutcome, safe_remove_dir_contents_filtered};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RetentionMode, RiskLevel,
@@ -40,7 +40,11 @@ impl ArchPacmanModule {
         parse::parse_pacman_installed_sizes(output)
     }
 
-    fn clean_aur_cache(dir: &Path, preserved_file: &str, home_dir: &Path) -> Result<u64> {
+    fn clean_aur_cache(
+        dir: &Path,
+        preserved_file: &str,
+        home_dir: &Path,
+    ) -> Result<RemovalOutcome> {
         safe_remove_dir_contents_filtered(dir, Some(home_dir), |n| n == preserved_file)
     }
 
@@ -64,23 +68,13 @@ impl ArchPacmanModule {
             return;
         }
 
-        match Self::clean_aur_cache(&dir, preserved, &ctx.scan.paths.home_dir) {
-            Ok(freed) => session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
-                freed,
-                false,
-                Some(cmd_note),
-                format!("Cleared: {}", dir.display()),
-            ),
-            Err(err) => session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
-                false,
-                Some(cmd_note),
-                err.to_string(),
-            ),
-        }
+        let removal = Self::clean_aur_cache(&dir, preserved, &ctx.scan.paths.home_dir);
+        session.record_removal(
+            item,
+            cmd_note,
+            removal,
+            format!("Cleared: {}", dir.display()),
+        );
     }
 
     fn build_orphans_spec(

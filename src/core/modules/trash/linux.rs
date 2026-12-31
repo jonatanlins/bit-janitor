@@ -3,14 +3,14 @@ use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::{
-    assert_safe_user_clean_dir, safe_remove_dir_contents, safe_remove_file_under,
+    RemovalOutcome, assert_safe_user_clean_dir, safe_remove_dir_contents_filtered,
+    safe_remove_file_under,
 };
 use crate::core::types::ScanReport;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-
-const TRASH_SUBDIRS: &[&str] = &["files", "info", "expunged"];
 
 pub(super) fn scan_linux_trash(
     module: &TrashModule,
@@ -110,31 +110,48 @@ fn inspect_directorysizes(path: &Path, warnings: &mut Vec<String>) -> u64 {
     }
 }
 
-fn clear_subdir(sub: &Path) -> Result<u64> {
+fn clear_subdir(sub: &Path, keep_name: impl Fn(&OsStr) -> bool) -> Result<RemovalOutcome> {
     match fs::symlink_metadata(sub) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-            safe_remove_dir_contents(sub)
+            safe_remove_dir_contents_filtered(sub, None, keep_name)
         }
-        Ok(_) => Ok(0),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(0),
+        Ok(_) => Ok(RemovalOutcome::default()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(RemovalOutcome::default()),
         Err(err) => Err(CleanerError::io(sub, err)),
     }
 }
 
-fn clear_directorysizes(trash_dir: &Path, path: &Path) -> Result<u64> {
+/// Returns whether `info_name` is the `.trashinfo` of an item still present in `files_dir`.
+fn describes_remaining_item(files_dir: &Path, info_name: &OsStr) -> bool {
+    let info = Path::new(info_name);
+    if info.extension() != Some(OsStr::new("trashinfo")) {
+        return false;
+    }
+    let Some(item_name) = info.file_stem() else {
+        return false;
+    };
+    match fs::symlink_metadata(files_dir.join(item_name)) {
+        Ok(_) => true,
+        // Keep restore metadata when the item cannot be proven gone.
+        Err(err) => err.kind() != ErrorKind::NotFound,
+    }
+}
+
+fn clear_directorysizes(trash_dir: &Path, path: &Path) -> Result<RemovalOutcome> {
+    let mut outcome = RemovalOutcome::default();
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-            let len = meta.len();
             safe_remove_file_under(path, trash_dir)?;
-            Ok(len)
+            outcome.freed_bytes = meta.len();
+            Ok(outcome)
         }
-        Ok(_) => Ok(0),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(0),
+        Ok(_) => Ok(outcome),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(outcome),
         Err(err) => Err(CleanerError::io(path, err)),
     }
 }
 
-pub(super) fn empty_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> {
+pub(super) fn empty_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<RemovalOutcome> {
     assert_safe_user_clean_dir(trash_dir, home_dir)?;
     let meta = fs::symlink_metadata(trash_dir).map_err(|e| CleanerError::io(trash_dir, e))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -144,15 +161,18 @@ pub(super) fn empty_trash_dir(trash_dir: &Path, home_dir: &Path) -> Result<u64> 
         });
     }
 
-    // Remove `files/` first; abort before clearing `info/` on error so
-    // un-deleted items retain their `.trashinfo` restore metadata.
-    let mut freed = 0u64;
-    for sub_name in TRASH_SUBDIRS {
-        freed = freed.saturating_add(clear_subdir(&trash_dir.join(sub_name))?);
-    }
-    freed = freed.saturating_add(clear_directorysizes(
+    // Clear `files/` before `info/` so items that could not be deleted keep their `.trashinfo`
+    // restore metadata.
+    let files_dir = trash_dir.join("files");
+    let mut outcome = RemovalOutcome::default();
+    outcome.absorb(clear_subdir(&files_dir, |_| false));
+    outcome.absorb(clear_subdir(&trash_dir.join("info"), |name| {
+        describes_remaining_item(&files_dir, name)
+    }));
+    outcome.absorb(clear_subdir(&trash_dir.join("expunged"), |_| false));
+    outcome.absorb(clear_directorysizes(
         trash_dir,
         &trash_dir.join("directorysizes"),
-    )?);
-    Ok(freed)
+    ));
+    Ok(outcome)
 }

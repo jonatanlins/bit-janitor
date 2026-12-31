@@ -88,11 +88,12 @@ fn safety_guards_lock_forbidden_paths_symlinks_and_filtered_removal() {
     write_file(&cache.join("ro_dir/item.bin"), &[b'x'; 256]);
     fs::set_permissions(cache.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
 
-    let freed = safe_remove_dir_contents_filtered(&cache, Some(&home), |name| {
+    let outcome = safe_remove_dir_contents_filtered(&cache, Some(&home), |name| {
         name == OsStr::new("keep.json")
     })
     .expect("filtered removal");
-    assert_eq!(freed, 256);
+    assert!(outcome.failures.is_empty());
+    assert_eq!(outcome.freed_bytes, 256);
     assert!(cache.join("keep.json").exists());
     assert!(!cache.join("ro_dir").exists());
 

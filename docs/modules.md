@@ -41,5 +41,5 @@ Always active on every supported OS.
 | :--- | :--- | :--- |
 | `containers` | Unused Docker/Podman images, stopped containers, and build cache | Opt-in `--include-volumes` (`Caution`) prunes unused volumes. |
 | `dev_caches` | Nix (`$XDG_CACHE_HOME/nix`), Linux thumbnails, `uv`, `npm`, `pnpm`, Yarn, Cargo, Go, and `pip` caches | Preserves `$CARGO_HOME/bin`. |
-| `system_temp` | Systemd journal vacuum (Linux, `--vacuum-size=200M`) and stale user items in `/tmp`, `/var/tmp`, and macOS `$TMPDIR` | Protects active Apple/session entries. |
+| `system_temp` | Systemd journal vacuum (Linux, `--vacuum-size=200M`) and stale user items in `/tmp`, `/var/tmp`, and macOS `$TMPDIR` | Protects active Apple/session entries. An entry is stale only when both its modification and status-change times are older than `--tmp-days`, so freshly extracted archives with old timestamps are kept. |
 | `trash` | Freedesktop Trash (Linux) or `~/.Trash` (macOS) | Shows an actionable Full Disk Access notice on macOS `EPERM`. |

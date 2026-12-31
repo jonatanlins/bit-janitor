@@ -1,4 +1,4 @@
-use crate::common::{set_file_age_days, write_sized_file};
+use crate::common::{days_from_now, set_modified, write_sized_file};
 use bit_janitor::core::Engine;
 use bit_janitor::core::command::{CommandOutput, MockCommandRunner};
 use bit_janitor::core::platform::HostCapabilities;
@@ -82,10 +82,10 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     // Temp files (stale, fresh, hidden)
     let stale_tmp = tmp_dir.join("stale-file.txt");
     write_sized_file(&stale_tmp, 1024);
-    set_file_age_days(&stale_tmp, 14);
 
     let fresh_tmp = tmp_dir.join("fresh-file.txt");
     write_sized_file(&fresh_tmp, 512);
+    set_modified(&fresh_tmp, days_from_now(14));
 
     let hidden_x11 = tmp_dir.join(".X11-unix");
     fs::create_dir_all(&hidden_x11).unwrap();
@@ -184,6 +184,7 @@ fn end_to_end_scan_dry_run_and_clean_with_single_pkexec_batch() {
     scan_ctx.paths.nix_store_dir = nix_store;
     scan_ctx.paths.switch_to_configuration_bin = switch_bin.clone();
     scan_ctx.paths.tmp_dirs = vec![tmp_dir];
+    scan_ctx.now = days_from_now(14);
     scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(2),
         older_than_days: None,

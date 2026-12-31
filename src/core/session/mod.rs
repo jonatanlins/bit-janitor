@@ -6,6 +6,8 @@ mod tests;
 pub(crate) use batch::{SharedPrivilegedBatch, execute_shared_privileged_batch};
 
 use crate::core::command::{CommandRunner, CommandSpec};
+use crate::core::error::Result;
+use crate::core::safety::RemovalOutcome;
 use crate::core::types::{
     ActionStatus, CleanActionResult, CleanContext, CleanReport, CleanerModule, PrivilegedTask,
     ScanItem, ScanReport,
@@ -60,7 +62,7 @@ impl ModuleCleanSession {
         module: &dyn CleanerModule,
         ctx: &CleanContext,
         dry_run: bool,
-    ) -> crate::core::error::Result<(Arc<ScanReport>, Self)> {
+    ) -> Result<(Arc<ScanReport>, Self)> {
         let report = ctx.scan_or_reuse(module)?;
         let session = Self::new(module, ctx, dry_run);
         Ok((report, session))
@@ -183,6 +185,37 @@ impl ModuleCleanSession {
             },
             None,
         );
+    }
+
+    /// Records the outcome of clearing directory contents for `item`: cleaned with `log_line` when
+    /// every entry was removed, otherwise failed while still crediting the bytes that were freed.
+    pub fn record_removal(
+        &mut self,
+        item: &ScanItem,
+        command: String,
+        removal: Result<RemovalOutcome>,
+        log_line: impl Into<String>,
+    ) {
+        let mut outcome = RemovalOutcome::default();
+        outcome.absorb(removal);
+        match outcome.failure_summary() {
+            None => self.record_cleaned(
+                item.id.clone(),
+                item.title.clone(),
+                outcome.freed_bytes,
+                false,
+                Some(command),
+                log_line,
+            ),
+            Some(summary) => self.record_failed_with_bytes(
+                item.id.clone(),
+                item.title.clone(),
+                outcome.freed_bytes,
+                false,
+                Some(command),
+                summary,
+            ),
+        }
     }
 
     /// Records a genuinely skipped action (never rewritten by privileged reconciliation).
