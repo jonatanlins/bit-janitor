@@ -164,8 +164,9 @@ impl RemovalOutcome {
     }
 }
 
-fn remove_validated_child(child: &Path, parent_dir: &Path) -> Result<RemovalOutcome> {
-    assert_safe_direct_delete_under(child, parent_dir)?;
+/// Removes `child`, which must resolve strictly inside `root`, the directory being cleared.
+fn remove_validated_child(child: &Path, root: &Path) -> Result<RemovalOutcome> {
+    assert_safe_direct_delete_under(child, root)?;
     let child_meta = match fs::symlink_metadata(child) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(RemovalOutcome::default()),
@@ -173,7 +174,7 @@ fn remove_validated_child(child: &Path, parent_dir: &Path) -> Result<RemovalOutc
     };
     let child_bytes = measure_path_bytes(child);
     if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
-        return remove_child_dir(child, child_bytes);
+        return remove_child_dir(child, root, child_bytes);
     }
     let freed_bytes = match fs::remove_file(child) {
         Ok(()) => child_bytes,
@@ -188,7 +189,7 @@ fn remove_validated_child(child: &Path, parent_dir: &Path) -> Result<RemovalOutc
 
 /// Removes the directory tree `child`. `fs::remove_dir_all` stops at the first entry it cannot
 /// delete, so on failure this descends to remove every remaining sibling that can be deleted.
-fn remove_child_dir(child: &Path, child_bytes: u64) -> Result<RemovalOutcome> {
+fn remove_child_dir(child: &Path, root: &Path, child_bytes: u64) -> Result<RemovalOutcome> {
     let mut outcome = RemovalOutcome::default();
     match remove_dir_tree_ignoring_missing(child) {
         Ok(removed) => {
@@ -201,7 +202,7 @@ fn remove_child_dir(child: &Path, child_bytes: u64) -> Result<RemovalOutcome> {
         }
     }
 
-    outcome.absorb(remove_children(child, &|_| false));
+    outcome.absorb(remove_children(child, root, &|_| false));
     if outcome.failures.is_empty() {
         match fs::remove_dir(child) {
             Ok(()) => {}
@@ -212,13 +213,20 @@ fn remove_child_dir(child: &Path, child_bytes: u64) -> Result<RemovalOutcome> {
     Ok(outcome)
 }
 
-fn remove_children(dir: &Path, keep_name: &dyn Fn(&OsStr) -> bool) -> Result<RemovalOutcome> {
+/// Removes the entries of `dir`, which is `root` or a directory below it. Entries are checked
+/// against `root` rather than `dir` so that a directory replaced by a symlink mid-clear cannot
+/// redirect removals outside the tree.
+pub(super) fn remove_children(
+    dir: &Path,
+    root: &Path,
+    keep_name: &dyn Fn(&OsStr) -> bool,
+) -> Result<RemovalOutcome> {
     let mut outcome = RemovalOutcome::default();
     let entries = fs::read_dir(dir).map_err(|e| CleanerError::io(dir, e))?;
     for entry_res in entries {
         match entry_res {
             Ok(entry) if keep_name(&entry.file_name()) => {}
-            Ok(entry) => outcome.absorb(remove_validated_child(&entry.path(), dir)),
+            Ok(entry) => outcome.absorb(remove_validated_child(&entry.path(), root)),
             Err(err) => outcome.failures.push(CleanerError::io(dir, err)),
         }
     }
@@ -240,7 +248,7 @@ pub fn safe_remove_dir_contents_filtered(
     if !validate_removable_dir(dir, home_dir)? {
         return Ok(RemovalOutcome::default());
     }
-    remove_children(dir, &keep_name)
+    remove_children(dir, dir, &keep_name)
 }
 
 /// Removes all child entries inside a user-cleanable directory `dir`, enforcing
