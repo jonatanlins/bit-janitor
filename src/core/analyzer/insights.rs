@@ -1,6 +1,5 @@
 use crate::core::analyzer::types::{
-    AnalysisTree, AnalyzerNode, FootprintCategory, NodeId, NodeKind, OmittedCategoryTotal,
-    SizeMetric,
+    AnalysisTree, AnalyzerNode, FootprintCategory, NodeId, OmittedCategoryTotal, SizeMetric,
 };
 use crate::core::format::format_bytes;
 use serde::{Deserialize, Serialize, Serializer};
@@ -457,15 +456,6 @@ fn relative_label(path: &Path, focus_path: &Path, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-struct FileCandidate<'a> {
-    name: &'a str,
-    path: &'a Path,
-    parent_id: NodeId,
-    category: Option<FootprintCategory>,
-    bytes: u64,
-    apparent_bytes: u64,
-}
-
 fn large_single_file_insight(
     tree: &AnalysisTree,
     focus: NodeId,
@@ -474,11 +464,14 @@ fn large_single_file_insight(
     metric: SizeMetric,
     thresholds: InsightThresholds,
 ) -> Option<AnalyzerInsight> {
-    let best = find_largest_file_in_subtree(tree, focus, metric)?;
-    if best.bytes < thresholds.large_file_min_bytes {
+    let best = tree
+        .known_files_under(focus)
+        .min_by(|a, b| a.cmp_largest_first(b, metric))?;
+    let bytes = best.size(metric);
+    if bytes < thresholds.large_file_min_bytes {
         return None;
     }
-    let share_focus = AnalysisTree::share_pct(best.bytes, focus_bytes);
+    let share_focus = AnalysisTree::share_pct(bytes, focus_bytes);
     if share_focus < thresholds.large_file_min_pct {
         return None;
     }
@@ -488,100 +481,14 @@ fn large_single_file_insight(
         title: format!("Large individual file: {}", best.name),
         detail: format!(
             "Single file occupies {} ({share_focus:.1}% of this directory).",
-            format_bytes(best.bytes)
+            format_bytes(bytes)
         ),
-        bytes: best.bytes,
+        bytes,
         share_of_focus_pct: share_focus,
-        share_of_root_pct: AnalysisTree::share_pct(best.bytes, root_bytes),
+        share_of_root_pct: AnalysisTree::share_pct(bytes, root_bytes),
         path: Some(best.path.to_path_buf()),
         target_node: (best.parent_id != focus).then_some(best.parent_id),
     })
-}
-
-fn find_largest_file_in_subtree(
-    tree: &AnalysisTree,
-    focus: NodeId,
-    metric: SizeMetric,
-) -> Option<FileCandidate<'_>> {
-    let mut best = None;
-    consider_global_largest_files(tree, focus, metric, &mut best);
-    consider_retained_subtree_files(tree, focus, metric, &mut best);
-    best
-}
-
-fn consider_global_largest_files<'a>(
-    tree: &'a AnalysisTree,
-    focus: NodeId,
-    metric: SizeMetric,
-    best: &mut Option<FileCandidate<'a>>,
-) {
-    for entry in tree.largest_files() {
-        if !tree.is_descendant_of(entry.parent_id, focus) {
-            continue;
-        }
-        update_best_file(
-            best,
-            FileCandidate {
-                name: &entry.name,
-                path: &entry.path,
-                parent_id: entry.parent_id,
-                category: entry.category,
-                bytes: entry.size(metric),
-                apparent_bytes: entry.apparent_bytes,
-            },
-        );
-    }
-}
-
-fn consider_retained_subtree_files<'a>(
-    tree: &'a AnalysisTree,
-    focus: NodeId,
-    metric: SizeMetric,
-    best: &mut Option<FileCandidate<'a>>,
-) {
-    let mut stack = vec![focus];
-    while let Some(node_id) = stack.pop() {
-        let Some(node) = tree.node(node_id) else {
-            continue;
-        };
-        if matches!(node.kind, NodeKind::File)
-            && let Some(parent_id) = node.parent
-        {
-            update_best_file(
-                best,
-                FileCandidate {
-                    name: &node.name,
-                    path: &node.path,
-                    parent_id,
-                    category: node.category,
-                    bytes: node.size(metric),
-                    apparent_bytes: node.apparent_bytes,
-                },
-            );
-        } else if node.is_dir() {
-            stack.extend(node.children.iter().copied());
-        }
-    }
-}
-
-fn update_best_file<'a>(best: &mut Option<FileCandidate<'a>>, candidate: FileCandidate<'a>) {
-    let replace = match best {
-        None => true,
-        Some(current) => {
-            (
-                candidate.bytes,
-                candidate.apparent_bytes,
-                std::cmp::Reverse(candidate.path),
-            ) > (
-                current.bytes,
-                current.apparent_bytes,
-                std::cmp::Reverse(current.path),
-            )
-        }
-    };
-    if replace {
-        *best = Some(candidate);
-    }
 }
 
 fn unreadable_paths_insight(focus_node: &AnalyzerNode) -> Option<AnalyzerInsight> {

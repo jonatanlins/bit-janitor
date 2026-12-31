@@ -80,34 +80,8 @@ impl HostCapabilities {
             || Self::has_profile_symlink(&paths.hm_profiles_dir, "home-manager")
     }
 
-    fn detect_linux_tools(
-        runner: &dyn CommandRunner,
-        paths: &HostPaths,
-    ) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
-        (
-            runner.command_exists("dnf5")
-                || runner.command_exists("dnf")
-                || runner.command_exists("dnf4"),
-            runner.command_exists("rpm-ostree"),
-            runner.command_exists("pacman"),
-            runner.command_exists("paccache"),
-            runner.command_exists("zypper"),
-            runner.command_exists("snapper"),
-            runner.command_exists("flatpak"),
-            runner.command_exists("coredumpctl")
-                || (!paths.coredump_dir.as_os_str().is_empty() && paths.coredump_dir.is_dir()),
-        )
-    }
-
-    fn detect_macos_tools(runner: &dyn CommandRunner, paths: &HostPaths) -> (bool, bool, bool) {
-        (
-            runner.command_exists("brew")
-                || (!paths.homebrew_cache_dir.as_os_str().is_empty()
-                    && paths.homebrew_cache_dir.is_dir()),
-            (!paths.xcode_dir.as_os_str().is_empty() && paths.xcode_dir.is_dir())
-                || runner.command_exists("xcrun"),
-            runner.command_exists("tmutil"),
-        )
+    fn is_configured_dir(dir: &Path) -> bool {
+        !dir.as_os_str().is_empty() && dir.is_dir()
     }
 
     /// Pure, deterministic capability detector testable offline with [`CommandRunner`].
@@ -131,25 +105,9 @@ impl HostCapabilities {
             HostPlatform::MacOs => Some("macOS".to_string()),
         };
 
-        let (
-            has_dnf,
-            has_rpm_ostree,
-            has_pacman,
-            has_paccache,
-            has_zypper,
-            has_snapper,
-            has_flatpak,
-            has_systemd_coredump,
-        ) = if platform == HostPlatform::Linux {
-            Self::detect_linux_tools(runner, paths)
-        } else {
-            (false, false, false, false, false, false, false, false)
-        };
-        let (has_homebrew, has_xcode, has_tmutil) = if platform == HostPlatform::MacOs {
-            Self::detect_macos_tools(runner, paths)
-        } else {
-            (false, false, false)
-        };
+        let linux = platform == HostPlatform::Linux;
+        let macos = platform == HostPlatform::MacOs;
+        let has = |bin: &str| runner.command_exists(bin);
 
         Self {
             platform,
@@ -157,17 +115,19 @@ impl HostCapabilities {
             pretty_os_name,
             is_ostree: Self::detect_ostree(platform, os_release.as_ref(), paths),
             has_nix: Self::detect_has_nix(runner, paths),
-            has_dnf,
-            has_rpm_ostree,
-            has_pacman,
-            has_paccache,
-            has_zypper,
-            has_snapper,
-            has_flatpak,
-            has_systemd_coredump,
-            has_homebrew,
-            has_xcode,
-            has_tmutil,
+            has_dnf: linux && ["dnf5", "dnf", "dnf4"].into_iter().any(has),
+            has_rpm_ostree: linux && has("rpm-ostree"),
+            has_pacman: linux && has("pacman"),
+            has_paccache: linux && has("paccache"),
+            has_zypper: linux && has("zypper"),
+            has_snapper: linux && has("snapper"),
+            has_flatpak: linux && has("flatpak"),
+            has_systemd_coredump: linux
+                && (has("coredumpctl") || Self::is_configured_dir(&paths.coredump_dir)),
+            has_homebrew: macos
+                && (has("brew") || Self::is_configured_dir(&paths.homebrew_cache_dir)),
+            has_xcode: macos && (Self::is_configured_dir(&paths.xcode_dir) || has("xcrun")),
+            has_tmutil: macos && has("tmutil"),
         }
     }
 

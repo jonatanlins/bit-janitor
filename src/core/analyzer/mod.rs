@@ -1,5 +1,6 @@
 mod classify;
 mod dir_walk;
+mod files;
 mod insights;
 mod scanner;
 mod types;
@@ -8,6 +9,7 @@ mod types;
 mod tests;
 
 pub use classify::{classify_node, is_virtual_or_firmlink_path};
+pub use files::FileRef;
 pub use insights::{
     AnalyzerInsight, InsightKind, InsightThresholds, compute_insights,
     compute_insights_with_thresholds,

@@ -107,8 +107,7 @@ impl ModuleCleanSession {
     /// Records a dry-run action and credits `bytes_reclaimed`.
     pub fn record_dry_run(
         &mut self,
-        item_id: impl Into<String>,
-        description: impl Into<String>,
+        item: &ScanItem,
         bytes_reclaimed: u64,
         bytes_estimated: bool,
         command: Option<String>,
@@ -116,8 +115,8 @@ impl ModuleCleanSession {
     ) {
         self.push_action(
             CleanActionResult {
-                item_id: item_id.into(),
-                description: description.into(),
+                item_id: item.id.clone(),
+                description: item.title.clone(),
                 bytes_reclaimed,
                 bytes_estimated,
                 command,
@@ -130,8 +129,7 @@ impl ModuleCleanSession {
     /// Records an immediately completed unprivileged clean action.
     pub fn record_cleaned(
         &mut self,
-        item_id: impl Into<String>,
-        description: impl Into<String>,
+        item: &ScanItem,
         bytes_reclaimed: u64,
         bytes_estimated: bool,
         command: Option<String>,
@@ -139,8 +137,8 @@ impl ModuleCleanSession {
     ) {
         self.push_action(
             CleanActionResult {
-                item_id: item_id.into(),
-                description: description.into(),
+                item_id: item.id.clone(),
+                description: item.title.clone(),
                 bytes_reclaimed,
                 bytes_estimated,
                 command,
@@ -154,21 +152,19 @@ impl ModuleCleanSession {
     /// (deduplicating identical error messages).
     pub fn record_failed(
         &mut self,
-        item_id: impl Into<String>,
-        description: impl Into<String>,
+        item: &ScanItem,
         bytes_estimated: bool,
         command: Option<String>,
         error_msg: impl Into<String>,
     ) {
-        self.record_failed_with_bytes(item_id, description, 0, bytes_estimated, command, error_msg);
+        self.record_failed_with_bytes(item, 0, bytes_estimated, command, error_msg);
     }
 
     /// Records a failed action while preserving partial `bytes_reclaimed` from an incomplete loop
     /// and reflecting those freed bytes on `CleanReport::bytes_reclaimed`.
     pub fn record_failed_with_bytes(
         &mut self,
-        item_id: impl Into<String>,
-        description: impl Into<String>,
+        item: &ScanItem,
         bytes_reclaimed: u64,
         bytes_estimated: bool,
         command: Option<String>,
@@ -176,8 +172,8 @@ impl ModuleCleanSession {
     ) {
         self.push_action(
             CleanActionResult {
-                item_id: item_id.into(),
-                description: description.into(),
+                item_id: item.id.clone(),
+                description: item.title.clone(),
                 bytes_reclaimed,
                 bytes_estimated,
                 command,
@@ -199,17 +195,9 @@ impl ModuleCleanSession {
         let mut outcome = RemovalOutcome::default();
         outcome.absorb(removal);
         match outcome.failure_summary() {
-            None => self.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
-                outcome.freed_bytes,
-                false,
-                Some(command),
-                log_line,
-            ),
+            None => self.record_cleaned(item, outcome.freed_bytes, false, Some(command), log_line),
             Some(summary) => self.record_failed_with_bytes(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 outcome.freed_bytes,
                 false,
                 Some(command),
@@ -221,15 +209,14 @@ impl ModuleCleanSession {
     /// Records a genuinely skipped action (never rewritten by privileged reconciliation).
     pub fn record_skipped(
         &mut self,
-        item_id: impl Into<String>,
-        description: impl Into<String>,
+        item: &ScanItem,
         bytes_estimated: bool,
         command: Option<String>,
     ) {
         self.push_action(
             CleanActionResult {
-                item_id: item_id.into(),
-                description: description.into(),
+                item_id: item.id.clone(),
+                description: item.title.clone(),
                 bytes_reclaimed: 0,
                 bytes_estimated,
                 command,

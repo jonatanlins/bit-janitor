@@ -75,8 +75,7 @@ impl HomebrewModule {
         let cmd_display = spec.display_command();
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 item.size_estimated,
                 Some(cmd_display.clone()),
@@ -113,8 +112,7 @@ impl HomebrewModule {
                     |parsed| (parsed, true),
                 );
                 session.record_cleaned(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     reported,
                     estimated,
                     Some(cmd_display.clone()),
@@ -128,8 +126,7 @@ impl HomebrewModule {
             Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
             Err(err) => {
                 session.record_failed(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     item.size_estimated,
                     Some(cmd_display),
                     err.to_string(),
@@ -144,8 +141,7 @@ impl HomebrewModule {
         let note = format!("clear contents of {}", dir.display());
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 false,
                 Some(note.clone()),

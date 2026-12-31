@@ -179,8 +179,7 @@ pub(super) fn clean_unavailable_simulators(
     let cmd_display = spec.display_command();
     if session.dry_run() {
         session.record_dry_run(
-            item.id.clone(),
-            item.title.clone(),
+            item,
             item.size_bytes,
             true,
             Some(cmd_display.clone()),
@@ -204,8 +203,7 @@ pub(super) fn clean_unavailable_simulators(
             let remaining = measure_paths_remaining(&ctx.scan, &pre_scan.device_paths)?;
             let freed = pre_scan.unavailable_bytes.saturating_sub(remaining);
             session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 freed,
                 !pre_scan.device_paths.is_empty(),
                 Some(cmd_display.clone()),
@@ -218,13 +216,7 @@ pub(super) fn clean_unavailable_simulators(
         }
         Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
         Err(err) => {
-            session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
-                true,
-                Some(cmd_display),
-                err.to_string(),
-            );
+            session.record_failed(item, true, Some(cmd_display), err.to_string());
             Ok(())
         }
     }

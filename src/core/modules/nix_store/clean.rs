@@ -51,7 +51,7 @@ pub(super) fn clean_nix_store(
         )
         .unwrap_or_else(|| "nix-collect-garbage".to_string());
         let spec = CommandSpec::new(gc_prog, Vec::<String>::new(), false);
-        run_nix_command_item(ctx, gc_item, &spec, &mut session);
+        run_nix_command_item(ctx, &gc_item, &spec, &mut session);
     }
 
     if let Some(opt_item) = selected.optimise_item {
@@ -72,7 +72,7 @@ pub(super) fn clean_nix_store(
             ],
             false,
         );
-        run_nix_command_item(ctx, opt_item, &spec, &mut session);
+        run_nix_command_item(ctx, &opt_item, &spec, &mut session);
     }
 
     Ok(session.finish())
@@ -117,8 +117,7 @@ fn clean_gc_root_item(
     let rm_cmd = format!("rm {}", link_path.display());
     if session.dry_run() {
         session.record_dry_run(
-            item.id.clone(),
-            item.title.clone(),
+            item,
             item.size_bytes,
             item.size_estimated,
             Some(rm_cmd),
@@ -145,8 +144,7 @@ fn remove_gc_root_live(
         Ok(()) => {
             let reported_bytes = if gc_will_run_live { 0 } else { item.size_bytes };
             session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 reported_bytes,
                 item.size_estimated || gc_will_run_live,
                 Some(rm_cmd),
@@ -158,21 +156,10 @@ fn remove_gc_root_live(
                 "Skipped GC root symlink (already removed): {}",
                 link_path.display()
             ));
-            session.record_skipped(
-                item.id.clone(),
-                item.title.clone(),
-                item.size_estimated,
-                Some(rm_cmd),
-            );
+            session.record_skipped(item, item.size_estimated, Some(rm_cmd));
         }
         Err(err) => {
-            session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
-                true,
-                Some(rm_cmd),
-                err.to_string(),
-            );
+            session.record_failed(item, true, Some(rm_cmd), err.to_string());
         }
     }
 }
@@ -189,18 +176,12 @@ fn verify_gc_root_symlink(
                 "Skipped GC root symlink (already removed): {}",
                 link_path.display()
             ));
-            session.record_skipped(
-                item.id.clone(),
-                item.title.clone(),
-                item.size_estimated,
-                None,
-            );
+            session.record_skipped(item, item.size_estimated, None);
             return false;
         }
         Err(err) => {
             session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 true,
                 None,
                 format!("Cannot inspect GC root {}: {err}", link_path.display()),
@@ -214,8 +195,7 @@ fn verify_gc_root_symlink(
 
     if !valid_gc_root {
         session.record_failed(
-            item.id.clone(),
-            item.title.clone(),
+            item,
             true,
             None,
             format!(
@@ -231,15 +211,14 @@ fn verify_gc_root_symlink(
 
 fn run_nix_command_item(
     ctx: &CleanContext,
-    item: ScanItem,
+    item: &ScanItem,
     spec: &CommandSpec,
     session: &mut ModuleCleanSession,
 ) {
     let cmd_display = spec.display_command();
     if session.dry_run() {
         session.record_dry_run(
-            item.id,
-            item.title,
+            item,
             0,
             true,
             Some(cmd_display.clone()),
@@ -254,8 +233,7 @@ fn run_nix_command_item(
             let combined = out.combined();
             let freed = parse_nix_freed_bytes(&combined);
             session.record_cleaned(
-                item.id,
-                item.title,
+                item,
                 freed,
                 freed == 0,
                 Some(cmd_display.clone()),
@@ -267,7 +245,7 @@ fn run_nix_command_item(
         }
         Err(err) => {
             let msg = append_daemon_hint_if_needed(&err, ctx.scan.platform);
-            session.record_failed(item.id, item.title, true, Some(cmd_display), msg);
+            session.record_failed(item, true, Some(cmd_display), msg);
         }
     }
 }

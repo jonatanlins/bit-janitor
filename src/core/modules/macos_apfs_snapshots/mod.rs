@@ -174,8 +174,7 @@ impl CleanerModule for ApfsSnapshotsModule {
             };
             if !Self::is_valid_tm_snapshot_date(token) {
                 session.record_failed(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     true,
                     None,
                     format!("Refusing invalid Time Machine snapshot token `{token}`"),

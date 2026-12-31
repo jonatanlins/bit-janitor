@@ -62,7 +62,11 @@ fn standalone_session_reconciles_partial_failures_without_rewriting_genuine_skip
     let clean_ctx = CleanContext::new(scan_ctx);
 
     let mut session = ModuleCleanSession::new(&DummyModule("dummy"), &clean_ctx, false);
-    session.record_skipped("dummy:skipped", "genuinely skipped", false, None);
+    session.record_skipped(
+        &ScanItem::new("dummy:skipped", "genuinely skipped", "", 0),
+        false,
+        None,
+    );
     session.submit_privileged(
         "task 0",
         vec![CommandSpec::new("cmd0", ["--ok"], true)],
@@ -98,13 +102,10 @@ fn standalone_session_reconciles_partial_failures_without_rewriting_genuine_skip
 }
 
 #[test]
-fn shared_batch_deduplicates_nix_gc_and_preserves_skipped_on_escalation_error() {
+fn shared_batch_escalation_error_fails_queued_actions_and_preserves_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let runner = Arc::new(MockCommandRunner::new().on_privileged_tasks(|tasks| {
         assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].commands.len(), 1);
-        // Second task's identical nix-collect-garbage command was deduplicated
-        assert!(tasks[1].commands.is_empty());
         Err(CleanerError::PrivilegeEscalationFailed {
             backend: "pkexec".to_string(),
             reason: "cancelled".to_string(),
@@ -117,13 +118,17 @@ fn shared_batch_deduplicates_nix_gc_and_preserves_skipped_on_escalation_error() 
     let clean_ctx = CleanContext::new(scan_ctx).with_shared_batch(batch.clone());
 
     let mut s1 = ModuleCleanSession::new(&DummyModule("mod1"), &clean_ctx, false);
-    s1.record_skipped("mod1:keep_skipped", "skipped", false, None);
+    s1.record_skipped(
+        &ScanItem::new("mod1:keep_skipped", "skipped", "", 0),
+        false,
+        None,
+    );
     s1.submit_privileged(
-        "gc1",
-        vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
+        "task1",
+        vec![CommandSpec::new("cmd", ["--flag"], true)],
         vec![PendingAction {
-            item_id: "mod1:gc".to_string(),
-            description: "gc1".to_string(),
+            item_id: "mod1:action".to_string(),
+            description: "task1".to_string(),
             bytes_reclaimed: 100,
             bytes_estimated: true,
         }],
@@ -131,11 +136,11 @@ fn shared_batch_deduplicates_nix_gc_and_preserves_skipped_on_escalation_error() 
     );
     let mut s2 = ModuleCleanSession::new(&DummyModule("mod2"), &clean_ctx, false);
     s2.submit_privileged(
-        "gc2",
-        vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
+        "task2",
+        vec![CommandSpec::new("cmd", ["--flag"], true)],
         vec![PendingAction {
-            item_id: "mod2:gc".to_string(),
-            description: "gc2".to_string(),
+            item_id: "mod2:action".to_string(),
+            description: "task2".to_string(),
             bytes_reclaimed: 200,
             bytes_estimated: true,
         }],
@@ -159,79 +164,25 @@ fn shared_batch_deduplicates_nix_gc_and_preserves_skipped_on_escalation_error() 
 }
 
 #[test]
-fn deduplicated_nix_gc_propagates_failure_instead_of_falsely_reporting_cleaned() {
-    let dir = tempfile::tempdir().unwrap();
-    let runner = Arc::new(MockCommandRunner::new().on_privileged_tasks(|tasks| {
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].commands.len(), 1);
-        assert!(tasks[1].commands.is_empty());
-        Ok(vec![
-            PrivilegedTaskOutcome {
-                task_index: 0,
-                exit_code: 1,
-                output: "nix-daemon unavailable".to_string(),
-            },
-            PrivilegedTaskOutcome {
-                task_index: 1,
-                exit_code: 0,
-                output: String::new(),
-            },
-        ])
-    }));
-
-    let scan_ctx = ScanContext::for_home(runner.clone(), dir.path().to_path_buf());
-    let batch = SharedPrivilegedBatch::new();
-    let clean_ctx = CleanContext::new(scan_ctx).with_shared_batch(batch.clone());
-
-    let mut s1 = ModuleCleanSession::new(&DummyModule("mod1"), &clean_ctx, false);
-    s1.submit_privileged(
-        "gc1",
-        vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
-        vec![PendingAction {
-            item_id: "mod1:gc".to_string(),
-            description: "gc1".to_string(),
-            bytes_reclaimed: 100,
-            bytes_estimated: true,
-        }],
-        None,
-    );
-    let mut s2 = ModuleCleanSession::new(&DummyModule("mod2"), &clean_ctx, false);
-    s2.submit_privileged(
-        "gc2",
-        vec![CommandSpec::new("nix-collect-garbage", ["-d"], true)],
-        vec![PendingAction {
-            item_id: "mod2:gc".to_string(),
-            description: "gc2".to_string(),
-            bytes_reclaimed: 200,
-            bytes_estimated: true,
-        }],
-        None,
-    );
-
-    let mut reports = vec![s1.finish(), s2.finish()];
-    execute_shared_privileged_batch(runner.as_ref(), &batch, &mut reports);
-
-    assert_eq!(reports[0].bytes_reclaimed, 0);
-    assert!(matches!(
-        reports[0].actions[0].status,
-        ActionStatus::Failed(_)
-    ));
-    assert_eq!(reports[1].bytes_reclaimed, 0);
-    assert!(
-        matches!(reports[1].actions[0].status, ActionStatus::Failed(ref m) if m.contains("nix-daemon unavailable"))
-    );
-    assert_eq!(reports[1].errors.len(), 1);
-}
-
-#[test]
 fn record_failed_with_bytes_credits_partial_bytes_and_deduplicates_errors() {
     let dir = tempfile::tempdir().unwrap();
     let scan_ctx =
         ScanContext::for_home(Arc::new(MockCommandRunner::new()), dir.path().to_path_buf());
     let clean_ctx = CleanContext::new(scan_ctx);
     let mut session = ModuleCleanSession::new(&DummyModule("dummy"), &clean_ctx, false);
-    session.record_failed_with_bytes("a", "first", 512, false, None, "permission denied");
-    session.record_failed("b", "second", false, None, "permission denied");
+    session.record_failed_with_bytes(
+        &ScanItem::new("a", "first", "", 0),
+        512,
+        false,
+        None,
+        "permission denied",
+    );
+    session.record_failed(
+        &ScanItem::new("b", "second", "", 0),
+        false,
+        None,
+        "permission denied",
+    );
 
     let report = session.finish();
     assert_eq!(report.bytes_reclaimed, 512);

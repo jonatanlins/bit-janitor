@@ -66,8 +66,7 @@ impl DevCachesModule {
 
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 true,
                 Some(cmd_display.clone()),
@@ -85,8 +84,7 @@ impl DevCachesModule {
                 }
                 let freed = item.size_bytes.saturating_sub(remaining);
                 session.record_cleaned(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     freed,
                     true,
                     Some(cmd_display.clone()),
@@ -100,13 +98,7 @@ impl DevCachesModule {
                 return Err(crate::core::error::CleanerError::Cancelled);
             }
             Err(err) => {
-                session.record_failed(
-                    item.id.clone(),
-                    item.title.clone(),
-                    true,
-                    Some(cmd_display),
-                    err.to_string(),
-                );
+                session.record_failed(item, true, Some(cmd_display), err.to_string());
             }
         }
         Ok(())
@@ -123,8 +115,7 @@ impl DevCachesModule {
 
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 false,
                 Some(cmd_note.clone()),

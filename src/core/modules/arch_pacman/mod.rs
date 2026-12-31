@@ -58,8 +58,7 @@ impl ArchPacmanModule {
         let cmd_note = format!("clear {} (preserving {preserved})", dir.display());
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 false,
                 Some(cmd_note.clone()),
@@ -97,13 +96,7 @@ impl ArchPacmanModule {
                     &queried
                 }
                 OrphanQueryOutcome::Failed(err) => {
-                    session.record_failed(
-                        item.id.clone(),
-                        item.title.clone(),
-                        true,
-                        Some("pacman -Qtdq".to_string()),
-                        err,
-                    );
+                    session.record_failed(item, true, Some("pacman -Qtdq".to_string()), err);
                     return Ok(None);
                 }
             }
@@ -117,7 +110,7 @@ impl ArchPacmanModule {
         }
         if args.len() == 2 {
             session.log("Skipped orphan removal: no valid orphan packages remain");
-            session.record_skipped(item.id.clone(), item.title.clone(), true, None);
+            session.record_skipped(item, true, None);
             return Ok(None);
         }
         Ok(Some(CommandSpec::new("pacman", args, true)))

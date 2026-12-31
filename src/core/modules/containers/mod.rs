@@ -138,8 +138,7 @@ impl ContainersModule {
             session.log(format!("[dry-run] Would execute: {cmd_display}"));
             for item in covered_items {
                 session.record_dry_run(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     item.size_bytes,
                     true,
                     Some(cmd_display.clone()),
@@ -158,8 +157,7 @@ impl ContainersModule {
                 }
                 for item in covered_items {
                     session.record_cleaned(
-                        item.id.clone(),
-                        item.title.clone(),
+                        item,
                         item.size_bytes,
                         true,
                         Some(cmd_display.clone()),
@@ -170,13 +168,7 @@ impl ContainersModule {
             Err(err) => {
                 let msg = err.to_string();
                 for item in covered_items {
-                    session.record_failed(
-                        item.id.clone(),
-                        item.title.clone(),
-                        true,
-                        Some(cmd_display.clone()),
-                        msg.clone(),
-                    );
+                    session.record_failed(item, true, Some(cmd_display.clone()), msg.clone());
                 }
             }
         }

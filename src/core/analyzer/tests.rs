@@ -1109,12 +1109,16 @@ fn overflow_traversal_bounds_open_handles_and_pending_frontier() {
     }
     write_bytes(&container.join("child_050/leaf.bin"), 4_096);
 
-    let (wide_report, wide_metrics) = scanner::analyze_directory_tree_with_open_limit(
+    let (wide_report, wide_metrics) = scanner::analyze_with_limits(
         &AnalyzerConfig::new(wide.path())
             .with_metric(SizeMetric::Apparent)
             .with_max_nodes(1),
         &CancelToken::new(),
-        8,
+        &mut |_| {},
+        scanner::OverflowLimits {
+            max_open_dirs: 8,
+            simulated_fd_cap: None,
+        },
     )
     .expect("wide overflow scan");
     assert!(wide_report.summary.truncated);
@@ -1132,12 +1136,16 @@ fn overflow_traversal_bounds_open_handles_and_pending_frontier() {
     }
     write_bytes(&cursor.join("payload.bin"), 8_192);
 
-    let (deep_report, deep_metrics) = scanner::analyze_directory_tree_with_open_limit(
+    let (deep_report, deep_metrics) = scanner::analyze_with_limits(
         &AnalyzerConfig::new(deep.path())
             .with_metric(SizeMetric::Apparent)
             .with_max_nodes(1),
         &CancelToken::new(),
-        3,
+        &mut |_| {},
+        scanner::OverflowLimits {
+            max_open_dirs: 3,
+            simulated_fd_cap: None,
+        },
     )
     .expect("deep overflow scan");
     assert!(deep_report.summary.truncated);
@@ -1237,13 +1245,16 @@ fn overflow_emfile_spills_additional_frame_for_multicomponent_reopen() {
     write_bytes(&canonical.join("d00/root_sibling.bin"), 1_024);
     write_bytes(&canonical.join("d00/d01/Caches/blob.bin"), 2_048);
 
-    let (report, metrics) = scanner::analyze_directory_tree_with_simulated_fd_cap(
+    let (report, metrics) = scanner::analyze_with_limits(
         &AnalyzerConfig::new(&canonical)
             .with_metric(SizeMetric::Apparent)
             .with_max_nodes(1),
         &CancelToken::new(),
-        16,
-        2,
+        &mut |_| {},
+        scanner::OverflowLimits {
+            max_open_dirs: 16,
+            simulated_fd_cap: Some(2),
+        },
     )
     .expect("overflow EMFILE recovery scan");
 

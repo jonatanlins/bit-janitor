@@ -51,17 +51,15 @@ pub fn safe_remove_file_under(path: &Path, allowed_base: &Path) -> Result<()> {
     fs::remove_file(path).map_err(|e| CleanerError::io(path, e))
 }
 
-/// Safely removes a directory tree after verifying [`assert_safe_direct_delete`], handling
-/// read-only user-owned directories (e.g. Go module caches) without following symlinks.
-pub fn safe_remove_dir_all(path: &Path) -> Result<()> {
-    assert_safe_direct_delete(path)?;
+/// Removes the directory tree at `path`, retrying once after restoring owner permissions on
+/// read-only user-owned directories (such as Go module caches). Never follows symlinks.
+fn remove_dir_tree(path: &Path) -> std::io::Result<()> {
     match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
             make_user_owned_dirs_writable(path);
-            fs::remove_dir_all(path).map_err(|e| CleanerError::io(path, e))
+            fs::remove_dir_all(path)
         }
-        Err(err) => Err(CleanerError::io(path, err)),
+        result => result,
     }
 }
 
@@ -69,14 +67,7 @@ pub fn safe_remove_dir_all(path: &Path) -> Result<()> {
 /// read-only user-owned directories without following symlinks.
 pub fn safe_remove_dir_all_under(path: &Path, allowed_base: &Path) -> Result<()> {
     assert_safe_direct_delete_under(path, allowed_base)?;
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            make_user_owned_dirs_writable(path);
-            fs::remove_dir_all(path).map_err(|e| CleanerError::io(path, e))
-        }
-        Err(err) => Err(CleanerError::io(path, err)),
-    }
+    remove_dir_tree(path).map_err(|e| CleanerError::io(path, e))
 }
 
 fn validate_removable_dir(dir: &Path, home_dir: Option<&Path>) -> Result<bool> {
@@ -102,22 +93,6 @@ fn validate_removable_dir(dir: &Path, home_dir: Option<&Path>) -> Result<bool> {
         });
     }
     Ok(true)
-}
-
-fn remove_dir_tree_ignoring_missing(path: &Path) -> Result<bool> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            make_user_owned_dirs_writable(path);
-            match fs::remove_dir_all(path) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(CleanerError::io(path, e)),
-            }
-        }
-        Err(err) => Err(CleanerError::io(path, err)),
-    }
 }
 
 /// Outcome of a best-effort directory clear: the bytes freed plus every entry that could not be
@@ -190,11 +165,12 @@ fn remove_validated_child(child: &Path, parent_dir: &Path) -> Result<RemovalOutc
 /// delete, so on failure this descends to remove every remaining sibling that can be deleted.
 fn remove_child_dir(child: &Path, child_bytes: u64) -> Result<RemovalOutcome> {
     let mut outcome = RemovalOutcome::default();
-    match remove_dir_tree_ignoring_missing(child) {
-        Ok(removed) => {
-            outcome.freed_bytes = if removed { child_bytes } else { 0 };
+    match remove_dir_tree(child) {
+        Ok(()) => {
+            outcome.freed_bytes = child_bytes;
             return Ok(outcome);
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(outcome),
         Err(_) => {
             // The descent below reports the specific entries that remain undeletable.
             outcome.freed_bytes = child_bytes.saturating_sub(measure_path_bytes(child));
