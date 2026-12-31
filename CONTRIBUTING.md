@@ -13,7 +13,7 @@ nix develop
 ## Guidelines
 
 - **Core decoupling:** Keep `src/core/` free of `clap`, `iced`, and `tokio`. Route external commands through `CommandRunner` (`src/core/command/`) so modules stay testable with `MockCommandRunner`.
-- **Safety first:** Never delete directly inside `/nix/store`, `/nix/var/nix/profiles`, or `$HOME`. Refuse to run the GUI as `root`, use native escalation (Polkit `run0`/setuid `pkexec` on Linux, SecurityAgent `osascript` on macOS), queue root actions into `Engine::clean_all`'s single batch, and keep unattended scheduled runs strictly unprivileged (see [ADR-0001](./docs/adr/0001-initial-architecture.md)–[ADR-0006](./docs/adr/0006-cross-platform-scheduled-clean.md)).
+- **Safety first:** Never delete directly inside `/nix/store`, `/nix/var/nix/profiles`, or `$HOME`. Refuse to run the GUI as `root`, use native escalation (Polkit `run0`/setuid `pkexec` on Linux, SecurityAgent `osascript` on macOS), queue root actions into `Engine::clean_all`'s single batch, keep the Disk Analyzer strictly read-only, and keep unattended scheduled runs strictly unprivileged (see [ADR-0001](./docs/adr/0001-initial-architecture.md)–[ADR-0007](./docs/adr/0007-cross-platform-scheduled-clean.md)).
 - **English only:** Write all code, comments, UI copy, CLI output, and docs in English.
 
 ## Verification Checklist

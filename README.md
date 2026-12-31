@@ -63,6 +63,7 @@
 BitJanitor helps you inspect and reclaim disk space safely across **NixOS**, **Linux** (Fedora, Arch, openSUSE, Ubuntu, Debian), and **macOS**. One Rust binary provides both a native **Iced** desktop GUI and a scriptable **`clap`** CLI.
 
 - **Capability-aware modules** — Detects your OS, distro, and installed tools so only relevant cleaners appear by default. See the [module catalog](docs/modules.md).
+- **Read-only Disk Analyzer** — Inspects ranked directory and file entries plus observational space insights in both the GUI (**Disk Analyzer**, with interactive drill-down and largest-files view) and CLI (`bit-janitor analyze`) without modifying files or advising deletion.
 - **Dual mode & headless build** — Launches the GUI with no arguments, runs the CLI with subcommands, or compiles without GUI dependencies (`--no-default-features`).
 - **Delegate, don't hack** — Calls official tools (`nix-collect-garbage`, `paccache`, `dnf`, `zypper`, `snapper`, `flatpak`, `brew`, `tmutil`) instead of deleting protected store or package files directly.
 - **Unattended scheduled clean** — Configure recurring, non-root background cleans from the GUI or `bit-janitor schedule`, backed by native OS schedulers (`systemd` user timers with `crontab` fallback on Linux, `launchd` agents on macOS).
@@ -108,7 +109,7 @@ For **NixOS / `nix-darwin` flake modules**, **overlays**, **macOS `.zip` / Homeb
 <!-- USAGE EXAMPLES -->
 ## Usage
 
-Launch the desktop GUI by running `bit-janitor` with no arguments (or open **BitJanitor** from your app launcher).
+Launch the desktop GUI by running `bit-janitor` with no arguments (or open **BitJanitor** from your app launcher). Use **Smart Scan** for curated cleanup or **Disk Analyzer** for interactive, strictly read-only directory drill-down (`Disk Size` vs `Apparent` toggle, breakdown bar, observational Space Insights, and `Copy Path` / `Reveal` helpers).
 
 Common CLI commands:
 
@@ -125,11 +126,15 @@ bit-janitor clean --dry-run --keep 3 --days 14
 # Clean specific modules non-interactively
 bit-janitor clean -m dev_caches -m trash --yes
 
+# Analyze disk usage by directory (strictly read-only; defaults to $HOME)
+bit-janitor analyze --top 15 --depth 1 --min-percent 1.0
+bit-janitor analyze ~ --apparent-size --cross-devices --exclude-hidden --json
+
 # Enable a weekly unattended safe clean on Sundays at 03:00
 bit-janitor schedule set --enabled true --frequency weekly --weekday sun --time 03:00 --profile safe
 ```
 
-See the [CLI reference](docs/cli.md) for JSON output, opt-in flags, scheduled clean commands, and privilege escalation options.
+`bit-janitor analyze` is strictly informational and read-only: it never deletes files and never tells you what to delete—use the metrics and insights to inspect directories manually outside BitJanitor. See the [CLI reference](docs/cli.md) for all `analyze` flags, JSON output, opt-in flags, scheduled clean commands, and privilege escalation options.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -140,6 +145,7 @@ See the [CLI reference](docs/cli.md) for JSON output, opt-in flags, scheduled cl
 - **Hard path guards:** Blocks direct deletion inside `/nix/store`, `/nix/var/nix/profiles`, package databases, macOS SIP paths, and `$HOME`.
 - **One prompt per run:** Groups root tasks into a single elevated batch (`run0` or setuid `pkexec` on Linux, `osascript` on macOS, `sudo` on CLI). One failing task never aborts unrelated modules.
 - **Dry-run preview:** `bit-janitor clean --dry-run` reports planned actions without modifying disk state or asking for privileges.
+- **Read-only Disk Analyzer:** Both the GUI **Disk Analyzer** view and `bit-janitor analyze` are strictly informational—they expose no delete controls, make zero filesystem changes, and never suggest deleting files.
 - **Unprivileged scheduled runs:** Unattended background cleans never prompt for or execute root actions; root-only system tasks stay manual.
 
 Read the full details in [Safety & privilege escalation](docs/safety.md).
@@ -166,7 +172,7 @@ Read the full details in [Safety & privilege escalation](docs/safety.md).
 - [x] Capability-aware engine with 16 modules across NixOS, Linux, and macOS
 - [x] Native Iced desktop GUI and headless CLI (`--no-default-features`)
 - [x] Single-prompt resilient privilege escalation (`run0`, `pkexec`, `osascript`, `sudo`)
-- [ ] Disk Space & Large File Analyzer (read-only breakdown)
+- [x] Disk Space & Large File Analyzer (strictly read-only breakdown)
 - [x] Scheduled Clean (`systemd` user timers with `crontab` fallback on Linux, `launchd` agents on macOS; GUI and `bit-janitor schedule` CLI)
 
 See the [open issues](https://github.com/jonatanlins/bit-janitor/issues) for proposed features and known issues.

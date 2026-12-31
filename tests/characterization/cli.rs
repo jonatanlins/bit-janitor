@@ -573,3 +573,238 @@ fn cli_schedule_json_and_human_lifecycle_contract() {
     let skipped = invoke(&["bit-janitor", "schedule", "run", "--scheduled", "--json"]);
     assert_eq!(skipped["status"], "skipped_not_enabled");
 }
+
+#[test]
+fn cli_analyze_parsing_destructive_rejection_validation_and_json_contract() {
+    // 1. Default argument parsing contract
+    let default_parsed = Cli::try_parse_from(["bit-janitor", "analyze"]).expect("parse default");
+    let Commands::Analyze(default_args) = default_parsed.command.unwrap() else {
+        panic!("expected Analyze command");
+    };
+    assert!(default_args.path.is_none());
+    assert_eq!(default_args.top, 15);
+    assert_eq!(default_args.depth, 1);
+    assert!((default_args.min_percent - 0.0).abs() < f64::EPSILON);
+    assert!(!default_args.apparent_size);
+    assert!(!default_args.cross_devices);
+    assert!(!default_args.exclude_hidden);
+    assert!(!default_args.json);
+
+    // 2. Explicit flags parsing contract
+    let custom_parsed = Cli::try_parse_from([
+        "bit-janitor",
+        "analyze",
+        "/var/tmp/example",
+        "--top",
+        "10",
+        "--depth",
+        "4",
+        "--min-percent",
+        "1.5",
+        "--apparent-size",
+        "--cross-devices",
+        "--exclude-hidden",
+        "--json",
+    ])
+    .expect("parse custom analyze");
+    let Commands::Analyze(custom_args) = custom_parsed.command.unwrap() else {
+        panic!("expected Analyze command");
+    };
+    assert_eq!(
+        custom_args.path,
+        Some(std::path::PathBuf::from("/var/tmp/example"))
+    );
+    assert_eq!(custom_args.top, 10);
+    assert_eq!(custom_args.depth, 4);
+    assert!((custom_args.min_percent - 1.5).abs() < f64::EPSILON);
+    assert!(custom_args.apparent_size);
+    assert!(custom_args.cross_devices);
+    assert!(custom_args.exclude_hidden);
+    assert!(custom_args.json);
+    let _ = std::mem::size_of::<cli::AnalyzeArgs>();
+
+    // 3. Explicit rejection of destructive / privilege / mutation flags
+    for forbidden_flag in [
+        "--delete",
+        "--remove",
+        "--clean",
+        "--yes",
+        "-y",
+        "--force",
+        "--elevator",
+        "--dry-run",
+    ] {
+        assert!(
+            Cli::try_parse_from(["bit-janitor", "analyze", forbidden_flag]).is_err(),
+            "bit-janitor analyze must reject destructive/non-read-only flag `{forbidden_flag}`"
+        );
+    }
+
+    // 4. Validation rejection of out-of-range arguments
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Unquoted `--min-percent -1` is rejected by clap; `--min-percent=-1` is rejected by validate().
+    assert!(Cli::try_parse_from(["bit-janitor", "analyze", "--min-percent", "-1"]).is_err());
+
+    for (argv, expected_fragment) in [
+        (vec!["bit-janitor", "analyze", "--top", "0"], "--top"),
+        (vec!["bit-janitor", "analyze", "--depth", "0"], "--depth"),
+        (vec!["bit-janitor", "analyze", "--depth", "17"], "--depth"),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=-1"],
+            "--min-percent",
+        ),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent", "101"],
+            "--min-percent",
+        ),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=NaN"],
+            "--min-percent",
+        ),
+        (
+            vec!["bit-janitor", "analyze", "--min-percent=inf"],
+            "--min-percent",
+        ),
+    ] {
+        let parsed = Cli::try_parse_from(&argv).expect("clap parse for validate test");
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::new();
+        let home = dir.path().to_path_buf();
+        let err = cli::run_with(
+            parsed.command.unwrap(),
+            move |_e, _j, policy| {
+                Ok(make_cli_runtime(
+                    &home,
+                    Arc::new(MockCommandRunner::new()),
+                    HostCapabilities::linux(LinuxDistro::Other),
+                    policy,
+                ))
+            },
+            &mut stdin,
+            &mut stdout,
+        )
+        .expect_err("expected validation failure");
+        assert!(
+            matches!(err, CleanerError::InvalidConfig(ref m) if m.contains(expected_fragment)),
+            "unexpected error for {argv:?}: {err}"
+        );
+    }
+
+    // 5. `read_only: true` JSON output contract and zero mutation
+    let dep_file = dir.path().join("web/node_modules/pkg.bin");
+    let doc_file = dir.path().join("docs/manual.txt");
+    write_file(&dep_file, &[b'a'; 16_000]);
+    write_file(&doc_file, &[b'b'; 4_000]);
+
+    let target_str = dir.path().to_string_lossy().into_owned();
+    let json_cmd = Cli::try_parse_from([
+        "bit-janitor",
+        "analyze",
+        &target_str,
+        "--apparent-size",
+        "--depth",
+        "2",
+        "--json",
+    ])
+    .expect("parse analyze json");
+    let runner = Arc::new(MockCommandRunner::new());
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut json_out = Vec::new();
+    let home = dir.path().to_path_buf();
+    let runner_clone = Arc::clone(&runner);
+    cli::run_with(
+        json_cmd.command.unwrap(),
+        move |_e, _j, policy| {
+            Ok(make_cli_runtime(
+                &home,
+                runner_clone,
+                HostCapabilities::linux(LinuxDistro::Other),
+                policy,
+            ))
+        },
+        &mut stdin,
+        &mut json_out,
+    )
+    .expect("analyze json succeeds");
+
+    let val: serde_json::Value = serde_json::from_slice(&json_out).expect("valid analyze json");
+    assert_eq!(val["read_only"], true);
+    assert_eq!(val["metric"], "apparent");
+    assert_eq!(val["one_file_system"], true);
+    assert_eq!(val["include_hidden"], true);
+    assert!(val["root_path"].is_string());
+    assert!(val["disk_usage"]["total_bytes"].as_u64().unwrap() > 0);
+
+    for key in [
+        "size_bytes",
+        "allocated_bytes",
+        "apparent_bytes",
+        "file_count",
+        "dir_count",
+        "unreadable_entries",
+        "unreadable_samples",
+        "skipped_other_fs_count",
+        "hardlink_duplicates_skipped",
+        "truncated",
+        "duration_ms",
+    ] {
+        assert!(
+            val["summary"].get(key).is_some(),
+            "missing analyze summary JSON key `{key}`"
+        );
+    }
+    assert_eq!(val["summary"]["size_bytes"], 20_000);
+    assert_eq!(val["summary"]["apparent_bytes"], 20_000);
+    assert_eq!(val["summary"]["file_count"], 2);
+    assert_eq!(val["summary"]["dir_count"], 3);
+
+    let entries = val["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "web");
+    assert_eq!(entries[0]["children"][0]["name"], "node_modules");
+    assert_eq!(entries[0]["children"][0]["category"], "dependencies");
+    for key in [
+        "name",
+        "path",
+        "kind",
+        "category",
+        "size_bytes",
+        "allocated_bytes",
+        "apparent_bytes",
+        "share_of_parent_pct",
+        "share_of_root_pct",
+        "file_count",
+        "dir_count",
+        "unreadable_count",
+        "children",
+    ] {
+        assert!(
+            entries[0].get(key).is_some(),
+            "missing analyze entry JSON key `{key}`"
+        );
+    }
+
+    let insights = val["insights"].as_array().expect("insights array");
+    assert!(!insights.is_empty());
+    for key in [
+        "kind",
+        "category",
+        "title",
+        "detail",
+        "bytes",
+        "share_of_focus_pct",
+        "share_of_root_pct",
+        "path",
+    ] {
+        assert!(
+            insights[0].get(key).is_some(),
+            "missing analyze insight JSON key `{key}`"
+        );
+    }
+    assert!(insights.iter().all(|i| i.get("target_node").is_none()));
+
+    // Verify files remain untouched and zero external commands ran
+    assert_eq!(std::fs::metadata(&dep_file).unwrap().len(), 16_000);
+    assert_eq!(std::fs::metadata(&doc_file).unwrap().len(), 4_000);
+    assert!(runner.recorded_commands().is_empty());
+}

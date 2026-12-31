@@ -11,6 +11,7 @@ use crate::core::schedule::{
 };
 use crate::core::types::{OptInKind, RiskLevel};
 use crate::gui::schedule_state::ScheduleEdit;
+use crate::gui::state::AnalyzerState;
 use chrono::{Local, Utc};
 use std::path::PathBuf;
 
@@ -41,6 +42,7 @@ fn make_test_app() -> App {
         anim_phase: 0.0,
         last_frame: None,
         schedule: ScheduleUiState::for_test(),
+        analyzer: AnalyzerState::default(),
     }
 }
 

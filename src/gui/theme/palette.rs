@@ -33,6 +33,16 @@ pub const ON_ERROR: Color = Color::from_rgb8(0x45, 0x0A, 0x0A);
 pub const ERROR_CONTAINER: Color = Color::from_rgb8(0x7F, 0x1D, 0x1D);
 pub const ON_ERROR_CONTAINER: Color = Color::from_rgb8(0xFE, 0xCA, 0xCA);
 
+/// Palette slices for the Disk Analyzer segmented breakdown bar and ranked entry swatches.
+pub const ANALYZER_SEGMENTS: [Color; 6] = [
+    PRIMARY,
+    SECONDARY,
+    TERTIARY,
+    Color::from_rgb8(0xA7, 0x8B, 0xFA),
+    Color::from_rgb8(0xFB, 0x71, 0x85),
+    OUTLINE,
+];
+
 pub fn with_alpha(color: Color, alpha: f32) -> Color {
     Color { a: alpha, ..color }
 }

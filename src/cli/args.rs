@@ -5,6 +5,7 @@ use crate::core::format::parse_human_size;
 use crate::core::types::{OptInKind, RetentionPolicy, ScanPolicy};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 /// BitJanitor — Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, Arch, openSUSE, Linux, and macOS.
 #[derive(Debug, Parser)]
@@ -57,6 +58,74 @@ pub enum Commands {
     Modules(ModulesArgs),
     /// Configure, inspect, or execute unattended scheduled cleans.
     Schedule(ScheduleArgs),
+    /// Analyze disk space usage by directory (strictly read-only).
+    Analyze(AnalyzeArgs),
+}
+
+/// Arguments for `bit-janitor analyze`.
+#[derive(Debug, Args, Clone)]
+pub struct AnalyzeArgs {
+    /// Target directory to analyze (defaults to your home directory).
+    pub path: Option<PathBuf>,
+
+    /// Maximum number of ranked entries to display per directory level.
+    #[arg(long, default_value_t = 15)]
+    pub top: usize,
+
+    /// Directory tree depth to render in output (1 = direct children).
+    #[arg(long, default_value_t = 1)]
+    pub depth: usize,
+
+    /// Hide entries accounting for less than this percentage of analyzed space (0-100).
+    #[arg(long, default_value_t = 0.0)]
+    pub min_percent: f64,
+
+    /// Report logical file lengths instead of on-disk allocated blocks.
+    #[arg(long)]
+    pub apparent_size: bool,
+
+    /// Cross filesystem mount boundaries during traversal.
+    #[arg(long)]
+    pub cross_devices: bool,
+
+    /// Exclude dot-prefixed hidden files and directories (included by default).
+    #[arg(long)]
+    pub exclude_hidden: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl AnalyzeArgs {
+    /// Maximum supported display nesting depth for CLI tree output.
+    pub const MAX_DEPTH: usize = 16;
+
+    /// Validates CLI display and filtering arguments loudly before scanning.
+    pub fn validate(&self) -> Result<()> {
+        if self.path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(CleanerError::InvalidConfig(
+                "target path must not be empty".into(),
+            ));
+        }
+        if self.top == 0 {
+            return Err(CleanerError::InvalidConfig(
+                "--top must be at least 1".into(),
+            ));
+        }
+        if self.depth == 0 || self.depth > Self::MAX_DEPTH {
+            return Err(CleanerError::InvalidConfig(format!(
+                "--depth must be between 1 and {}",
+                Self::MAX_DEPTH
+            )));
+        }
+        if !self.min_percent.is_finite() || !(0.0..=100.0).contains(&self.min_percent) {
+            return Err(CleanerError::InvalidConfig(
+                "--min-percent must be between 0 and 100".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Arguments for `bit-janitor modules`.

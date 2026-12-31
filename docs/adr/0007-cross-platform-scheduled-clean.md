@@ -1,4 +1,4 @@
-# ADR-0006: Cross-Platform Unattended Scheduled Clean Engine
+# ADR-0007: Cross-Platform Unattended Scheduled Clean Engine
 
 - **Status:** Accepted (extends [ADR-0001](./0001-initial-architecture.md), [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./0003-macos-support-and-cross-platform-privileges.md), [ADR-0004](./0004-multi-os-module-registry-and-resilient-batching.md), and [ADR-0005](./0005-systemd-run0-privilege-escalation.md))
 - **Date:** 2026-12-29
