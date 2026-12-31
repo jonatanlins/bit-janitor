@@ -31,6 +31,22 @@ impl App {
             Message::CloseRequested(_id) => self.handle_close_requested(),
             Message::AnimationTick(now) => self.handle_animation_tick(now),
             Message::Event(event) => self.handle_event(event),
+            msg @ (Message::AnalyzerTargetChanged(_)
+            | Message::AnalyzerSelectPreset(_)
+            | Message::StartAnalyze
+            | Message::CancelAnalyze
+            | Message::AnalyzerProgress(..)
+            | Message::AnalyzerFinished(..)
+            | Message::AnalyzerSelectNode(_)
+            | Message::AnalyzerNavigateUp
+            | Message::AnalyzerSetMetric(_)
+            | Message::AnalyzerToggleOneFs(_)
+            | Message::AnalyzerSetEntryFilter(_)
+            | Message::AnalyzerShowMoreEntries
+            | Message::AnalyzerCopyPath(_)
+            | Message::AnalyzerRevealPath(_)
+            | Message::AnalyzerRevealFinished(..)
+            | Message::AnalyzerDismissNotice) => self.handle_analyzer_message(msg),
             other => self.handle_ui_state(other),
         }
     }
@@ -46,6 +62,7 @@ impl App {
             Message::ForceClose => {
                 self.show_close_during_clean_modal = false;
                 self.cancel_active_scan();
+                self.cancel_active_analyze();
                 return iced::exit();
             }
             _ => {}
@@ -263,9 +280,13 @@ impl App {
 
     fn handle_close_requested(&mut self) -> Task<Message> {
         match self.phase {
-            AppPhase::Idle => iced::exit(),
+            AppPhase::Idle => {
+                self.cancel_active_analyze();
+                iced::exit()
+            }
             AppPhase::Scanning => {
                 self.cancel_active_scan();
+                self.cancel_active_analyze();
                 iced::exit()
             }
             AppPhase::Cleaning => {
@@ -276,7 +297,7 @@ impl App {
     }
 
     fn handle_animation_tick(&mut self, now: Instant) -> Task<Message> {
-        if self.is_busy() {
+        if self.has_background_activity() {
             if let Some(prev) = self.last_frame {
                 let dt = now
                     .duration_since(prev)

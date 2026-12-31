@@ -28,7 +28,7 @@ struct CleanJob {
     cached_scans: Vec<ScanReport>,
 }
 
-fn format_panic_payload(label: &str, payload: Box<dyn Any + Send>) -> String {
+pub(super) fn format_panic_payload(label: &str, payload: Box<dyn Any + Send>) -> String {
     let detail = payload
         .downcast_ref::<&str>()
         .copied()
@@ -38,7 +38,7 @@ fn format_panic_payload(label: &str, payload: Box<dyn Any + Send>) -> String {
     format!("{label} panicked: {detail}")
 }
 
-fn spawn_worker<T, W, E, M>(
+pub(super) fn spawn_worker<T, W, E, M>(
     thread_name: &'static str,
     label: &'static str,
     work: W,

@@ -1,5 +1,5 @@
 use super::palette::*;
-use iced::widget::{button, checkbox, progress_bar};
+use iced::widget::{button, checkbox, progress_bar, text_input};
 use iced::{Border, Color, Theme};
 
 pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
@@ -198,6 +198,104 @@ pub fn disk_bar_style(_theme: &Theme) -> progress_bar::Style {
             width: 0.0,
             radius: 9999.0.into(),
         },
+    }
+}
+
+pub fn share_bar_style(fill_color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_theme| progress_bar::Style {
+        background: SURFACE_CONTAINER_LOW.into(),
+        bar: fill_color.into(),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 9999.0.into(),
+        },
+    }
+}
+
+pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let border_color = match status {
+        text_input::Status::Focused { .. } => PRIMARY,
+        text_input::Status::Hovered => OUTLINE,
+        text_input::Status::Active | text_input::Status::Disabled => OUTLINE_VARIANT,
+    };
+    text_input::Style {
+        background: SURFACE_CONTAINER_LOW.into(),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        icon: ON_SURFACE_VARIANT,
+        placeholder: OUTLINE,
+        value: ON_SURFACE,
+        selection: SURFACE_VARIANT,
+    }
+}
+
+pub fn table_row_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => with_alpha(SURFACE_BRIGHT, 0.72),
+        button::Status::Active | button::Status::Disabled => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: ON_SURFACE,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn breadcrumb_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if active {
+            SURFACE_VARIANT
+        } else if hovered {
+            SURFACE_BRIGHT
+        } else {
+            Color::TRANSPARENT
+        };
+        let fg = if active || hovered {
+            PRIMARY
+        } else {
+            ON_SURFACE_VARIANT
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: fg,
+            border: Border {
+                color: if active {
+                    with_alpha(PRIMARY, 0.35)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active { 1.0 } else { 0.0 },
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn subtle_icon_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => SURFACE_BRIGHT,
+        button::Status::Active | button::Status::Disabled => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: ON_SURFACE_VARIANT,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
     }
 }
 

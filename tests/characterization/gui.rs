@@ -6,7 +6,8 @@ use bit_janitor::core::selection::CleanupSelection;
 use bit_janitor::core::sys::VolumeInfo;
 use bit_janitor::core::types::{ModuleCategory, RetentionMode, RiskLevel, ScanItem, ScanReport};
 use bit_janitor::gui::app::{
-    App, AppPhase, LogCategory, LogFilter, Message, NavPage, ScanOutcome, ScanTaskResult,
+    AnalyzerState, App, AppPhase, LogCategory, LogFilter, Message, NavPage, ScanOutcome,
+    ScanTaskResult,
 };
 use bit_janitor::gui::copy;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ fn gui_app_state_transitions_and_copy_contract() {
         status_message: "Scanning...".into(),
         anim_phase: 0.0,
         last_frame: None,
+        analyzer: AnalyzerState::default(),
     };
 
     // Stale scan_id is ignored
@@ -143,4 +145,231 @@ fn gui_app_state_transitions_and_copy_contract() {
         ),
         "~/.cache/nix"
     );
+}
+
+#[test]
+fn gui_disk_analyzer_state_navigation_metric_toggle_and_cancellation_contract() {
+    use bit_janitor::core::analyzer::{
+        AnalyzeProgress, AnalyzerConfig, NodeId, SizeMetric, analyze_path_quiet,
+    };
+    use bit_janitor::gui::app::{AnalyzeTaskResult, AnalyzerEntryFilter, AnalyzerPhase};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target_dir = dir.path().join("workspace/target");
+    std::fs::create_dir_all(&target_dir).expect("mkdir workspace/target");
+    std::fs::write(target_dir.join("artifact.bin"), vec![b'x'; 16_384]).expect("write artifact");
+    let src_dir = dir.path().join("workspace/src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir workspace/src");
+    std::fs::write(src_dir.join("main.rs"), vec![b'y'; 1_024]).expect("write main.rs");
+    std::fs::write(dir.path().join("notes.txt"), vec![b'z'; 512]).expect("write notes.txt");
+
+    let report = Arc::new(
+        analyze_path_quiet(
+            &AnalyzerConfig::new(dir.path()).with_metric(SizeMetric::Allocated),
+            &CancelToken::new(),
+        )
+        .expect("analyze fixture"),
+    );
+
+    let mut app = App {
+        engine: Arc::new(Engine::for_capabilities(&HostCapabilities::nixos())),
+        capabilities: HostCapabilities::nixos(),
+        home_dir: Some(PathBuf::from("/home/alice")),
+        active_page: NavPage::SmartScan,
+        phase: AppPhase::Idle,
+        disk_usage: None,
+        volume_info: VolumeInfo::default(),
+        selection: CleanupSelection::empty(),
+        keep_generations: 5,
+        older_than_days: None,
+        show_confirm_modal: false,
+        show_close_during_clean_modal: false,
+        active_scan_cancel: None,
+        scan_id: 0,
+        execution_logs: Vec::new(),
+        log_filter: LogFilter::All,
+        last_clean_summary: None,
+        last_error: None,
+        banner_dismissed: false,
+        status_message: "Ready.".into(),
+        anim_phase: 0.0,
+        last_frame: None,
+        analyzer: AnalyzerState::for_home(Some(Path::new("/home/alice"))),
+    };
+
+    // 1. Default AnalyzerState & navigation to NavPage::DiskAnalyzer
+    assert!(app.analyzer.one_file_system);
+    assert_eq!(app.analyzer.metric, SizeMetric::Allocated);
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+    assert_eq!(app.analyzer.current_node, NodeId::ROOT);
+    assert_eq!(app.analyzer.entry_filter, AnalyzerEntryFilter::All);
+    assert_eq!(app.analyzer.target_input, "/home/alice");
+
+    let _ = app.update(Message::Navigate(NavPage::DiskAnalyzer));
+    assert_eq!(app.active_page, NavPage::DiskAnalyzer);
+
+    // 2. Loading an Arc<AnalysisReport> with stale run_id protection
+    let active_token = CancelToken::new();
+    app.analyzer.phase = AnalyzerPhase::Running;
+    app.analyzer.run_id = 3;
+    app.analyzer.active_cancel = Some(active_token);
+
+    let progress = AnalyzeProgress {
+        scanned_files: 3,
+        scanned_dirs: 3,
+        scanned_allocated_bytes: report.summary.allocated_bytes,
+        scanned_apparent_bytes: report.summary.apparent_bytes,
+        unreadable_entries: 0,
+        current_path: dir.path().to_path_buf(),
+    };
+    let _ = app.update(Message::AnalyzerProgress(2, progress.clone()));
+    assert!(app.analyzer.progress.is_none());
+    let _ = app.update(Message::AnalyzerFinished(
+        2,
+        AnalyzeTaskResult::Failed("stale run".into()),
+    ));
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Running);
+    assert!(app.analyzer.last_error.is_none());
+
+    let _ = app.update(Message::AnalyzerProgress(3, progress));
+    assert_eq!(app.analyzer.progress.as_ref().unwrap().scanned_files, 3);
+
+    let _ = app.update(Message::AnalyzerFinished(
+        3,
+        AnalyzeTaskResult::Completed(Arc::clone(&report)),
+    ));
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+    assert!(app.analyzer.active_cancel.is_none());
+    assert!(app.analyzer.progress.is_none());
+    assert_eq!(app.analyzer.current_node, NodeId::ROOT);
+    assert!(!app.analyzer.can_navigate_up());
+    assert!(app.analyzer.report.is_some());
+
+    // 3. Multi-level drill-down, non-directory rejection, step-up, and breadcrumb jump
+    let workspace_id = report
+        .tree
+        .children_sorted(NodeId::ROOT, SizeMetric::Apparent)
+        .into_iter()
+        .find(|n| n.name == "workspace")
+        .expect("workspace node")
+        .id;
+    let target_id = report
+        .tree
+        .children_sorted(workspace_id, SizeMetric::Apparent)
+        .into_iter()
+        .find(|n| n.name == "target")
+        .expect("target node")
+        .id;
+    let notes_file_id = report
+        .tree
+        .children_sorted(NodeId::ROOT, SizeMetric::Apparent)
+        .into_iter()
+        .find(|n| n.name == "notes.txt")
+        .expect("notes.txt file node")
+        .id;
+
+    let _ = app.update(Message::AnalyzerSelectNode(workspace_id));
+    assert_eq!(app.analyzer.current_node, workspace_id);
+    assert!(app.analyzer.can_navigate_up());
+    assert_eq!(
+        app.analyzer.focused_node().unwrap().name.as_str(),
+        "workspace"
+    );
+    assert_eq!(
+        report.tree.breadcrumbs(app.analyzer.current_node),
+        vec![NodeId::ROOT, workspace_id]
+    );
+
+    let _ = app.update(Message::AnalyzerSelectNode(target_id));
+    assert_eq!(app.analyzer.current_node, target_id);
+    assert_eq!(
+        report.tree.breadcrumbs(app.analyzer.current_node),
+        vec![NodeId::ROOT, workspace_id, target_id]
+    );
+
+    // Selecting a regular file or invalid NodeId leaves focus unchanged
+    let _ = app.update(Message::AnalyzerSelectNode(notes_file_id));
+    assert_eq!(app.analyzer.current_node, target_id);
+    let _ = app.update(Message::AnalyzerSelectNode(NodeId(99_999)));
+    assert_eq!(app.analyzer.current_node, target_id);
+
+    // Step up moves target -> workspace; breadcrumb click jumps directly to root
+    let _ = app.update(Message::AnalyzerNavigateUp);
+    assert_eq!(app.analyzer.current_node, workspace_id);
+    let _ = app.update(Message::AnalyzerSelectNode(NodeId::ROOT));
+    assert_eq!(app.analyzer.current_node, NodeId::ROOT);
+    assert!(!app.analyzer.can_navigate_up());
+
+    // 4. Toggling Allocated <-> Apparent (and entry filter) without re-scanning
+    let run_id_before = app.analyzer.run_id;
+    let loaded_ptr = Arc::clone(app.analyzer.report.as_ref().unwrap());
+
+    let _ = app.update(Message::AnalyzerSetMetric(SizeMetric::Apparent));
+    assert_eq!(app.analyzer.metric, SizeMetric::Apparent);
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+    assert!(app.analyzer.active_cancel.is_none());
+    assert_eq!(app.analyzer.run_id, run_id_before);
+    assert!(Arc::ptr_eq(
+        app.analyzer.report.as_ref().unwrap(),
+        &loaded_ptr
+    ));
+
+    let _ = app.update(Message::AnalyzerSetMetric(SizeMetric::Allocated));
+    assert_eq!(app.analyzer.metric, SizeMetric::Allocated);
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+    assert_eq!(app.analyzer.run_id, run_id_before);
+    assert!(Arc::ptr_eq(
+        app.analyzer.report.as_ref().unwrap(),
+        &loaded_ptr
+    ));
+
+    let _ = app.update(Message::AnalyzerSetEntryFilter(
+        AnalyzerEntryFilter::DirectoriesOnly,
+    ));
+    assert_eq!(
+        app.analyzer.entry_filter,
+        AnalyzerEntryFilter::DirectoriesOnly
+    );
+    assert_eq!(app.analyzer.run_id, run_id_before);
+
+    // 5. Cancelling an active analyzer run on CancelAnalyze, CloseRequested (Idle & Scanning), ForceClose, and Drop
+    let cancel_explicit = CancelToken::new();
+    app.analyzer.phase = AnalyzerPhase::Running;
+    app.analyzer.active_cancel = Some(cancel_explicit.clone());
+    let _ = app.update(Message::CancelAnalyze);
+    assert!(cancel_explicit.is_cancelled());
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+    assert!(app.analyzer.active_cancel.is_none());
+
+    let cancel_close_idle = CancelToken::new();
+    app.phase = AppPhase::Idle;
+    app.analyzer.phase = AnalyzerPhase::Running;
+    app.analyzer.active_cancel = Some(cancel_close_idle.clone());
+    let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
+    assert!(cancel_close_idle.is_cancelled());
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+
+    let cancel_scan = CancelToken::new();
+    let cancel_close_scanning = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.active_scan_cancel = Some(cancel_scan.clone());
+    app.analyzer.phase = AnalyzerPhase::Running;
+    app.analyzer.active_cancel = Some(cancel_close_scanning.clone());
+    let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
+    assert!(cancel_scan.is_cancelled());
+    assert!(cancel_close_scanning.is_cancelled());
+    assert_eq!(app.analyzer.phase, AnalyzerPhase::Idle);
+
+    let cancel_force = CancelToken::new();
+    app.phase = AppPhase::Cleaning;
+    app.analyzer.phase = AnalyzerPhase::Running;
+    app.analyzer.active_cancel = Some(cancel_force.clone());
+    let _ = app.update(Message::ForceClose);
+    assert!(cancel_force.is_cancelled());
+
+    let cancel_drop = CancelToken::new();
+    app.analyzer.phase = AnalyzerPhase::Running;
+    app.analyzer.active_cancel = Some(cancel_drop.clone());
+    drop(app);
+    assert!(cancel_drop.is_cancelled());
 }
