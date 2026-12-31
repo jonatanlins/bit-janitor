@@ -486,16 +486,18 @@ pub(crate) fn cleanup_alternate_backend_with_rollback(
             }
         }
         SchedulerBackendKind::Cron => {
-            if !systemd::has_managed_unit_files(paths)? {
-                return Ok(BackendRollback::NoOp);
-            }
             if !systemd_runtime_available {
-                systemd::cleanup_stale_unit_files_with_rollback(paths)
-            } else if runner.command_exists("systemctl") {
+                return if systemd::has_managed_unit_files(paths)? {
+                    systemd::cleanup_stale_unit_files_with_rollback(paths)
+                } else {
+                    Ok(BackendRollback::NoOp)
+                };
+            }
+            if runner.command_exists("systemctl") {
                 systemd::disable_with_rollback(paths, runner)
             } else {
                 Err(CleanerError::SchedulerUnavailable(
-                    "cannot switch to cron or disable while managed systemd user units exist and `systemctl` is unavailable to stop the active timer".to_string(),
+                    "cannot switch to cron or disable on a booted systemd host while `systemctl` is unavailable to verify or stop any active systemd user timer".to_string(),
                 ))
             }
         }
@@ -590,7 +592,7 @@ pub(super) fn restore_symlink(path: &Path, target: &Path) -> std::result::Result
     })
 }
 
-fn restore_or_remove_symlink(
+pub(super) fn restore_or_remove_symlink(
     path: &Path,
     target: Option<&Path>,
 ) -> std::result::Result<(), String> {

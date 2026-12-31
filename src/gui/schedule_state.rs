@@ -345,6 +345,28 @@ impl ScheduleUiState {
         self.apply_status_with_history(status, true);
     }
 
+    pub fn has_pending_save_error(&self) -> bool {
+        matches!(self.save_status, ScheduleSaveStatus::Error(_))
+            || self.pending_retry_edits.is_some()
+            || self.pending_retry_config.is_some()
+    }
+
+    pub fn apply_loaded_status(&mut self, status: ScheduleStatus, apply_history: bool) {
+        self.has_loaded = true;
+        self.last_persisted_config = status.config.clone();
+        self.config = status.config;
+        self.backend = Some(status.backend);
+        self.next_run_at = status.next_run_at;
+        if apply_history {
+            self.history = status.history;
+        }
+        self.eligible_modules = status.eligible_modules;
+        if !self.has_pending_save_error() {
+            self.last_error = None;
+            self.save_status = ScheduleSaveStatus::Idle;
+        }
+    }
+
     pub fn apply_status_with_history(&mut self, status: ScheduleStatus, apply_history: bool) {
         self.has_loaded = true;
         self.last_persisted_config = status.config.clone();

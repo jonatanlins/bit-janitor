@@ -1311,3 +1311,229 @@ fn deferred_close_preserves_active_scan_until_actual_exit() {
     assert!(exit_scan_cancel.is_cancelled());
     assert!(app.active_scan_cancel.is_none());
 }
+
+#[test]
+fn navigation_reload_preserves_pending_save_error_and_retry_edits() {
+    let mut app = make_test_app();
+    let initial = ScheduleConfig {
+        enabled: true,
+        frequency: ScheduleFrequency::Weekly,
+        ..ScheduleConfig::default()
+    };
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(initial.clone(), vec![]),
+    ))));
+
+    // User switches away and disables the schedule; save fails.
+    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(false)));
+    let rev = app.schedule.save_revision;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: rev,
+        result: Err("backend locked".into()),
+    }));
+    assert!(app.schedule.config.enabled);
+    assert!(matches!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error(_)
+    ));
+    assert_eq!(
+        app.schedule.pending_retry_edits,
+        Some(vec![ScheduleEdit::ToggleEnabled(false)])
+    );
+
+    // Navigating back starts a load; completion must keep save error and retry edits.
+    let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
+    assert!(app.schedule.is_loading);
+    let cli_entry = sample_entry("cli-1", RunOutcome::Success, 1024, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(initial.clone(), vec![cli_entry]),
+    ))));
+    assert!(!app.schedule.is_loading);
+    assert_eq!(app.schedule.history.len(), 1);
+    assert!(app.schedule.config.enabled);
+    assert_eq!(
+        app.schedule.save_status,
+        ScheduleSaveStatus::Error("backend locked".into())
+    );
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+    assert_eq!(
+        app.schedule.pending_retry_edits,
+        Some(vec![ScheduleEdit::ToggleEnabled(false)])
+    );
+    assert!(app.schedule.pending_retry_config.is_some());
+
+    // A failed reload while a save error is pending must not clobber the save error.
+    let _ = app.update(Message::Schedule(ScheduleMessage::Refresh));
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Err(
+        "transient read error".into(),
+    ))));
+    assert_eq!(app.schedule.last_error.as_deref(), Some("backend locked"));
+
+    // Successful RetrySave clears save error and retry edits.
+    let _ = app.update(Message::Schedule(ScheduleMessage::RetrySave));
+    let retry_rev = app.schedule.save_revision;
+    let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
+        revision: retry_rev,
+        result: Ok(sample_status(app.schedule.config.clone(), vec![])),
+    }));
+    assert_eq!(app.schedule.save_status, ScheduleSaveStatus::Saved);
+    assert!(app.schedule.last_error.is_none());
+    assert!(app.schedule.pending_retry_edits.is_none());
+    assert!(app.schedule.pending_retry_config.is_none());
+    assert!(!app.schedule.config.enabled);
+}
+
+#[test]
+fn run_now_executed_invalidates_smart_scan_and_cancels_in_flight_scan() {
+    use crate::core::types::{ModuleCategory, RetentionMode, RiskLevel, ScanItem, ScanReport};
+
+    let mut app = make_test_app();
+    let report = ScanReport {
+        module_id: "tmp".into(),
+        module_name: "Temp".into(),
+        module_description: "desc".into(),
+        category: ModuleCategory::default(),
+        retention_mode: RetentionMode::default(),
+        risk_level: RiskLevel::Safe,
+        requires_root: false,
+        available: true,
+        unavailable_reason: None,
+        items: vec![ScanItem::new("item-1", "Stale file", "desc", 2048)],
+        warnings: vec![],
+    };
+    app.selection =
+        CleanupSelection::from_reports_with_selection(vec![report], &Default::default());
+    assert_eq!(app.selection.summary().selected_item_count, 1);
+
+    // Simulate an in-flight scan started before Run Now finishes.
+    let old_cancel = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.scan_id = 3;
+    app.active_scan_cancel = Some(old_cancel.clone());
+    app.schedule.is_running_now = true;
+
+    let entry = sample_entry("run-exec", RunOutcome::Success, 2048, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Ok(
+        ScheduledRunResult::Executed {
+            entry,
+            dry_run: false,
+            reports: vec![],
+        },
+    ))));
+    assert_eq!(app.selection.summary().selected_item_count, 0);
+    assert!(old_cancel.is_cancelled());
+    assert!(app.scan_id > 3);
+    assert_eq!(app.phase, AppPhase::Scanning);
+
+    // Late completion of the pre-cleanup scan must be ignored.
+    let _ = app.update(Message::ScanFinished(
+        3,
+        ScanTaskResult::Completed(ScanOutcome {
+            disk_usage: None,
+            volume_info: Default::default(),
+            reports: vec![],
+        }),
+    ));
+    assert_eq!(app.phase, AppPhase::Scanning);
+
+    // When close_after_save is pending, invalidate selection and cancel scan without starting a new one.
+    let closing_cancel = CancelToken::new();
+    app.phase = AppPhase::Scanning;
+    app.active_scan_cancel = Some(closing_cancel.clone());
+    app.schedule.close_after_save = true;
+    app.schedule.is_running_now = true;
+    app.selection = CleanupSelection::empty();
+    let entry2 = sample_entry("run-exec-2", RunOutcome::Success, 512, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Ok(
+        ScheduledRunResult::Executed {
+            entry: entry2,
+            dry_run: false,
+            reports: vec![],
+        },
+    ))));
+    assert!(closing_cancel.is_cancelled());
+    assert_eq!(app.phase, AppPhase::Idle);
+    assert!(app.active_scan_cancel.is_none());
+}
+
+#[test]
+fn navigation_load_captures_history_revision_after_run_now_and_clear_history() {
+    let mut app = make_test_app();
+    let entry = sample_entry("run-1", RunOutcome::Success, 4096, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Ok(
+        ScheduledRunResult::Executed {
+            entry: entry.clone(),
+            dry_run: false,
+            reports: vec![],
+        },
+    ))));
+    assert_eq!(app.schedule.history_revision, 1);
+
+    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
+    assert_eq!(app.schedule.load_started_history_rev, 1);
+
+    let cli_entry = sample_entry("cli-2", RunOutcome::Success, 8192, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(app.schedule.config.clone(), vec![cli_entry, entry]),
+    ))));
+    assert_eq!(app.schedule.history.len(), 2);
+    assert_eq!(app.schedule.history[0].id, "cli-2");
+
+    // Same after ClearHistory bumps history_revision.
+    let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
+    assert_eq!(app.schedule.history_revision, 2);
+    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
+    assert_eq!(app.schedule.load_started_history_rev, 2);
+
+    let after_clear_entry = sample_entry("cli-3", RunOutcome::Success, 1024, vec![]);
+    let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
+        sample_status(app.schedule.config.clone(), vec![after_clear_entry]),
+    ))));
+    assert_eq!(app.schedule.history.len(), 1);
+    assert_eq!(app.schedule.history[0].id, "cli-3");
+}
+
+#[test]
+fn idle_schedule_status_distinguishes_enabled_from_active_backend() {
+    use crate::gui::views::scheduled::{IdleScheduleStatus, idle_schedule_status, view};
+
+    let mut app = make_test_app();
+    app.schedule.config.enabled = false;
+    assert_eq!(
+        idle_schedule_status(&app.schedule),
+        IdleScheduleStatus::Paused
+    );
+
+    app.schedule.config.enabled = true;
+    app.schedule.backend = None;
+    assert_eq!(
+        idle_schedule_status(&app.schedule),
+        IdleScheduleStatus::Enabled
+    );
+
+    app.schedule.backend = Some(BackendStatus {
+        backend: SchedulerBackendKind::SystemdUser,
+        installed: true,
+        active: false,
+        detail: "enabled but timer is inactive".into(),
+    });
+    assert_eq!(
+        idle_schedule_status(&app.schedule),
+        IdleScheduleStatus::Inactive
+    );
+    let _ = view(&app);
+
+    app.schedule.backend = Some(BackendStatus {
+        backend: SchedulerBackendKind::SystemdUser,
+        installed: true,
+        active: true,
+        detail: "active".into(),
+    });
+    assert_eq!(
+        idle_schedule_status(&app.schedule),
+        IdleScheduleStatus::Active
+    );
+}

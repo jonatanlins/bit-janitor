@@ -157,6 +157,15 @@ pub fn inspect_status(
     build_status(runtime, runner, config, backend_kind)
 }
 
+fn ensure_non_root(uid: u32, action: &str) -> Result<()> {
+    if uid == 0 {
+        return Err(CleanerError::InvalidConfig(format!(
+            "cannot {action} a scheduled clean as root (UID 0); scheduled cleans must run as a regular non-root user"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates, reconciles, applies to the OS scheduler backend, and persists `config`.
 ///
 /// Acquires the config lock so concurrent schedule mutations serialize cleanly, and applies (or
@@ -167,6 +176,7 @@ pub fn save_and_apply(
     runner: &dyn CommandRunner,
     mut config: ScheduleConfig,
 ) -> Result<ScheduleStatus> {
+    ensure_non_root(runtime.uid, "configure")?;
     config.normalize();
     config.validate()?;
 
@@ -189,6 +199,7 @@ pub fn update_and_apply<F>(
 where
     F: FnOnce(&mut ScheduleConfig) -> Result<()>,
 {
+    ensure_non_root(runtime.uid, "configure")?;
     let _lock = acquire_config_lock(&runtime.paths.config_lock_file())?;
     let existing = load_config(&runtime.paths.config_file)?;
     let now = runtime.now();
@@ -328,6 +339,7 @@ pub fn run_scheduled_clean_cancellable(
     dry_run: bool,
     cancel: CancelToken,
 ) -> Result<ScheduledRunResult> {
+    ensure_non_root(runtime.uid, "execute")?;
     let _lock = if dry_run {
         None
     } else {
@@ -783,9 +795,13 @@ fn reconcile_schedule_timestamps(
         Some(prev) => (!prev.enabled && config.enabled) || cadence_changed(prev, config),
     };
     if reset_cadence {
+        config.cadence_generation = existing
+            .map(|prev| prev.cadence_generation.wrapping_add(1))
+            .unwrap_or(1);
         config.last_scheduled_run_at = None;
         config.anchor_date = initial_anchor_date(config, now);
     } else if let Some(prev) = existing {
+        config.cadence_generation = prev.cadence_generation;
         config.anchor_date = prev.anchor_date;
         config.last_scheduled_run_at = prev.last_scheduled_run_at;
     }
@@ -804,7 +820,11 @@ fn persist_post_run_timestamps(
     let Some(mut latest) = load_config(&runtime.paths.config_file)? else {
         return Ok(());
     };
-    if cadence_changed(snapshot, &latest) {
+    if cadence_changed(snapshot, &latest)
+        || snapshot.cadence_generation != latest.cadence_generation
+        || snapshot.anchor_date != latest.anchor_date
+        || snapshot.last_scheduled_run_at != latest.last_scheduled_run_at
+    {
         return Ok(());
     }
     let (run_anchor_time, run_anchor_date) =

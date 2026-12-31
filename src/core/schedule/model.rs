@@ -401,6 +401,8 @@ pub struct ScheduleConfig {
     pub excluded_modules: Vec<String>,
     #[serde(default)]
     pub opt_ins: Vec<OptInKind>,
+    #[serde(default)]
+    pub cadence_generation: u64,
     pub anchor_date: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scheduled_run_at: Option<DateTime<Utc>>,
@@ -428,6 +430,7 @@ impl ScheduleConfig {
             retention: RetentionPolicy::default(),
             excluded_modules: Vec::new(),
             opt_ins: Vec::new(),
+            cadence_generation: 0,
             anchor_date: now.date_naive(),
             last_scheduled_run_at: None,
             updated_at: now.with_timezone(&Utc),

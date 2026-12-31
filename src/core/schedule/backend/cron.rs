@@ -134,17 +134,43 @@ fn active_cron_tz_assignment(crontab: &str) -> Option<&str> {
     active
 }
 
+/// Returns the raw right-hand side of the last `SHELL` assignment in `crontab`.
+///
+/// Unlike `CRON_TZ`, Cronie does not treat an empty `SHELL=` assignment as unset, so even an empty
+/// right-hand side is returned verbatim for restoration after the managed entry.
+fn active_shell_assignment(crontab: &str) -> Option<&str> {
+    let mut active = None;
+    for line in crontab.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, after_eq)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let is_shell = matches!(lhs.trim_end(), "SHELL" | "'SHELL'" | "\"SHELL\"");
+        if !is_shell {
+            continue;
+        }
+        active = Some(after_eq.trim());
+    }
+    active
+}
+
 /// Inserts or idempotently replaces the managed cron block while preserving all other lines.
 ///
-/// When the preceding crontab leaves a non-empty Cronie `CRON_TZ` assignment active, resets
-/// `CRON_TZ=` for BitJanitor's entry and restores the previous value afterward so BitJanitor always
-/// schedules in the host's local timezone without altering later user jobs.
+/// Always pins `SHELL=/bin/sh` immediately before BitJanitor's POSIX entry line and restores any
+/// prior `SHELL` assignment afterward (even if empty, since Cronie does not treat `SHELL=` as
+/// unset). When the preceding crontab leaves a non-empty Cronie `CRON_TZ` assignment active,
+/// resets `CRON_TZ=` for BitJanitor's entry and restores the previous value afterward so
+/// BitJanitor always schedules in the host's local timezone without altering later user jobs.
 ///
 /// Fails loudly with [`CleanerError::ParseError`] if an existing `# BEGIN` marker is missing its
 /// closing `# END` marker.
 pub fn upsert_managed_cron_block(existing: &str, entry_line: &str) -> Result<String> {
     let (mut out, _) = remove_managed_cron_block(existing)?;
     let prev_tz = active_cron_tz_assignment(&out).map(str::to_owned);
+    let prev_shell = active_shell_assignment(&out).map(str::to_owned);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
@@ -153,8 +179,14 @@ pub fn upsert_managed_cron_block(existing: &str, entry_line: &str) -> Result<Str
     if prev_tz.is_some() {
         out.push_str("CRON_TZ=\n");
     }
+    out.push_str("SHELL=/bin/sh\n");
     out.push_str(entry_line);
     out.push('\n');
+    if let Some(prev_shell_rhs) = prev_shell {
+        out.push_str("SHELL=");
+        out.push_str(&prev_shell_rhs);
+        out.push('\n');
+    }
     if let Some(prev_tz_rhs) = prev_tz {
         out.push_str("CRON_TZ=");
         out.push_str(&prev_tz_rhs);

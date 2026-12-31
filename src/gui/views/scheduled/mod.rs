@@ -4,7 +4,9 @@ mod history;
 mod scope;
 
 use super::components::top_bar;
-use crate::gui::state::{App, AppPhase, Message, ScheduleMessage, ScheduleSaveStatus};
+use crate::gui::state::{
+    App, AppPhase, Message, ScheduleMessage, ScheduleSaveStatus, ScheduleUiState,
+};
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Fill};
@@ -119,6 +121,25 @@ fn action_button<'a>(
     btn.into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleScheduleStatus {
+    Paused,
+    Enabled,
+    Active,
+    Inactive,
+}
+
+pub(crate) fn idle_schedule_status(schedule: &ScheduleUiState) -> IdleScheduleStatus {
+    if !schedule.config.enabled {
+        return IdleScheduleStatus::Paused;
+    }
+    match schedule.backend.as_ref() {
+        Some(backend) if backend.active => IdleScheduleStatus::Active,
+        Some(_) => IdleScheduleStatus::Inactive,
+        None => IdleScheduleStatus::Enabled,
+    }
+}
+
 fn status_pill(app: &App) -> Element<'_, Message> {
     let schedule = &app.schedule;
     if schedule.is_running_now {
@@ -137,8 +158,18 @@ fn status_pill(app: &App) -> Element<'_, Message> {
             theme::with_alpha(theme::ERROR, 0.35),
             false,
         ),
-        ScheduleSaveStatus::Idle if schedule.config.enabled => emerald_pill("Active"),
-        ScheduleSaveStatus::Idle => muted_pill("Paused"),
+        ScheduleSaveStatus::Idle => match idle_schedule_status(schedule) {
+            IdleScheduleStatus::Active => emerald_pill("Active"),
+            IdleScheduleStatus::Inactive => tone_pill(
+                "Inactive",
+                theme::ON_TERTIARY_CONTAINER,
+                theme::TERTIARY_CONTAINER,
+                theme::with_alpha(theme::TERTIARY, 0.35),
+                false,
+            ),
+            IdleScheduleStatus::Enabled => cyan_pill("Enabled"),
+            IdleScheduleStatus::Paused => muted_pill("Paused"),
+        },
     }
 }
 

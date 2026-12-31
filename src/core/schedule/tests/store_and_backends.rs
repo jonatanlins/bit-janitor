@@ -23,6 +23,7 @@ fn sample_config(freq: ScheduleFrequency) -> ScheduleConfig {
         retention: Default::default(),
         excluded_modules: Vec::new(),
         opt_ins: Vec::new(),
+        cadence_generation: 0,
         anchor_date: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
         last_scheduled_run_at: None,
         updated_at: Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap(),
@@ -1196,11 +1197,12 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
     let end = cron::CRON_END_MARKER;
     let entry = "15 3 * * * '/usr/bin/bit-janitor' schedule run --scheduled";
 
-    // 1. Active unquoted CRON_TZ=UTC wraps entry with CRON_TZ= and restores CRON_TZ=UTC;
-    //    removal restores the exact original crontab.
+    // 1. Active unquoted CRON_TZ=UTC wraps entry with CRON_TZ= and SHELL=/bin/sh, restoring
+    //    CRON_TZ=UTC afterward; removal restores the exact original crontab.
     let utc_crontab = "CRON_TZ=UTC\n0 1 * * * /usr/local/bin/backup.sh\n";
     let utc_updated = cron::upsert_managed_cron_block(utc_crontab, entry).unwrap();
-    let expected_utc = format!("{utc_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ=UTC\n{end}\n");
+    let expected_utc =
+        format!("{utc_crontab}{begin}\nCRON_TZ=\nSHELL=/bin/sh\n{entry}\nCRON_TZ=UTC\n{end}\n");
     assert_eq!(utc_updated, expected_utc);
     let (restored, was_present) = cron::remove_managed_cron_block(&utc_updated).unwrap();
     assert!(was_present);
@@ -1223,7 +1225,7 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
     assert_eq!(
         quoted_updated,
         format!(
-            "{quoted_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ=\"America/Sao_Paulo\"\n{end}\n"
+            "{quoted_crontab}{begin}\nCRON_TZ=\nSHELL=/bin/sh\n{entry}\nCRON_TZ=\"America/Sao_Paulo\"\n{end}\n"
         )
     );
 
@@ -1231,7 +1233,9 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
     let quoted_lhs_updated = cron::upsert_managed_cron_block(quoted_lhs_crontab, entry).unwrap();
     assert_eq!(
         quoted_lhs_updated,
-        format!("{quoted_lhs_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ='Europe/Berlin'\n{end}\n")
+        format!(
+            "{quoted_lhs_crontab}{begin}\nCRON_TZ=\nSHELL=/bin/sh\n{entry}\nCRON_TZ='Europe/Berlin'\n{end}\n"
+        )
     );
 
     // Quoted whitespace is preserved by Cronie's `load_env` and treated as non-empty.
@@ -1240,7 +1244,9 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
         let ws_updated = cron::upsert_managed_cron_block(&ws_crontab, entry).unwrap();
         assert_eq!(
             ws_updated,
-            format!("{ws_crontab}{begin}\nCRON_TZ=\n{entry}\nCRON_TZ={ws_rhs}\n{end}\n"),
+            format!(
+                "{ws_crontab}{begin}\nCRON_TZ=\nSHELL=/bin/sh\n{entry}\nCRON_TZ={ws_rhs}\n{end}\n"
+            ),
             "quoted whitespace CRON_TZ={ws_rhs} should be treated as active"
         );
     }
@@ -1251,7 +1257,7 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
         let updated = cron::upsert_managed_cron_block(&cleared, entry).unwrap();
         assert_eq!(
             updated,
-            format!("{cleared}{begin}\n{entry}\n{end}\n"),
+            format!("{cleared}{begin}\nSHELL=/bin/sh\n{entry}\n{end}\n"),
             "clear assignment {clear_line:?} should suppress CRON_TZ isolation"
         );
     }
@@ -1259,7 +1265,10 @@ fn cron_upsert_isolates_active_cron_tz_for_local_timezone_and_is_idempotent() {
     // 5. Crontab without CRON_TZ (including comments, job prefixes, and other vars) emits none.
     let no_tz = "# CRON_TZ=UTC\nMY_CRON_TZ=UTC\n0 1 * * * CRON_TZ=UTC /usr/local/bin/job.sh\n";
     let no_tz_updated = cron::upsert_managed_cron_block(no_tz, entry).unwrap();
-    assert_eq!(no_tz_updated, format!("{no_tz}{begin}\n{entry}\n{end}\n"));
+    assert_eq!(
+        no_tz_updated,
+        format!("{no_tz}{begin}\nSHELL=/bin/sh\n{entry}\n{end}\n")
+    );
     let block_body = no_tz_updated
         .split_once(begin)
         .and_then(|(_, rest)| rest.split_once(end))
@@ -1811,4 +1820,298 @@ fn write_atomic_retries_on_already_exists_temp_collision() {
     assert_eq!(fs::read_to_string(&target).unwrap(), "{\"ok\":true}\n");
     assert_eq!(fs::read_to_string(&collider_1).unwrap(), "pre-existing-1");
     assert_eq!(fs::read_to_string(&collider_2).unwrap(), "pre-existing-2");
+}
+
+#[test]
+fn write_atomic_creates_and_syncs_nested_parent_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp
+        .path()
+        .join("nested")
+        .join("a")
+        .join("b")
+        .join("schedule.json");
+    store::write_atomic(&target, b"{\"nested\":true}\n").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "{\"nested\":true}\n");
+}
+
+#[test]
+fn cron_upsert_pins_posix_shell_and_restores_prior_shell_assignment() {
+    let begin = cron::CRON_BEGIN_MARKER;
+    let end = cron::CRON_END_MARKER;
+    let entry = "15 3 * * * '/usr/bin/bit-janitor' schedule run --scheduled";
+
+    // 1. Non-POSIX SHELL=/usr/bin/fish is pinned to /bin/sh and restored; idempotent and removable.
+    let fish_crontab = "SHELL=/usr/bin/fish\n0 1 * * * backup.fish\n";
+    let fish_updated = cron::upsert_managed_cron_block(fish_crontab, entry).unwrap();
+    let expected_fish =
+        format!("{fish_crontab}{begin}\nSHELL=/bin/sh\n{entry}\nSHELL=/usr/bin/fish\n{end}\n");
+    assert_eq!(fish_updated, expected_fish);
+    let reupserted = cron::upsert_managed_cron_block(&fish_updated, entry).unwrap();
+    assert_eq!(reupserted, expected_fish);
+    let (restored, was_present) = cron::remove_managed_cron_block(&fish_updated).unwrap();
+    assert!(was_present);
+    assert_eq!(restored, fish_crontab);
+
+    // 2. Quoted values and quoted variable names preserve raw RHS verbatim.
+    let quoted = "SHELL=\"/usr/bin/fish\"\n0 2 * * * job.fish\n";
+    assert_eq!(
+        cron::upsert_managed_cron_block(quoted, entry).unwrap(),
+        format!("{quoted}{begin}\nSHELL=/bin/sh\n{entry}\nSHELL=\"/usr/bin/fish\"\n{end}\n")
+    );
+    let quoted_lhs = "  \"SHELL\" = '/bin/tcsh'\n0 2 * * * job.csh\n";
+    assert_eq!(
+        cron::upsert_managed_cron_block(quoted_lhs, entry).unwrap(),
+        format!("{quoted_lhs}{begin}\nSHELL=/bin/sh\n{entry}\nSHELL='/bin/tcsh'\n{end}\n")
+    );
+
+    // 3. Empty SHELL= is NOT treated as unset by Cronie and is restored verbatim.
+    let empty_shell = "SHELL=/bin/bash\n0 1 * * * /bin/a\nSHELL=\n0 2 * * * /bin/b\n";
+    assert_eq!(
+        cron::upsert_managed_cron_block(empty_shell, entry).unwrap(),
+        format!("{empty_shell}{begin}\nSHELL=/bin/sh\n{entry}\nSHELL=\n{end}\n")
+    );
+
+    // 4. Crontab without SHELL writes SHELL=/bin/sh and NO restore line.
+    let no_shell = "# SHELL=/bin/fish\nMY_SHELL=/bin/fish\n0 1 * * * /bin/job\n";
+    assert_eq!(
+        cron::upsert_managed_cron_block(no_shell, entry).unwrap(),
+        format!("{no_shell}{begin}\nSHELL=/bin/sh\n{entry}\n{end}\n")
+    );
+
+    // 5. Combined CRON_TZ + SHELL isolates and restores both cleanly.
+    let both = "CRON_TZ=UTC\nSHELL=/usr/bin/fish\n0 1 * * * job.fish\n";
+    let both_updated = cron::upsert_managed_cron_block(both, entry).unwrap();
+    assert_eq!(
+        both_updated,
+        format!(
+            "{both}{begin}\nCRON_TZ=\nSHELL=/bin/sh\n{entry}\nSHELL=/usr/bin/fish\nCRON_TZ=UTC\n{end}\n"
+        )
+    );
+    let (both_restored, _) = cron::remove_managed_cron_block(&both_updated).unwrap();
+    assert_eq!(both_restored, both);
+}
+
+#[test]
+fn systemd_apply_and_disable_propagate_stop_and_clean_state_errors_and_restore_wants_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_paths = HostPaths::for_home(HostPlatform::Linux, tmp.path().to_path_buf());
+    let sched_paths = SchedulePaths::resolve(HostPlatform::Linux, &host_paths).unwrap();
+    let unit_dir = sched_paths.systemd_user_dir.as_ref().unwrap();
+    let service_path = unit_dir.join(systemd::SYSTEMD_SERVICE_NAME);
+    let timer_path = unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    let wants_symlink = unit_dir
+        .join("timers.target.wants")
+        .join(systemd::SYSTEMD_TIMER_NAME);
+    let cfg = sample_config(ScheduleFrequency::Daily);
+
+    // 1. Fresh unit: missing-unit errors from `clean --what=state` are tolerated.
+    let missing_clean_runner = MockCommandRunner::new()
+        .with_available("systemctl")
+        .on_command_status(
+            "systemctl",
+            &[
+                "--user",
+                "clean",
+                "--what=state",
+                systemd::SYSTEMD_TIMER_NAME,
+            ],
+            CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "Failed to clean unit: Unit not found.".to_string(),
+            },
+        );
+    systemd::apply(
+        &sched_paths,
+        &cfg,
+        Path::new("/usr/bin/bit-janitor"),
+        true,
+        &missing_clean_runner,
+    )
+    .unwrap();
+    let orig_service = fs::read_to_string(&service_path).unwrap();
+    let orig_timer = fs::read_to_string(&timer_path).unwrap();
+
+    // 2. Non-missing failure from `stop` during reset propagates and rolls back unit files.
+    let stop_fail_runner = MockCommandRunner::new()
+        .with_available("systemctl")
+        .on_command(
+            "systemctl",
+            &["--user", "is-active", systemd::SYSTEMD_TIMER_NAME],
+            Ok(CommandOutput::ok("active\n")),
+        )
+        .on_command_status(
+            "systemctl",
+            &["--user", "stop", systemd::SYSTEMD_TIMER_NAME],
+            CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "Access denied".to_string(),
+            },
+        );
+    let stop_err = systemd::apply(
+        &sched_paths,
+        &sample_config(ScheduleFrequency::Weekly),
+        Path::new("/usr/bin/bit-janitor"),
+        true,
+        &stop_fail_runner,
+    )
+    .expect_err("non-missing stop failure must propagate");
+    assert!(matches!(stop_err, CleanerError::CommandFailed { .. }));
+    assert_eq!(fs::read_to_string(&service_path).unwrap(), orig_service);
+    assert_eq!(fs::read_to_string(&timer_path).unwrap(), orig_timer);
+
+    // 3. Non-missing failure from `clean --what=state` during apply propagates and rolls back.
+    let clean_fail_runner = MockCommandRunner::new()
+        .with_available("systemctl")
+        .on_command_status(
+            "systemctl",
+            &[
+                "--user",
+                "clean",
+                "--what=state",
+                systemd::SYSTEMD_TIMER_NAME,
+            ],
+            CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "Permission denied".to_string(),
+            },
+        );
+    let clean_err = systemd::apply(
+        &sched_paths,
+        &sample_config(ScheduleFrequency::Weekly),
+        Path::new("/usr/bin/bit-janitor"),
+        true,
+        &clean_fail_runner,
+    )
+    .expect_err("non-missing clean --what=state failure must propagate");
+    assert!(matches!(clean_err, CleanerError::CommandFailed { .. }));
+    assert_eq!(fs::read_to_string(&service_path).unwrap(), orig_service);
+    assert_eq!(fs::read_to_string(&timer_path).unwrap(), orig_timer);
+
+    // 4. Non-missing failure from `clean --what=state` during disable propagates and rolls back.
+    let disable_clean_fail = MockCommandRunner::new()
+        .with_available("systemctl")
+        .on_command_status(
+            "systemctl",
+            &[
+                "--user",
+                "clean",
+                "--what=state",
+                systemd::SYSTEMD_TIMER_NAME,
+            ],
+            CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "Permission denied".to_string(),
+            },
+        );
+    let disable_err = systemd::disable(&sched_paths, &disable_clean_fail)
+        .expect_err("non-missing clean --what=state failure during disable must propagate");
+    assert!(matches!(disable_err, CleanerError::CommandFailed { .. }));
+    assert_eq!(fs::read_to_string(&service_path).unwrap(), orig_service);
+    assert_eq!(fs::read_to_string(&timer_path).unwrap(), orig_timer);
+
+    // 5. Rollback after `enable --now` creates the wants symlink removes it on first install.
+    struct SymlinkCreatingEnableFailRunner {
+        wants_link: PathBuf,
+        target: PathBuf,
+        recorded: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+    impl CommandRunner for SymlinkCreatingEnableFailRunner {
+        fn run(&self, program: &str, args: &[&str]) -> crate::core::error::Result<CommandOutput> {
+            let out = self.run_allow_nonzero(program, args)?;
+            if !out.success() {
+                return Err(CleanerError::CommandFailed {
+                    program: program.to_string(),
+                    args: args.iter().map(|s| (*s).to_string()).collect(),
+                    status: Some(out.status_code),
+                    stderr: out.combined().trim().to_string(),
+                });
+            }
+            Ok(out)
+        }
+        fn run_allow_nonzero(
+            &self,
+            program: &str,
+            args: &[&str],
+        ) -> crate::core::error::Result<CommandOutput> {
+            self.recorded.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            if program == "systemctl"
+                && args == ["--user", "enable", "--now", systemd::SYSTEMD_TIMER_NAME]
+            {
+                if let Some(parent) = self.wants_link.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                let _ = fs::remove_file(&self.wants_link);
+                std::os::unix::fs::symlink(&self.target, &self.wants_link).unwrap();
+                return Ok(CommandOutput {
+                    status_code: 1,
+                    stdout: String::new(),
+                    stderr: "failed to start timer".to_string(),
+                });
+            }
+            Ok(CommandOutput::ok(""))
+        }
+        fn run_privileged_tasks(
+            &self,
+            _tasks: &[crate::core::types::PrivilegedTask],
+        ) -> crate::core::error::Result<Vec<crate::core::privilege::PrivilegedTaskOutcome>>
+        {
+            panic!("unexpected privileged call")
+        }
+        fn command_exists(&self, program: &str) -> bool {
+            program == "systemctl"
+        }
+    }
+
+    let fresh_tmp = tempfile::tempdir().unwrap();
+    let fresh_host = HostPaths::for_home(HostPlatform::Linux, fresh_tmp.path().to_path_buf());
+    let fresh_paths = SchedulePaths::resolve(HostPlatform::Linux, &fresh_host).unwrap();
+    let fresh_unit_dir = fresh_paths.systemd_user_dir.as_ref().unwrap();
+    let fresh_timer = fresh_unit_dir.join(systemd::SYSTEMD_TIMER_NAME);
+    let fresh_wants = fresh_unit_dir
+        .join("timers.target.wants")
+        .join(systemd::SYSTEMD_TIMER_NAME);
+    let symlink_runner = SymlinkCreatingEnableFailRunner {
+        wants_link: fresh_wants.clone(),
+        target: fresh_timer.clone(),
+        recorded: std::sync::Mutex::new(Vec::new()),
+    };
+    let err = systemd::apply(
+        &fresh_paths,
+        &cfg,
+        Path::new("/usr/bin/bit-janitor"),
+        false,
+        &symlink_runner,
+    )
+    .expect_err("enable --now failure must return error");
+    assert!(matches!(err, CleanerError::CommandFailed { .. }));
+    assert!(fresh_wants.symlink_metadata().is_err());
+    assert!(!fresh_timer.exists());
+
+    // 6. Rollback restores a pre-existing wants symlink target if enable --now overwrites it.
+    let prior_target = fresh_unit_dir.join("custom-target.timer");
+    fs::create_dir_all(fresh_wants.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&prior_target, &fresh_wants).unwrap();
+    let restore_runner = SymlinkCreatingEnableFailRunner {
+        wants_link: fresh_wants.clone(),
+        target: fresh_timer,
+        recorded: std::sync::Mutex::new(Vec::new()),
+    };
+    let _ = systemd::apply(
+        &fresh_paths,
+        &cfg,
+        Path::new("/usr/bin/bit-janitor"),
+        false,
+        &restore_runner,
+    )
+    .unwrap_err();
+    assert_eq!(fs::read_link(&fresh_wants).unwrap(), prior_target);
+    let _ = wants_symlink;
 }

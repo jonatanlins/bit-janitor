@@ -8,8 +8,15 @@ Run `bit-janitor` with no arguments to open the GUI. Pass a subcommand to use th
 bit-janitor modules [--all] [--json]
 bit-janitor scan [options]
 bit-janitor clean [options]
-- **`analyze`** — Inspects directory space usage in **strictly read-only** mode, reporting ranked entries and observational Space Insights without modifying disk state or advising file deletion.
+bit-janitor analyze [PATH] [options]
 bit-janitor schedule <subcommand> [options]
+```
+
+- **`modules`** — Lists cleaner modules detected for this host (`--all` shows all built-in modules).
+- **`scan`** — Scans reclaimable space without modifying disk state (`--all-modules` includes non-detected modules).
+- **`clean`** — Cleans selected modules and prompts for confirmation unless `--yes` or `--dry-run` is passed (non-interactive `clean --json` requires `--yes` or `--dry-run`).
+- **`analyze`** — Inspects directory space usage in **strictly read-only** mode, reporting ranked entries and observational Space Insights without modifying disk state or advising file deletion.
+- **`schedule`** — Manages unattended scheduled cleans. See [Scheduled Clean](#scheduled-clean-schedule).
 
 ## Common Options
 
@@ -76,7 +83,7 @@ Explicit `--elevator` values never fall back automatically.
 
 Manage recurring unattended background cleanups backed by native user-level OS schedulers: **`systemd --user` timers** (with user **`crontab`** fallback on non-systemd Linux) and **macOS `launchd` LaunchAgents** (`~/Library/LaunchAgents`).
 
-Unattended runs enforce a strict **non-root safety invariant**: no root-required item is ever selected or executed, interactive privilege prompts never fire in the background, and overlapping runs are prevented by an exclusive non-blocking advisory lock (`schedule.lock`).
+Unattended runs enforce a strict **non-root safety invariant**: `schedule set` and `schedule run` refuse execution as root (UID `0`), no root-required item is ever selected or executed, interactive privilege prompts never fire in the background, and overlapping runs are prevented by an exclusive non-blocking advisory lock (`schedule.lock`).
 
 ```sh
 bit-janitor schedule status [--json]

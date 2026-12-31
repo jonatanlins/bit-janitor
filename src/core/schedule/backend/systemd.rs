@@ -1,6 +1,6 @@
 use super::{
-    BackendRollback, read_optional_file, restore_or_remove, restore_symlink, run_rollback_cmd,
-    validate_scheduler_path,
+    BackendRollback, read_optional_file, restore_or_remove, restore_or_remove_symlink,
+    restore_symlink, run_rollback_cmd, validate_scheduler_path,
 };
 use crate::core::command::CommandRunner;
 use crate::core::error::{CleanerError, Result};
@@ -166,14 +166,14 @@ pub(crate) fn apply_with_rollback(
 
     let activate = (|| -> Result<()> {
         if reset_timer_state && had_previous_timer {
-            let _ = runner.run_allow_nonzero("systemctl", &["--user", "stop", SYSTEMD_TIMER_NAME]);
+            run_systemctl_tolerating_missing(runner, &["--user", "stop", SYSTEMD_TIMER_NAME])?;
         }
         runner.run("systemctl", &["--user", "daemon-reload"])?;
         if reset_timer_state {
-            let _ = runner.run_allow_nonzero(
-                "systemctl",
+            run_systemctl_tolerating_missing(
+                runner,
                 &["--user", "clean", "--what=state", SYSTEMD_TIMER_NAME],
-            );
+            )?;
         }
         runner.run(
             "systemctl",
@@ -188,6 +188,11 @@ pub(crate) fn apply_with_rollback(
             rollback_errors.push(rb_err);
         }
         if let Err(rb_err) = restore_or_remove(&timer_path, prev_timer.as_deref()) {
+            rollback_errors.push(rb_err);
+        }
+        if let Err(rb_err) =
+            restore_or_remove_symlink(&wants_symlink_path, prev_wants_target.as_deref())
+        {
             rollback_errors.push(rb_err);
         }
         if let Err(rb_err) =
@@ -241,29 +246,23 @@ pub(crate) fn disable_with_rollback(
         false
     };
 
-    let out = runner.run_allow_nonzero(
-        "systemctl",
+    let disabled_ok = run_systemctl_tolerating_missing(
+        runner,
         &["--user", "disable", "--now", SYSTEMD_TIMER_NAME],
     )?;
-    if !out.success() && !is_missing_unit_message(&out.combined()) {
-        return Err(CleanerError::CommandFailed {
-            program: "systemctl".to_string(),
-            args: vec![
-                "--user".to_string(),
-                "disable".to_string(),
-                "--now".to_string(),
-                SYSTEMD_TIMER_NAME.to_string(),
-            ],
-            status: Some(out.status_code),
-            stderr: out.combined().trim().to_string(),
-        });
-    }
+    // When unit files were already deleted, `disable --now` can report a missing unit file even if
+    // the timer remains loaded in the user manager; explicitly stop it in that case.
+    let stopped_loaded_unit = if !disabled_ok {
+        run_systemctl_tolerating_missing(runner, &["--user", "stop", SYSTEMD_TIMER_NAME])?
+    } else {
+        false
+    };
 
     let rollback = if had_files {
         BackendRollback::Systemd {
             service_path: service_path.clone(),
             timer_path: timer_path.clone(),
-            wants_symlink_path,
+            wants_symlink_path: wants_symlink_path.clone(),
             prev_service,
             prev_timer,
             prev_wants_target,
@@ -276,14 +275,15 @@ pub(crate) fn disable_with_rollback(
 
     let post_disable = (|| -> Result<()> {
         // Clear Persistent=true stamp file before uninstalling the timer unit (per systemd.timer(5)).
-        let _ = runner.run_allow_nonzero(
-            "systemctl",
+        run_systemctl_tolerating_missing(
+            runner,
             &["--user", "clean", "--what=state", SYSTEMD_TIMER_NAME],
-        );
+        )?;
 
+        remove_if_present(&wants_symlink_path)?;
         remove_if_present(&timer_path)?;
         remove_if_present(&service_path)?;
-        if had_files || out.success() {
+        if had_files || disabled_ok || stopped_loaded_unit {
             runner.run("systemctl", &["--user", "daemon-reload"])?;
         }
         Ok(())
@@ -441,6 +441,23 @@ fn unit_and_wants_paths(paths: &SchedulePaths) -> Result<(PathBuf, PathBuf, Path
         dir.join(SYSTEMD_TIMER_NAME),
         dir.join("timers.target.wants").join(SYSTEMD_TIMER_NAME),
     ))
+}
+
+fn run_systemctl_tolerating_missing(runner: &dyn CommandRunner, args: &[&str]) -> Result<bool> {
+    let out = runner.run_allow_nonzero("systemctl", args)?;
+    if out.success() {
+        return Ok(true);
+    }
+    let combined = out.combined();
+    if is_missing_unit_message(&combined) {
+        return Ok(false);
+    }
+    Err(CleanerError::CommandFailed {
+        program: "systemctl".to_string(),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+        status: Some(out.status_code),
+        stderr: combined.trim().to_string(),
+    })
 }
 
 pub(super) fn is_missing_unit_message(combined: &str) -> bool {

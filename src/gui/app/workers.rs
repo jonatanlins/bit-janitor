@@ -169,6 +169,9 @@ fn execute_clear_schedule_history(capabilities: HostCapabilities) -> Result<(), 
 impl App {
     pub(super) fn spawn_scan_task(&mut self, cancel: CancelToken) -> Task<Message> {
         self.scan_id = self.scan_id.wrapping_add(1);
+        if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
+            return Task::none();
+        }
         let scan_id = self.scan_id;
         let job = ScanJob {
             engine: Arc::clone(&self.engine),

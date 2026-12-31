@@ -3,6 +3,7 @@ use crate::core::schedule::{
     RunOutcome, ScheduleConfig, ScheduleHistoryEntry, ScheduleStatus, ScheduledRunResult,
     compute_next_run, local_datetime_on,
 };
+use crate::core::selection::CleanupSelection;
 use crate::core::sys::primary_disk_usage;
 use crate::gui::schedule_state::ScheduleEdit;
 use crate::gui::state::{
@@ -79,17 +80,24 @@ impl App {
         self.spawn_save_schedule_task(edits, self.schedule.save_revision)
     }
 
+    pub(super) fn begin_schedule_load(&mut self) -> Task<Message> {
+        self.schedule.is_loading = true;
+        if !self.schedule.has_pending_save_error() {
+            self.schedule.last_error = None;
+        }
+        self.schedule.load_started_history_rev = self.schedule.history_revision;
+        self.spawn_load_schedule_task()
+    }
+
     fn handle_schedule_refresh(&mut self) -> Task<Message> {
         if self.schedule.is_loading
             || self.schedule.save_in_flight
+            || self.schedule.pending_save
             || self.schedule.is_clearing_history
         {
             return Task::none();
         }
-        self.schedule.is_loading = true;
-        self.schedule.last_error = None;
-        self.schedule.load_started_history_rev = self.schedule.history_revision;
-        self.spawn_load_schedule_task()
+        self.begin_schedule_load()
     }
 
     fn handle_schedule_loaded(&mut self, result: Result<ScheduleStatus, String>) -> Task<Message> {
@@ -113,11 +121,12 @@ impl App {
             Ok(status) => {
                 let apply_history = !self.schedule.is_clearing_history
                     && self.schedule.load_started_history_rev == self.schedule.history_revision;
-                self.schedule
-                    .apply_status_with_history(status, apply_history);
+                self.schedule.apply_loaded_status(status, apply_history);
             }
             Err(err) => {
-                self.schedule.last_error = Some(format!("Failed to load schedule: {err}"));
+                if !self.schedule.has_pending_save_error() {
+                    self.schedule.last_error = Some(format!("Failed to load schedule: {err}"));
+                }
                 self.push_log(
                     LogCategory::Error,
                     false,
@@ -256,8 +265,11 @@ impl App {
         self.disk_usage = primary_disk_usage().ok().or(self.disk_usage);
 
         match result {
-            Ok(ScheduledRunResult::Executed { entry, .. }) => {
+            Ok(ScheduledRunResult::Executed { entry, dry_run, .. }) => {
                 self.record_scheduled_run_entry(entry);
+                if !dry_run {
+                    return self.invalidate_or_refresh_smart_scan_after_scheduled_clean();
+                }
             }
             Ok(
                 ScheduledRunResult::SkippedNotEnabled | ScheduledRunResult::SkippedNotDue { .. },
@@ -276,6 +288,25 @@ impl App {
                     format!("[schedule] Run failed: {err}"),
                 );
             }
+        }
+        Task::none()
+    }
+
+    fn invalidate_or_refresh_smart_scan_after_scheduled_clean(&mut self) -> Task<Message> {
+        self.selection = CleanupSelection::empty();
+        self.show_confirm_modal = false;
+        let cancelled_active = self.active_scan_cancel.is_some();
+        self.cancel_active_scan();
+        if !cancelled_active {
+            self.scan_id = self.scan_id.wrapping_add(1);
+        }
+        if self.phase == AppPhase::Scanning {
+            self.phase = AppPhase::Idle;
+            self.last_frame = None;
+        }
+        if !self.schedule.close_after_save && self.phase != AppPhase::Cleaning {
+            return self
+                .begin_scan("[scan] Refreshing scan after scheduled cleanup...".to_string());
         }
         Task::none()
     }

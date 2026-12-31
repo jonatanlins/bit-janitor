@@ -39,6 +39,7 @@ fn base_config(
         retention: Default::default(),
         excluded_modules: Vec::new(),
         opt_ins: Vec::new(),
+        cadence_generation: 0,
         anchor_date: NaiveDate::from_ymd_opt(anchor.0, anchor.1, anchor.2).unwrap(),
         last_scheduled_run_at: None,
         updated_at: dt(

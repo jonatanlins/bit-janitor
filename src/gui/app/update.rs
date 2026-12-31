@@ -84,10 +84,11 @@ impl App {
         if entering_scheduled
             && !self.schedule.is_loading
             && !self.schedule.save_in_flight
+            && !self.schedule.pending_save
             && !self.schedule.is_running_now
+            && !self.schedule.is_clearing_history
         {
-            self.schedule.is_loading = true;
-            return self.spawn_load_schedule_task();
+            return self.begin_schedule_load();
         }
         Task::none()
     }
@@ -118,7 +119,7 @@ impl App {
         Task::none()
     }
 
-    fn begin_scan(&mut self, log_message: String) -> Task<Message> {
+    pub(super) fn begin_scan(&mut self, log_message: String) -> Task<Message> {
         self.cancel_active_scan();
         self.phase = AppPhase::Scanning;
         self.last_frame = None;

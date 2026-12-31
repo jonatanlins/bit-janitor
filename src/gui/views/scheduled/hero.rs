@@ -47,11 +47,14 @@ fn hero_card(app: &App) -> Element<'_, Message> {
 }
 
 fn master_switch_row(app: &App) -> Element<'_, Message> {
-    let enabled = app.schedule.config.enabled;
-    let (dot_color, heading) = if enabled {
-        (theme::SECONDARY, "Automatic Cleanup is Active")
-    } else {
-        (theme::OUTLINE, "Automatic Cleanup is Paused")
+    let (dot_color, heading) = match super::idle_schedule_status(&app.schedule) {
+        super::IdleScheduleStatus::Active => (theme::SECONDARY, "Automatic Cleanup is Active"),
+        super::IdleScheduleStatus::Inactive => (
+            theme::TERTIARY,
+            "Automatic Cleanup is Enabled (Scheduler Inactive)",
+        ),
+        super::IdleScheduleStatus::Enabled => (theme::PRIMARY, "Automatic Cleanup is Enabled"),
+        super::IdleScheduleStatus::Paused => (theme::OUTLINE, "Automatic Cleanup is Paused"),
     };
 
     let title_col = column![
@@ -85,7 +88,7 @@ fn master_toggle_control(app: &App) -> Element<'_, Message> {
     let enabled = app.schedule.config.enabled;
     let can_toggle = !app.schedule.is_loading && !app.schedule.is_running_now;
     let (label, color) = if enabled {
-        ("Active", theme::SECONDARY)
+        ("Enabled", theme::SECONDARY)
     } else {
         ("Paused", theme::ON_SURFACE_VARIANT)
     };

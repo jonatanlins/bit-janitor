@@ -112,6 +112,40 @@ impl SchedulePaths {
     }
 }
 
+fn sync_dir(dir: &Path) -> Result<()> {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dir_file = File::open(target).map_err(|e| CleanerError::io(target, e))?;
+    dir_file.sync_all().map_err(|e| CleanerError::io(target, e))
+}
+
+fn create_dir_all_durable(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut cursor = Some(dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() || path.exists() {
+            break;
+        }
+        missing.push(path.to_path_buf());
+        cursor = path.parent();
+    }
+    fs::create_dir_all(dir).map_err(|e| CleanerError::io(dir, e))?;
+    if !missing.is_empty() {
+        for created in &missing {
+            sync_dir(created)?;
+        }
+        if let Some(existing_parent) = missing.last().and_then(|p| p.parent())
+            && !existing_parent.as_os_str().is_empty()
+        {
+            sync_dir(existing_parent)?;
+        }
+    }
+    Ok(())
+}
+
 /// Atomically writes `contents` to `path` via a unique sibling temp file + `rename`.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     write_atomic_with_seq(path, contents, &TEMP_FILE_SEQ)
@@ -128,7 +162,7 @@ pub(crate) fn write_atomic_with_seq(
             path.display()
         ))
     })?;
-    fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
+    create_dir_all_durable(parent)?;
 
     let (tmp_path, mut file) =
         create_unique_temp_file(parent, ".bit-janitor-atomic", None, seq_counter)?;
@@ -148,6 +182,7 @@ pub(crate) fn write_atomic_with_seq(
         let _ = fs::remove_file(&tmp_path);
         return Err(CleanerError::io(path, err));
     }
+    sync_dir(parent)?;
     Ok(())
 }
 
