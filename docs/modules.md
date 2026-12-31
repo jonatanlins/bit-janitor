@@ -43,3 +43,10 @@ Always active on every supported OS.
 | `dev_caches` | Nix (`$XDG_CACHE_HOME/nix`), Linux thumbnails, `uv`, `npm`, `pnpm`, Yarn, Cargo, Go, and `pip` caches | Preserves `$CARGO_HOME/bin`. |
 | `system_temp` | Systemd journal vacuum (Linux, `--vacuum-size=200M`) and stale user items in `/tmp`, `/var/tmp`, and macOS `$TMPDIR` | Protects active Apple/session entries. |
 | `trash` | Freedesktop Trash (Linux) or `~/.Trash` (macOS) | Shows an actionable Full Disk Access notice on macOS `EPERM`. |
+
+## Reported Sizes
+
+Cache and Trash sizes estimate the disk space a clean would free:
+
+- Sparse files count only their allocated blocks.
+- A hardlinked file counts once, and only when the clean would remove all of its links. For example, `pnpm` store files still linked from a project's `node_modules` count as `0 B`, and a cache with nothing to free is not listed.

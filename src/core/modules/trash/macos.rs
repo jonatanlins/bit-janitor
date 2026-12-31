@@ -2,7 +2,7 @@ use super::TrashModule;
 use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::Result;
-use crate::core::safety::safe_remove_dir_contents_filtered;
+use crate::core::safety::{ReclaimableSize, safe_remove_dir_contents_filtered};
 use crate::core::types::ScanReport;
 use std::fs::{self, ReadDir};
 use std::io::ErrorKind;
@@ -48,12 +48,17 @@ pub(super) fn scan_macos_trash(
         }
     };
 
-    let (count, total_bytes) = TrashModule::measure_dir_entries(entries, cancel, |name| {
+    let mut size = ReclaimableSize::default();
+    let count = TrashModule::measure_dir_entries(entries, cancel, &mut size, |name| {
         MACOS_TRASH_IGNORED_NAMES.contains(&name.to_string_lossy().as_ref())
     })?;
     let mut items = Vec::new();
     if count > 0 {
-        items.push(TrashModule::build_trash_item(count, trash_dir, total_bytes));
+        items.push(TrashModule::build_trash_item(
+            count,
+            trash_dir,
+            size.bytes(),
+        ));
     }
 
     Ok(ScanReport::for_module_on(

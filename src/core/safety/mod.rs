@@ -9,7 +9,7 @@ mod tests;
 pub use inspect::{
     DirInspectOutcome, InspectedDir, ReclaimableSize, inspect_user_clean_dir,
     inspect_user_clean_dir_cancellable, inspect_user_clean_dir_opt, measure_cache_dir,
-    measure_cache_dir_cancellable, measure_path_bytes, measure_path_bytes_cancellable,
+    measure_cache_dir_cancellable, measure_path_bytes, measure_paths_cancellable,
     resolve_safe_user_clean_dirs,
 };
 pub use remove::{

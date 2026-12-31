@@ -70,10 +70,10 @@ impl TrashModule {
     pub(super) fn measure_dir_entries(
         entries: ReadDir,
         cancel: &CancelToken,
+        size: &mut ReclaimableSize,
         skip: impl Fn(&std::ffi::OsStr) -> bool,
-    ) -> Result<(usize, u64)> {
+    ) -> Result<usize> {
         let mut count = 0usize;
-        let mut size = ReclaimableSize::default();
         for entry_res in entries {
             cancel.check()?;
             let Ok(entry) = entry_res else {
@@ -85,7 +85,7 @@ impl TrashModule {
             count += 1;
             size.add_path(&entry.path(), Some(cancel))?;
         }
-        Ok((count, size.bytes()))
+        Ok(count)
     }
 
     pub(super) fn check_trash_dir(dir: &Path, warnings: &mut Vec<String>) -> Option<ReadDir> {

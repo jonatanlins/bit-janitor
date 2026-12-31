@@ -296,20 +296,20 @@ fn resolves_inspects_and_clears_filtered_user_dirs_safely() {
 }
 
 #[test]
-fn measure_path_bytes_cancellable_aborts_when_cancelled() {
+fn cancellable_measurements_abort_when_cancelled() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("blob.bin");
     fs::write(&file, vec![0u8; 64]).unwrap();
 
     let token = CancelToken::new();
     assert_eq!(
-        measure_path_bytes_cancellable(dir.path(), &token).expect("measure"),
+        measure_paths_cancellable(&[dir.path().to_path_buf()], &token).expect("measure"),
         64
     );
 
     token.cancel();
     assert!(matches!(
-        measure_path_bytes_cancellable(dir.path(), &token),
+        measure_paths_cancellable(&[dir.path().to_path_buf()], &token),
         Err(CleanerError::Cancelled)
     ));
     assert!(matches!(
@@ -499,6 +499,17 @@ fn measured_size_ignores_sparse_holes_and_links_that_outlive_the_tree() {
         DirInspectOutcome::Safe(info) => assert_eq!(info.bytes, 1000),
         other => panic!("expected Safe outcome, got {other:?}"),
     }
+
+    // Links split across the paths of one item are all removed together.
+    let second = dir.path().join("second");
+    fs::create_dir_all(&second).unwrap();
+    fs::rename(cache.join("b.bin"), second.join("b.bin")).unwrap();
+    assert_eq!(measure_path_bytes(&cache), 0);
+    assert_eq!(
+        measure_paths_cancellable(&[cache.clone(), second.clone()], &CancelToken::new()).unwrap(),
+        1000
+    );
+    fs::rename(second.join("b.bin"), cache.join("b.bin")).unwrap();
 
     // A third link elsewhere keeps the data alive, so deleting the tree frees nothing.
     fs::hard_link(cache.join("a.bin"), project.join("a.bin")).unwrap();

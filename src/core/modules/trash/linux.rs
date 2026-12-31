@@ -3,7 +3,7 @@ use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::{CleanerError, Result};
 use crate::core::safety::{
-    assert_safe_user_clean_dir, safe_remove_dir_contents, safe_remove_file_under,
+    ReclaimableSize, assert_safe_user_clean_dir, safe_remove_dir_contents, safe_remove_file_under,
 };
 use crate::core::types::ScanReport;
 use std::fs;
@@ -31,17 +31,18 @@ pub(super) fn scan_linux_trash(
         ));
     }
 
-    let (files_count, files_bytes) =
-        inspect_subdir(&trash_dir.join("files"), cancel, &mut warnings)?;
-    let (info_count, info_bytes) = inspect_subdir(&trash_dir.join("info"), cancel, &mut warnings)?;
-    let (expunged_count, expunged_bytes) =
-        inspect_subdir(&trash_dir.join("expunged"), cancel, &mut warnings)?;
+    let mut size = ReclaimableSize::default();
+    let files_count = inspect_subdir(&trash_dir.join("files"), cancel, &mut size, &mut warnings)?;
+    let info_count = inspect_subdir(&trash_dir.join("info"), cancel, &mut size, &mut warnings)?;
+    let expunged_count = inspect_subdir(
+        &trash_dir.join("expunged"),
+        cancel,
+        &mut size,
+        &mut warnings,
+    )?;
     let dirsizes_bytes = inspect_directorysizes(&trash_dir.join("directorysizes"), &mut warnings);
 
-    let total_bytes = files_bytes
-        .saturating_add(info_bytes)
-        .saturating_add(expunged_bytes)
-        .saturating_add(dirsizes_bytes);
+    let total_bytes = size.bytes().saturating_add(dirsizes_bytes);
     let has_content = files_count > 0 || info_count > 0 || expunged_count > 0 || dirsizes_bytes > 0;
 
     if has_content {
@@ -83,13 +84,14 @@ fn is_valid_linux_trash_root(trash_dir: &Path, warnings: &mut Vec<String>) -> bo
 fn inspect_subdir(
     sub: &Path,
     cancel: &CancelToken,
+    size: &mut ReclaimableSize,
     warnings: &mut Vec<String>,
-) -> Result<(usize, u64)> {
+) -> Result<usize> {
     cancel.check()?;
     let Some(entries) = TrashModule::check_trash_dir(sub, warnings) else {
-        return Ok((0, 0));
+        return Ok(0);
     };
-    TrashModule::measure_dir_entries(entries, cancel, |_| false)
+    TrashModule::measure_dir_entries(entries, cancel, size, |_| false)
 }
 
 fn inspect_directorysizes(path: &Path, warnings: &mut Vec<String>) -> u64 {

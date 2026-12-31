@@ -94,9 +94,17 @@ pub fn measure_path_bytes(path: &Path) -> u64 {
     }
 }
 
-/// Cancellable variant of [`measure_path_bytes`], aborting promptly when `cancel` fires.
-pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Result<u64> {
-    measure_path_bytes_inner(path, Some(cancel))
+/// Measures all paths belonging to one cleanup item like [`measure_path_bytes`], counting files
+/// hardlinked across them and aborting promptly when `cancel` fires.
+pub fn measure_paths_cancellable<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    cancel: &CancelToken,
+) -> Result<u64> {
+    let mut size = ReclaimableSize::default();
+    for path in paths {
+        size.add_path(path, Some(cancel))?;
+    }
+    Ok(size.bytes())
 }
 
 /// Summary of a validated user-scoped directory inspection.
