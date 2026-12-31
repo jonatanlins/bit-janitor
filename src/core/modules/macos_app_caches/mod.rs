@@ -6,7 +6,9 @@ use crate::core::command::HostPlatform;
 use crate::core::error::Result;
 use crate::core::format::join_display_paths;
 use crate::core::platform::HostCapabilities;
-use crate::core::safety::{measure_paths_cancellable, safe_remove_user_dir_contents};
+use crate::core::safety::{
+    RemovalOutcome, measure_paths_cancellable, safe_remove_user_dir_contents,
+};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -45,34 +47,12 @@ impl MacOsAppCachesModule {
             return Ok(());
         }
 
-        let mut freed = 0u64;
-        let mut failed_msgs = Vec::new();
+        let mut outcome = RemovalOutcome::default();
         for dir in dirs {
             ctx.scan.cancel.check()?;
-            match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
-                Ok(n) => freed = freed.saturating_add(n),
-                Err(err) => failed_msgs.push(format!("{}: {err}", dir.display())),
-            }
+            outcome.absorb(safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir));
         }
-        if !failed_msgs.is_empty() {
-            session.record_failed_with_bytes(
-                item.id.clone(),
-                item.title.clone(),
-                freed,
-                false,
-                Some(note),
-                failed_msgs.join("; "),
-            );
-        } else {
-            session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
-                freed,
-                false,
-                Some(note),
-                format!("Cleared: {dir_list}"),
-            );
-        }
+        session.record_removal(item, note, Ok(outcome), format!("Cleared: {dir_list}"));
         Ok(())
     }
 }

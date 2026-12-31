@@ -5,7 +5,9 @@ mod tests;
 use crate::core::command::{CommandSpec, HostPlatform};
 use crate::core::error::Result;
 use crate::core::format::join_display_paths;
-use crate::core::safety::{measure_paths_cancellable, safe_remove_user_dir_contents};
+use crate::core::safety::{
+    RemovalOutcome, measure_paths_cancellable, safe_remove_user_dir_contents,
+};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -127,34 +129,11 @@ impl DevCachesModule {
             return;
         }
 
-        let mut dir_freed = 0u64;
-        let mut dir_errors = Vec::new();
+        let mut outcome = RemovalOutcome::default();
         for d in target.dirs {
-            match safe_remove_user_dir_contents(d, &ctx.scan.paths.home_dir) {
-                Ok(n) => dir_freed = dir_freed.saturating_add(n),
-                Err(err) => dir_errors.push(err.to_string()),
-            }
+            outcome.absorb(safe_remove_user_dir_contents(d, &ctx.scan.paths.home_dir));
         }
-
-        if !dir_errors.is_empty() {
-            session.record_failed_with_bytes(
-                item.id.clone(),
-                item.title.clone(),
-                dir_freed,
-                false,
-                Some(cmd_note),
-                dir_errors.join("; "),
-            );
-        } else {
-            session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
-                dir_freed,
-                false,
-                Some(cmd_note),
-                format!("Cleared: {dir_list}"),
-            );
-        }
+        session.record_removal(item, cmd_note, Ok(outcome), format!("Cleared: {dir_list}"));
     }
 }
 

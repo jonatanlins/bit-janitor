@@ -178,29 +178,18 @@ impl CleanerModule for TrashModule {
                 continue;
             }
 
-            let empty_res = match ctx.scan.platform {
+            let removal = match ctx.scan.platform {
                 HostPlatform::Linux => linux::empty_trash_dir(&trash_dir, &ctx.scan.paths.home_dir),
                 HostPlatform::MacOs => {
                     macos::empty_macos_trash_dir(&trash_dir, &ctx.scan.paths.home_dir)
                 }
             };
-            match empty_res {
-                Ok(freed) => session.record_cleaned(
-                    item.id.clone(),
-                    item.title.clone(),
-                    freed,
-                    false,
-                    Some(cmd_note),
-                    format!("Emptied Trash: {}", trash_dir.display()),
-                ),
-                Err(err) => session.record_failed(
-                    item.id.clone(),
-                    item.title.clone(),
-                    false,
-                    Some(cmd_note),
-                    err.to_string(),
-                ),
-            }
+            session.record_removal(
+                item,
+                cmd_note,
+                removal,
+                format!("Emptied Trash: {}", trash_dir.display()),
+            );
         }
 
         Ok(session.finish())

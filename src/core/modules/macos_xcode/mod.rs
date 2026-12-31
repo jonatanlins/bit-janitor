@@ -123,23 +123,8 @@ impl XcodeModule {
             return;
         }
 
-        match safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir) {
-            Ok(freed) => session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
-                freed,
-                false,
-                Some(note),
-                format!("Cleared: {}", dir.display()),
-            ),
-            Err(err) => session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
-                false,
-                Some(note),
-                err.to_string(),
-            ),
-        }
+        let removal = safe_remove_user_dir_contents(dir, &ctx.scan.paths.home_dir);
+        session.record_removal(item, note, removal, format!("Cleared: {}", dir.display()));
     }
 }
 

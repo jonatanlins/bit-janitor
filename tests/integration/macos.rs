@@ -1,4 +1,4 @@
-use crate::common::{set_file_age_days, write_sized_file};
+use crate::common::{days_from_now, set_modified, write_sized_file};
 use bit_janitor::core::Engine;
 use bit_janitor::core::command::{CommandOutput, MockCommandRunner};
 use bit_janitor::core::platform::HostCapabilities;
@@ -86,10 +86,10 @@ fn macos_nix_darwin_end_to_end_scan_dry_run_and_clean() {
     // macOS $TMPDIR items (stale, fresh, protected Apple runtime entries)
     let stale_tmp = tmpdir.join("stale-build.log");
     write_sized_file(&stale_tmp, 1024);
-    set_file_age_days(&stale_tmp, 14);
 
     let fresh_tmp = tmpdir.join("fresh.log");
     write_sized_file(&fresh_tmp, 256);
+    set_modified(&fresh_tmp, days_from_now(14));
     let apple_launchd = tmpdir.join("com.apple.launchd.abc");
     let apple_temp_items = tmpdir.join("TemporaryItems");
     fs::create_dir_all(&apple_launchd).unwrap();
@@ -172,6 +172,7 @@ fn macos_nix_darwin_end_to_end_scan_dry_run_and_clean() {
     scan_ctx.paths.hm_profiles_dir = hm_profiles;
     scan_ctx.paths.nix_store_dir = nix_store;
     scan_ctx.paths.tmp_dirs = vec![tmpdir];
+    scan_ctx.now = days_from_now(14);
     scan_ctx.policy.retention = RetentionPolicy {
         keep_generations: Some(2),
         older_than_days: None,

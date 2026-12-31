@@ -287,9 +287,10 @@ fn resolves_inspects_and_clears_filtered_user_dirs_safely() {
         Err(CleanerError::UnsafePath { .. })
     ));
 
-    let freed =
+    let outcome =
         safe_remove_dir_contents_filtered(&target, Some(&home), |n| n == "vcs.json").unwrap();
-    assert_eq!(freed, 512);
+    assert!(outcome.failures.is_empty());
+    assert_eq!(outcome.freed_bytes, 512);
     assert!(target.join("vcs.json").exists());
     assert!(!target.join("pkg.tar.zst").exists());
     assert!(external.join("keep.txt").exists());
@@ -406,9 +407,10 @@ fn removes_read_only_user_owned_cache_dirs_without_following_symlinks() {
     fs::set_permissions(&go_mod, fs::Permissions::from_mode(0o555)).unwrap();
 
     let cache_root = home.join("go/pkg/mod/cache");
-    let freed = safe_remove_user_dir_contents(&cache_root, &home)
+    let outcome = safe_remove_user_dir_contents(&cache_root, &home)
         .expect("should delete read-only user-owned directories cleanly");
-    assert!(freed >= 256);
+    assert!(outcome.failures.is_empty());
+    assert!(outcome.freed_bytes >= 256);
     assert!(!go_mod.exists());
     assert!(outside_file.exists());
 }
@@ -476,6 +478,79 @@ fn assert_safe_direct_delete_under_enforces_strict_containment() {
     assert!(!child_file.exists());
     assert!(!child_dir.exists());
     assert!(outside_file.exists());
+}
+
+/// `fs::remove_dir_all` cannot delete a directory whose parent is read-only and not covered by the
+/// permission repair, so a read-only cache root yields a removable subtree plus undeletable entries.
+#[test]
+fn undeletable_entries_do_not_hide_freed_bytes_or_stop_the_clear() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let cache = home.join(".cache/tool");
+    for name in ["a", "b", "c"] {
+        fs::create_dir_all(cache.join(name)).unwrap();
+        fs::write(cache.join(name).join("blob.bin"), vec![0u8; 100]).unwrap();
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let outcome = safe_remove_user_dir_contents(&cache, &home).expect("root is valid");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(outcome.freed_bytes, 300);
+    for name in ["a", "b", "c"] {
+        assert!(!cache.join(name).join("blob.bin").exists());
+    }
+    // UID 0 bypasses directory permissions, so nothing is undeletable there.
+    let expected_failures = if crate::core::sys::is_running_as_root() {
+        0
+    } else {
+        3
+    };
+    assert_eq!(outcome.failures.len(), expected_failures);
+}
+
+#[test]
+fn removal_outcome_accumulates_partial_results_and_bounds_its_summary() {
+    let mut outcome = RemovalOutcome::default();
+    assert_eq!(outcome.failure_summary(), None);
+
+    outcome.absorb(Ok(RemovalOutcome {
+        freed_bytes: 10,
+        failures: Vec::new(),
+    }));
+    for i in 0..5 {
+        outcome.absorb(Err(CleanerError::InvalidConfig(format!("entry-{i}"))));
+    }
+    outcome.absorb(Ok(RemovalOutcome {
+        freed_bytes: 5,
+        failures: Vec::new(),
+    }));
+
+    assert_eq!(outcome.freed_bytes, 15);
+    let summary = outcome.failure_summary().expect("failures");
+    assert!(summary.contains("entry-2"));
+    assert!(!summary.contains("entry-3"));
+    assert!(summary.ends_with("and 2 more entries could not be removed"));
+}
+
+#[test]
+fn clearing_a_subdirectory_swapped_for_a_symlink_never_leaves_the_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"important").unwrap();
+    let swapped = root.join("subdir");
+    symlink(&outside, &swapped).unwrap();
+
+    let outcome = super::remove::remove_children(&swapped, &root, &|_| false).unwrap();
+    assert!(outside.join("keep.txt").exists());
+    assert_eq!(outcome.freed_bytes, 0);
+    assert!(matches!(
+        outcome.failures.as_slice(),
+        [CleanerError::UnsafePath { .. }]
+    ));
 }
 
 #[test]

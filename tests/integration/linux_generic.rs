@@ -1,4 +1,4 @@
-use crate::common::{set_file_age_days, write_sized_file};
+use crate::common::{days_from_now, write_sized_file};
 use bit_janitor::core::Engine;
 use bit_janitor::core::command::{CommandOutput, MockCommandRunner};
 use bit_janitor::core::error::CleanerError;
@@ -47,7 +47,6 @@ fn non_nixos_host_without_nix_gracefully_cleans_generic_modules() {
     // Stale tmp file
     let stale_tmp = tmp_dir.join("stale-build.log");
     write_sized_file(&stale_tmp, 1024);
-    set_file_age_days(&stale_tmp, 14);
 
     let docker_df = concat!(
         r#"{"Active":"0","Reclaimable":"200MB (100%)","Size":"200MB","TotalCount":"2","Type":"Images"}"#,
@@ -78,6 +77,7 @@ fn non_nixos_host_without_nix_gracefully_cleans_generic_modules() {
     scan_ctx.paths.go_cache = custom_gocache;
     scan_ctx.paths.npm_cache = Some(custom_npm);
     scan_ctx.paths.tmp_dirs = vec![tmp_dir];
+    scan_ctx.now = days_from_now(14);
 
     let engine = Engine::for_capabilities(&HostCapabilities::nixos());
     let scans = engine.scan_all(&scan_ctx, None).expect("scan_all");
@@ -258,7 +258,6 @@ fn missing_pkexec_produces_clear_diagnostic_and_preserves_unprivileged_results()
 
     let stale_tmp = tmp_dir.join("old-temp.txt");
     write_sized_file(&stale_tmp, 512);
-    set_file_age_days(&stale_tmp, 10);
 
     let runner = Arc::new(
         MockCommandRunner::new()
@@ -284,6 +283,7 @@ fn missing_pkexec_produces_clear_diagnostic_and_preserves_unprivileged_results()
 
     let mut scan_ctx = ScanContext::for_home(runner, home);
     scan_ctx.paths.tmp_dirs = vec![tmp_dir];
+    scan_ctx.now = days_from_now(10);
 
     let engine = Engine::for_capabilities(&HostCapabilities::linux(LinuxDistro::Other));
     let filter = vec!["dev_caches".to_string(), "system_temp".to_string()];

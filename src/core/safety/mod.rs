@@ -13,7 +13,7 @@ pub use inspect::{
     resolve_safe_user_clean_dirs,
 };
 pub use remove::{
-    safe_remove_dir_all, safe_remove_dir_all_under, safe_remove_dir_contents,
+    RemovalOutcome, safe_remove_dir_all, safe_remove_dir_all_under,
     safe_remove_dir_contents_filtered, safe_remove_file, safe_remove_file_under,
     safe_remove_user_dir_contents,
 };

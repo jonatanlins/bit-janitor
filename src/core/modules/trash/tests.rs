@@ -323,3 +323,36 @@ fn scan_report_uses_context_platform_description() {
     assert!(report.module_description.contains("~/.Trash"));
     assert!(!report.module_description.contains("XDG_DATA_HOME"));
 }
+
+#[test]
+fn keeps_restore_metadata_for_items_that_could_not_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path();
+    let trash = home.join(".local/share/Trash");
+    let files = trash.join("files");
+    let info = trash.join("info");
+    fs::create_dir_all(&files).unwrap();
+    fs::create_dir_all(&info).unwrap();
+    fs::write(files.join("stuck.txt"), vec![0u8; 64]).unwrap();
+    fs::write(info.join("stuck.txt.trashinfo"), b"[Trash Info]").unwrap();
+    fs::write(info.join("gone.txt.trashinfo"), b"[Trash Info]").unwrap();
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let report = TrashModule::new()
+        .clean(&CleanContext::new(test_scan_ctx(home)), false)
+        .expect("clean");
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!info.join("gone.txt.trashinfo").exists());
+    // UID 0 bypasses directory permissions, so the item is deleted there.
+    let stuck = !crate::core::sys::is_running_as_root();
+    assert_eq!(files.join("stuck.txt").exists(), stuck);
+    assert_eq!(info.join("stuck.txt.trashinfo").exists(), stuck);
+    assert_eq!(
+        matches!(report.actions[0].status, ActionStatus::Failed(_)),
+        stuck
+    );
+    assert!(report.bytes_reclaimed >= 12);
+}

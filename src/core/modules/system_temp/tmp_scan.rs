@@ -1,5 +1,6 @@
 use crate::core::cancel::CancelToken;
 use crate::core::error::{CleanerError, Result};
+use crate::core::format::checked_cutoff_days;
 use crate::core::safety::{
     canonical_or_normalized, safe_remove_dir_all_under, safe_remove_file_under,
 };
@@ -7,7 +8,7 @@ use crate::core::session::ModuleCleanSession;
 use crate::core::sys::current_uid;
 use crate::core::types::{CleanContext, ScanItem};
 use chrono::{DateTime, Utc};
-use std::fs::{self, DirEntry};
+use std::fs::{self, DirEntry, Metadata};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -40,17 +41,27 @@ pub(super) fn is_skipped_tmp_name(name: &str) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
+/// Returns the most recent of an entry's modification and status-change times.
+///
+/// Archive extraction and `cp -a` restore old mtimes on files that were just created, so mtime
+/// alone would classify them as stale. The kernel sets ctime and user tools cannot backdate it.
+fn last_activity(meta: &Metadata) -> Option<DateTime<Utc>> {
+    let modified = DateTime::<Utc>::from(meta.modified().ok()?);
+    let changed = DateTime::from_timestamp(meta.ctime(), u32::try_from(meta.ctime_nsec()).ok()?)?;
+    Some(modified.max(changed))
+}
+
 /// Inspects a candidate temporary directory tree without following symlinks.
 ///
-/// Returns `Ok(Some((newest_mtime, total_bytes)))` only if every nested entry is owned by
-/// `cfg.uid`, is older than `cfg.cutoff`, and contains no Unix sockets or FIFOs; returns
+/// Returns `Ok(Some((newest_activity, total_bytes)))` only if every nested entry is owned by
+/// `cfg.uid`, was last active before `cfg.cutoff`, and contains no Unix sockets or FIFOs; returns
 /// `Ok(None)` if the directory appears active or unsafe to delete.
 fn inspect_stale_tmp_dir(
     path: &Path,
-    initial_mtime: DateTime<Utc>,
+    initial_activity: DateTime<Utc>,
     cfg: &TmpScanConfig<'_>,
 ) -> Result<Option<(DateTime<Utc>, u64)>> {
-    let mut newest_mtime = initial_mtime;
+    let mut newest_activity = initial_activity;
     let mut total_bytes = 0u64;
 
     for entry_res in WalkDir::new(path).follow_links(false) {
@@ -66,22 +77,16 @@ fn inspect_stale_tmp_dir(
         if ft.is_socket() || ft.is_fifo() || meta.uid() != cfg.uid {
             return Ok(None);
         }
-        let Ok(modified) = meta.modified() else {
+        let Some(activity) = last_activity(&meta).filter(|t| *t < cfg.cutoff) else {
             return Ok(None);
         };
-        let mtime = DateTime::<Utc>::from(modified);
-        if mtime >= cfg.cutoff {
-            return Ok(None);
-        }
-        if mtime > newest_mtime {
-            newest_mtime = mtime;
-        }
+        newest_activity = newest_activity.max(activity);
         if !ft.is_dir() {
             total_bytes = total_bytes.saturating_add(meta.len());
         }
     }
 
-    Ok(Some((newest_mtime, total_bytes)))
+    Ok(Some((newest_activity, total_bytes)))
 }
 
 pub(super) fn scan_tmp_dir(
@@ -121,45 +126,61 @@ fn inspect_tmp_entry(entry: &DirEntry, cfg: &TmpScanConfig<'_>) -> Result<Option
     }
 
     let path = entry.path();
-    let Ok(meta) = fs::symlink_metadata(&path) else {
+    let Some((last_active, size)) = inspect_stale_tmp_path(&path, cfg)? else {
         return Ok(None);
     };
-    let ft = meta.file_type();
-    if (!ft.is_file() && !ft.is_dir() && !ft.is_symlink()) || meta.uid() != cfg.uid {
-        return Ok(None);
-    }
 
-    let Ok(modified) = meta.modified() else {
-        return Ok(None);
-    };
-    let mtime = DateTime::<Utc>::from(modified);
-    if mtime >= cfg.cutoff {
-        return Ok(None);
-    }
-
-    let (effective_mtime, size) = if ft.is_dir() && !ft.is_symlink() {
-        let Some(result) = inspect_stale_tmp_dir(&path, mtime, cfg)? else {
-            return Ok(None);
-        };
-        result
-    } else {
-        (mtime, meta.len())
-    };
-
-    let age_days = (cfg.now - effective_mtime).num_days().max(0);
+    let age_days = (cfg.now - last_active).num_days().max(0);
     Ok(Some(
         ScanItem::new(
             format!("system_temp:tmp:{}", path.display()),
             format!("Stale temp item: {}", path.display()),
             format!(
-                "Modified {} ({} days old)",
-                effective_mtime.format("%Y-%m-%d"),
+                "Last changed {} ({} days old)",
+                last_active.format("%Y-%m-%d"),
                 age_days
             ),
             size,
         )
         .with_path(path),
     ))
+}
+
+/// Returns the last activity and size of `path` if it is a stale temp item owned by `cfg.uid`.
+fn inspect_stale_tmp_path(
+    path: &Path,
+    cfg: &TmpScanConfig<'_>,
+) -> Result<Option<(DateTime<Utc>, u64)>> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    let ft = meta.file_type();
+    if (!ft.is_file() && !ft.is_dir() && !ft.is_symlink()) || meta.uid() != cfg.uid {
+        return Ok(None);
+    }
+    let Some(activity) = last_activity(&meta).filter(|t| *t < cfg.cutoff) else {
+        return Ok(None);
+    };
+    if ft.is_dir() {
+        inspect_stale_tmp_dir(path, activity, cfg)
+    } else {
+        Ok(Some((activity, meta.len())))
+    }
+}
+
+/// Re-checks staleness right before deletion, since cached scans can be arbitrarily old.
+fn recheck_stale_size(ctx: &CleanContext, path: &Path, uid: u32) -> Result<Option<u64>> {
+    let scan = &ctx.scan;
+    let Some(cutoff) = checked_cutoff_days(scan.now, scan.policy.tmp_min_age_days) else {
+        return Ok(None);
+    };
+    let cfg = TmpScanConfig {
+        uid,
+        now: scan.now,
+        cutoff,
+        cancel: &scan.cancel,
+    };
+    Ok(inspect_stale_tmp_path(path, &cfg)?.map(|(_, size)| size))
 }
 
 pub(super) fn clean_tmp_item(
@@ -195,7 +216,7 @@ pub(super) fn clean_tmp_item(
         return;
     }
 
-    remove_tmp_item_live(item, path, allowed_dir, &cmd, session);
+    remove_tmp_item_live(ctx, item, path, allowed_dir, cmd, session);
 }
 
 fn find_allowed_tmp_parent<'a>(
@@ -210,87 +231,69 @@ fn find_allowed_tmp_parent<'a>(
         .map(std::path::PathBuf::as_path)
 }
 
+/// Removes `path` if it is still stale, returning the bytes removed or `None` if it became active.
+fn remove_if_still_stale(
+    ctx: &CleanContext,
+    path: &Path,
+    allowed_dir: &Path,
+) -> Result<Option<u64>> {
+    let uid = current_uid();
+    let meta = fs::symlink_metadata(path).map_err(|e| CleanerError::io(path, e))?;
+    if meta.uid() != uid {
+        return Err(CleanerError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "temp item is not owned by the current user".to_string(),
+        });
+    }
+    let Some(size) = recheck_stale_size(ctx, path, uid)? else {
+        return Ok(None);
+    };
+    if meta.is_dir() {
+        safe_remove_dir_all_under(path, allowed_dir)?;
+    } else {
+        safe_remove_file_under(path, allowed_dir)?;
+    }
+    Ok(Some(size))
+}
+
 fn remove_tmp_item_live(
+    ctx: &CleanContext,
     item: &ScanItem,
     path: &Path,
     allowed_dir: &Path,
-    cmd: &str,
+    cmd: String,
     session: &mut ModuleCleanSession,
 ) {
-    let uid = current_uid();
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            session.log(format!(
-                "Skipped temp item (already removed): {}",
-                path.display()
-            ));
-            session.record_skipped(item.id.clone(), item.title.clone(), false, Some(cmd.into()));
+    let skip_reason = match remove_if_still_stale(ctx, path, allowed_dir) {
+        Ok(Some(size)) => {
+            session.record_cleaned(
+                item.id.clone(),
+                item.title.clone(),
+                size,
+                false,
+                Some(cmd),
+                format!("Removed stale temp item: {}", path.display()),
+            );
             return;
         }
-        Err(e) => {
+        Ok(None) => "no longer stale",
+        Err(CleanerError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => {
+            "already removed"
+        }
+        Err(err) => {
             session.record_failed(
                 item.id.clone(),
                 item.title.clone(),
                 false,
-                Some(cmd.into()),
-                CleanerError::io(path, e).to_string(),
+                Some(cmd),
+                err.to_string(),
             );
             return;
         }
     };
-
-    if meta.uid() != uid {
-        session.record_failed(
-            item.id.clone(),
-            item.title.clone(),
-            false,
-            Some(cmd.into()),
-            format!(
-                "Refusing to remove temp item not owned by current user: {}",
-                path.display()
-            ),
-        );
-        return;
-    }
-
-    let res = if meta.is_dir() && !meta.file_type().is_symlink() {
-        safe_remove_dir_all_under(path, allowed_dir)
-    } else {
-        safe_remove_file_under(path, allowed_dir)
-    };
-    record_tmp_remove_result(item, path, res, session);
-}
-
-fn record_tmp_remove_result(
-    item: &ScanItem,
-    path: &Path,
-    res: Result<()>,
-    session: &mut ModuleCleanSession,
-) {
-    let cmd = format!("rm -rf {}", path.display());
-    match res {
-        Ok(()) => session.record_cleaned(
-            item.id.clone(),
-            item.title.clone(),
-            item.size_bytes,
-            false,
-            Some(cmd),
-            format!("Removed stale temp item: {}", path.display()),
-        ),
-        Err(CleanerError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => {
-            session.log(format!(
-                "Skipped temp item (already removed): {}",
-                path.display()
-            ));
-            session.record_skipped(item.id.clone(), item.title.clone(), false, Some(cmd));
-        }
-        Err(err) => session.record_failed(
-            item.id.clone(),
-            item.title.clone(),
-            false,
-            Some(cmd),
-            err.to_string(),
-        ),
-    }
+    session.log(format!(
+        "Skipped temp item ({skip_reason}): {}",
+        path.display()
+    ));
+    session.record_skipped(item.id.clone(), item.title.clone(), false, Some(cmd));
 }
