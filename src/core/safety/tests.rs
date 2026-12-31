@@ -532,3 +532,23 @@ fn removal_outcome_accumulates_partial_results_and_bounds_its_summary() {
     assert!(!summary.contains("entry-3"));
     assert!(summary.ends_with("and 2 more entries could not be removed"));
 }
+
+#[test]
+fn clearing_a_subdirectory_swapped_for_a_symlink_never_leaves_the_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("cache");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"important").unwrap();
+    let swapped = root.join("subdir");
+    symlink(&outside, &swapped).unwrap();
+
+    let outcome = super::remove::remove_children(&swapped, &root, &|_| false).unwrap();
+    assert!(outside.join("keep.txt").exists());
+    assert_eq!(outcome.freed_bytes, 0);
+    assert!(matches!(
+        outcome.failures.as_slice(),
+        [CleanerError::UnsafePath { .. }]
+    ));
+}
