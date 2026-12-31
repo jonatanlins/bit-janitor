@@ -33,6 +33,7 @@ jobs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       tag_name: ${{ steps.resolve.outputs.tag_name }}
       checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      target_commitish: ${{ steps.resolve.outputs.target_commitish }}
       expect_draft: ${{ steps.resolve.outputs.expect_draft }}
       overwrite_assets: ${{ steps.resolve.outputs.overwrite_assets }}
     steps:
@@ -95,13 +96,21 @@ jobs:
             set -e
             if [ "$tag_ref_rc" -eq 0 ] && printf '%s' "$tag_ref_resp" | jq -e --arg ref "refs/tags/${DISPATCH_TAG}" 'type == "object" and .ref == $ref' >/dev/null 2>&1; then
               checkout_ref="refs/tags/${DISPATCH_TAG}"
+              publish_target_commitish=""
             elif [ "$tag_ref_rc" -eq 0 ] || printf '%s' "$tag_ref_resp" | grep -q 'HTTP 404'; then
               if [ "$is_draft" = "true" ]; then
                 if [ -z "$target_commitish" ]; then
                   echo "Error: draft release ${DISPATCH_TAG} has no existing tag or target_commitish to check out" >&2
                   exit 1
                 fi
-                checkout_ref="$target_commitish"
+                encoded_target="$(jq -nr --arg s "$target_commitish" '$s | @uri')"
+                resolved_sha="$(gh api "repos/${GH_REPO}/commits/${encoded_target}" --jq '.sha')"
+                if [[ ! "$resolved_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "Error: failed to resolve target_commitish '${target_commitish}' for draft release ${DISPATCH_TAG} to a commit SHA (got '${resolved_sha}')" >&2
+                  exit 1
+                fi
+                checkout_ref="$resolved_sha"
+                publish_target_commitish="$resolved_sha"
               else
                 echo "Error: published release ${DISPATCH_TAG} has no matching Git tag refs/tags/${DISPATCH_TAG}" >&2
                 exit 1
@@ -113,6 +122,7 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "tag_name=$DISPATCH_TAG" >> "$GITHUB_OUTPUT"
             echo "checkout_ref=$checkout_ref" >> "$GITHUB_OUTPUT"
+            echo "target_commitish=$publish_target_commitish" >> "$GITHUB_OUTPUT"
             echo "expect_draft=$is_draft" >> "$GITHUB_OUTPUT"
             echo "overwrite_assets=${OVERWRITE_ASSETS:-false}" >> "$GITHUB_OUTPUT"
           elif [ "$RP_CREATED" = "true" ]; then
@@ -123,12 +133,14 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "tag_name=$RP_TAG" >> "$GITHUB_OUTPUT"
             echo "checkout_ref=$RP_SHA" >> "$GITHUB_OUTPUT"
+            echo "target_commitish=$RP_SHA" >> "$GITHUB_OUTPUT"
             echo "expect_draft=true" >> "$GITHUB_OUTPUT"
             echo "overwrite_assets=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             echo "tag_name=" >> "$GITHUB_OUTPUT"
             echo "checkout_ref=" >> "$GITHUB_OUTPUT"
+            echo "target_commitish=" >> "$GITHUB_OUTPUT"
             echo "expect_draft=false" >> "$GITHUB_OUTPUT"
             echo "overwrite_assets=false" >> "$GITHUB_OUTPUT"
           fi
@@ -407,6 +419,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release.outputs.tag_name }}
+          target_commitish: ${{ needs.release.outputs.target_commitish }}
           overwrite_files: ${{ needs.release.outputs.overwrite_assets == 'true' }}
           fail_on_unmatched_files: true
           files: |
