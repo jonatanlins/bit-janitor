@@ -524,4 +524,13 @@ fn measured_size_ignores_sparse_holes_and_links_that_outlive_the_tree() {
         measure_paths_cancellable(&[nested, cache], &CancelToken::new()).unwrap(),
         0
     );
+
+    // A symlink counts as the link itself, never as its target.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    fs::write(second.join("big.bin"), vec![1u8; 100_000]).unwrap();
+    assert_eq!(
+        measure_paths_cancellable([&link], &CancelToken::new()).unwrap(),
+        measure_path_bytes(&link)
+    );
 }

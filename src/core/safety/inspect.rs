@@ -103,7 +103,11 @@ pub fn measure_paths_cancellable<'a>(
 ) -> Result<u64> {
     let mut roots: Vec<PathBuf> = paths
         .into_iter()
-        .map(|path| canonical_or_normalized(path))
+        // Resolving a symlink would measure its target instead of the link itself.
+        .map(|path| match path.is_symlink() {
+            true => path.clone(),
+            false => canonical_or_normalized(path),
+        })
         .collect();
     // Component-wise order puts every path right after the ancestor that already covers it.
     roots.sort();
