@@ -88,14 +88,27 @@ jobs:
               echo "Error: release ${DISPATCH_TAG} already has ${asset_count} asset(s); re-run with overwrite_assets=true to replace them" >&2
               exit 1
             fi
-            if [ "$is_draft" = "true" ]; then
-              if [ -z "$target_commitish" ]; then
-                echo "Error: draft release ${DISPATCH_TAG} has no target_commitish to check out" >&2
+            encoded_tag="$(jq -nr --arg s "$DISPATCH_TAG" '$s | @uri')"
+            set +e
+            tag_ref_resp="$(gh api "repos/${GH_REPO}/git/ref/tags/${encoded_tag}" 2>&1)"
+            tag_ref_rc=$?
+            set -e
+            if [ "$tag_ref_rc" -eq 0 ] && printf '%s' "$tag_ref_resp" | jq -e --arg ref "refs/tags/${DISPATCH_TAG}" 'type == "object" and .ref == $ref' >/dev/null 2>&1; then
+              checkout_ref="refs/tags/${DISPATCH_TAG}"
+            elif [ "$tag_ref_rc" -eq 0 ] || printf '%s' "$tag_ref_resp" | grep -q 'HTTP 404'; then
+              if [ "$is_draft" = "true" ]; then
+                if [ -z "$target_commitish" ]; then
+                  echo "Error: draft release ${DISPATCH_TAG} has no existing tag or target_commitish to check out" >&2
+                  exit 1
+                fi
+                checkout_ref="$target_commitish"
+              else
+                echo "Error: published release ${DISPATCH_TAG} has no matching Git tag refs/tags/${DISPATCH_TAG}" >&2
                 exit 1
               fi
-              checkout_ref="$target_commitish"
             else
-              checkout_ref="$DISPATCH_TAG"
+              echo "Error: failed to check Git tag refs/tags/${DISPATCH_TAG}: ${tag_ref_resp}" >&2
+              exit 1
             fi
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "tag_name=$DISPATCH_TAG" >> "$GITHUB_OUTPUT"
@@ -357,12 +370,44 @@ jobs:
           fi
           sha256sum "${archives[@]}" > SHA256SUMS.txt
 
+      - name: Verify draft release state before upload
+        if: ${{ needs.release.outputs.expect_draft == 'true' }}
+        env:
+          TAG: ${{ needs.release.outputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          release_json="$(
+            gh api --paginate "repos/${GH_REPO}/releases" --slurp \
+              | jq -c --arg tag "$TAG" '
+                  [ .[][] | select(.tag_name == $tag) ]
+                  | if length == 0 then empty
+                    elif length > 1 then error("multiple releases found for tag \($tag)")
+                    else .[0]
+                    end
+                '
+          )"
+          if [ -z "$release_json" ]; then
+            echo "Error: expected draft release ${TAG} no longer exists" >&2
+            exit 1
+          fi
+          is_draft="$(printf '%s' "$release_json" | jq -r '.draft')"
+          is_immutable="$(printf '%s' "$release_json" | jq -r '.immutable // false')"
+          if [ "$is_immutable" = "true" ]; then
+            echo "Error: release ${TAG} is already published and immutable; refusing upload" >&2
+            exit 1
+          fi
+          if [ "$is_draft" != "true" ]; then
+            echo "Error: release ${TAG} is no longer a draft; refusing upload" >&2
+            exit 1
+          fi
+
       - name: Upload release assets and publish release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release.outputs.tag_name }}
           overwrite_files: ${{ needs.release.outputs.overwrite_assets == 'true' }}
-          fail_on_published_release: ${{ needs.release.outputs.expect_draft == 'true' }}
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz

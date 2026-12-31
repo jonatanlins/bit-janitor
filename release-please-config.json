@@ -3,6 +3,7 @@
   "bootstrap-sha": "5e0fa2b0f60ac82c773b5da821e2a210249ac9aa",
   "include-component-in-tag": false,
   "draft": true,
+  "force-tag-creation": true,
   "packages": {
     ".": {
       "release-type": "rust",
