@@ -47,8 +47,7 @@ fn collect_config_deletions(
         };
         let Some(nums) = parsed_nums else {
             session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 true,
                 None,
                 format!("Refusing invalid or protected snapshot ID `{}`", item.id),

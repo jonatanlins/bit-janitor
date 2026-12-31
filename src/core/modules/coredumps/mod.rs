@@ -40,13 +40,7 @@ impl CoredumpsModule {
     fn clean_coredump_item(ctx: &CleanContext, item: &ScanItem, session: &mut ModuleCleanSession) {
         let coredump_dir = &ctx.scan.paths.coredump_dir;
         if let Err(err) = assert_safe_direct_delete(coredump_dir) {
-            session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
-                item.size_estimated,
-                None,
-                err.to_string(),
-            );
+            session.record_failed(item, item.size_estimated, None, err.to_string());
             return;
         }
 
@@ -54,8 +48,7 @@ impl CoredumpsModule {
             && meta.file_type().is_symlink()
         {
             session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_estimated,
                 None,
                 format!(

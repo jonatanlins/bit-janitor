@@ -13,9 +13,8 @@ pub use inspect::{
     resolve_safe_user_clean_dirs,
 };
 pub use remove::{
-    RemovalOutcome, safe_remove_dir_all, safe_remove_dir_all_under,
-    safe_remove_dir_contents_filtered, safe_remove_file, safe_remove_file_under,
-    safe_remove_user_dir_contents,
+    RemovalOutcome, safe_remove_dir_all_under, safe_remove_dir_contents_filtered, safe_remove_file,
+    safe_remove_file_under, safe_remove_user_dir_contents,
 };
 pub use validate::{
     assert_safe_direct_delete, assert_safe_direct_delete_under, assert_safe_user_clean_dir,

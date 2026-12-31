@@ -104,15 +104,11 @@ pub(super) fn execute_local_privileged_tasks(
 }
 
 pub(super) fn summarize_commands(commands: &[CommandSpec]) -> String {
-    if commands.is_empty() {
-        "(deduplicated nix-collect-garbage)".to_string()
-    } else {
-        commands
-            .iter()
-            .map(CommandSpec::display_command)
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
+    commands
+        .iter()
+        .map(CommandSpec::display_command)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 pub(super) fn reconcile_task_outcome(

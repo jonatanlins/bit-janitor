@@ -1,7 +1,7 @@
 use super::workers::{format_panic_payload, spawn_worker};
 use crate::core::analyzer::{
-    AnalysisTree, AnalyzeProgress, AnalyzerConfig, AnalyzerNode, FootprintCategory, LargeFileEntry,
-    NodeId, NodeKind, SizeMetric, analyze_path,
+    AnalysisTree, AnalyzeProgress, AnalyzerConfig, AnalyzerNode, FileRef, LargeFileEntry, NodeId,
+    SizeMetric, analyze_path,
 };
 use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
@@ -14,7 +14,6 @@ use crate::gui::state::{
 };
 use iced::Task;
 use iced::futures::channel::mpsc;
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -23,125 +22,25 @@ use std::sync::Arc;
 
 const MAX_CACHED_LARGEST_FILES: usize = 20;
 
-struct FileCandidateRef<'a> {
-    name: &'a str,
-    path: &'a Path,
-    parent_id: NodeId,
-    category: Option<FootprintCategory>,
-    allocated_bytes: u64,
-    apparent_bytes: u64,
-}
-
-impl FileCandidateRef<'_> {
-    const fn size(&self, metric: SizeMetric) -> u64 {
-        match metric {
-            SizeMetric::Allocated => self.allocated_bytes,
-            SizeMetric::Apparent => self.apparent_bytes,
-        }
-    }
-
-    fn into_entry(self) -> LargeFileEntry {
-        LargeFileEntry {
-            name: self.name.to_string(),
-            path: self.path.to_path_buf(),
-            parent_id: self.parent_id,
-            category: self.category,
-            allocated_bytes: self.allocated_bytes,
-            apparent_bytes: self.apparent_bytes,
-        }
-    }
-}
-
-fn compare_file_candidates(
-    a: &FileCandidateRef<'_>,
-    b: &FileCandidateRef<'_>,
-    metric: SizeMetric,
-) -> Ordering {
-    b.size(metric)
-        .cmp(&a.size(metric))
-        .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
-        .then_with(|| b.allocated_bytes.cmp(&a.allocated_bytes))
-        .then_with(|| a.path.cmp(b.path))
-}
-
-fn push_global_largest_files<'a>(
-    tree: &'a AnalysisTree,
-    focus: NodeId,
-    metric: SizeMetric,
-    seen_paths: &mut HashSet<&'a Path>,
-    out: &mut Vec<FileCandidateRef<'a>>,
-) {
-    for entry in tree.largest_files() {
-        if entry.size(metric) == 0 || !tree.is_descendant_of(entry.parent_id, focus) {
-            continue;
-        }
-        if seen_paths.insert(entry.path.as_path()) {
-            out.push(FileCandidateRef {
-                name: &entry.name,
-                path: entry.path.as_path(),
-                parent_id: entry.parent_id,
-                category: entry.category,
-                allocated_bytes: entry.allocated_bytes,
-                apparent_bytes: entry.apparent_bytes,
-            });
-        }
-    }
-}
-
-fn push_subtree_retained_files<'a>(
-    tree: &'a AnalysisTree,
-    focus: NodeId,
-    metric: SizeMetric,
-    seen_paths: &mut HashSet<&'a Path>,
-    out: &mut Vec<FileCandidateRef<'a>>,
-) {
-    let mut stack = vec![focus];
-    while let Some(node_id) = stack.pop() {
-        let Some(node) = tree.node(node_id) else {
-            continue;
-        };
-        if node.is_dir() {
-            stack.extend(node.children.iter().copied());
-            continue;
-        }
-        if matches!(node.kind, NodeKind::File)
-            && node.size(metric) > 0
-            && let Some(parent_id) = node.parent
-            && seen_paths.insert(node.path.as_path())
-        {
-            out.push(FileCandidateRef {
-                name: &node.name,
-                path: node.path.as_path(),
-                parent_id,
-                category: node.category,
-                allocated_bytes: node.allocated_bytes,
-                apparent_bytes: node.apparent_bytes,
-            });
-        }
-    }
-}
-
 fn collect_cached_largest_files(
     tree: &AnalysisTree,
     focus: NodeId,
     metric: SizeMetric,
 ) -> Vec<LargeFileEntry> {
     let mut seen_paths = HashSet::new();
-    let mut candidates = Vec::new();
-    push_global_largest_files(tree, focus, metric, &mut seen_paths, &mut candidates);
-    push_subtree_retained_files(tree, focus, metric, &mut seen_paths, &mut candidates);
+    let mut candidates: Vec<FileRef<'_>> = tree
+        .known_files_under(focus)
+        .filter(|file| file.size(metric) > 0 && seen_paths.insert(file.path))
+        .collect();
 
     if candidates.len() > MAX_CACHED_LARGEST_FILES {
         candidates.select_nth_unstable_by(MAX_CACHED_LARGEST_FILES, |a, b| {
-            compare_file_candidates(a, b, metric)
+            a.cmp_largest_first(b, metric)
         });
         candidates.truncate(MAX_CACHED_LARGEST_FILES);
     }
-    candidates.sort_by(|a, b| compare_file_candidates(a, b, metric));
-    candidates
-        .into_iter()
-        .map(FileCandidateRef::into_entry)
-        .collect()
+    candidates.sort_by(|a, b| a.cmp_largest_first(b, metric));
+    candidates.iter().map(FileRef::to_entry).collect()
 }
 
 impl AnalyzerState {

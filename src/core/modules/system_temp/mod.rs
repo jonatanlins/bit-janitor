@@ -133,13 +133,7 @@ impl SystemTempModule {
             match Self::validate_journal_vacuum_size(&ctx.scan.policy.journal_vacuum_size) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    session.record_failed(
-                        item.id.clone(),
-                        item.title.clone(),
-                        true,
-                        None,
-                        err.to_string(),
-                    );
+                    session.record_failed(item, true, None, err.to_string());
                     return;
                 }
             };

@@ -151,8 +151,7 @@ impl FlatpakModule {
             CommandSpec::new("flatpak", args.iter().copied(), false).display_command();
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 true,
                 Some(cmd_display.clone()),
@@ -164,8 +163,7 @@ impl FlatpakModule {
         match ctx.scan.runner.run("flatpak", args) {
             Ok(out) => {
                 session.record_cleaned(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     item.size_bytes,
                     true,
                     Some(cmd_display.clone()),
@@ -178,13 +176,7 @@ impl FlatpakModule {
             }
             Err(CleanerError::Cancelled) => Err(CleanerError::Cancelled),
             Err(err) => {
-                session.record_failed(
-                    item.id.clone(),
-                    item.title.clone(),
-                    true,
-                    Some(cmd_display),
-                    err.to_string(),
-                );
+                session.record_failed(item, true, Some(cmd_display), err.to_string());
                 Ok(())
             }
         }

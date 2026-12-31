@@ -113,8 +113,7 @@ impl XcodeModule {
         let note = format!("clear contents of {}", dir.display());
         if session.dry_run() {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 false,
                 Some(note.clone()),

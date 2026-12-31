@@ -191,8 +191,7 @@ pub(super) fn clean_tmp_item(
 ) {
     let Some(allowed_dir) = find_allowed_tmp_parent(path, &ctx.scan.paths.tmp_dirs) else {
         session.record_failed(
-            item.id.clone(),
-            item.title.clone(),
+            item,
             false,
             None,
             format!(
@@ -206,8 +205,7 @@ pub(super) fn clean_tmp_item(
     let cmd = format!("rm -rf {}", path.display());
     if session.dry_run() {
         session.record_dry_run(
-            item.id.clone(),
-            item.title.clone(),
+            item,
             item.size_bytes,
             false,
             Some(cmd),
@@ -267,8 +265,7 @@ fn remove_tmp_item_live(
     let skip_reason = match remove_if_still_stale(ctx, path, allowed_dir) {
         Ok(Some(size)) => {
             session.record_cleaned(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 size,
                 false,
                 Some(cmd),
@@ -281,13 +278,7 @@ fn remove_tmp_item_live(
             "already removed"
         }
         Err(err) => {
-            session.record_failed(
-                item.id.clone(),
-                item.title.clone(),
-                false,
-                Some(cmd),
-                err.to_string(),
-            );
+            session.record_failed(item, false, Some(cmd), err.to_string());
             return;
         }
     };
@@ -295,5 +286,5 @@ fn remove_tmp_item_live(
         "Skipped temp item ({skip_reason}): {}",
         path.display()
     ));
-    session.record_skipped(item.id.clone(), item.title.clone(), false, Some(cmd));
+    session.record_skipped(item, false, Some(cmd));
 }

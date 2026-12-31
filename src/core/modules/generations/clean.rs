@@ -82,8 +82,7 @@ fn clean_hm_generations(
         session.log(format!("[dry-run] Would execute: {cmd_summary}"));
         for (_, item) in selected_hm {
             session.record_dry_run(
-                item.id.clone(),
-                item.title.clone(),
+                item,
                 item.size_bytes,
                 true,
                 Some(cmd_summary.clone()),
@@ -125,8 +124,7 @@ fn run_hm_live_cleanup(
             }
             for (_, item) in selected_hm {
                 session.record_cleaned(
-                    item.id.clone(),
-                    item.title.clone(),
+                    item,
                     item.size_bytes,
                     true,
                     Some(cmd_summary.clone()),
@@ -151,13 +149,7 @@ fn fail_hm_items(
     session: &mut ModuleCleanSession,
 ) {
     for (_, item) in selected_hm {
-        session.record_failed(
-            item.id.clone(),
-            item.title.clone(),
-            true,
-            Some(cmd_summary.to_string()),
-            msg.to_string(),
-        );
+        session.record_failed(item, true, Some(cmd_summary.to_string()), msg.to_string());
     }
 }
 
