@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/jonatanlins/bit-janitor/compare/v0.4.0...v0.5.0) (2026-12-31)
+
+
+### Features
+
+* add cross-platform scheduled clean ([#18](https://github.com/jonatanlins/bit-janitor/issues/18)) ([79655df](https://github.com/jonatanlins/bit-janitor/commit/79655df4b095d98cd545cc9b1d37394487affb77))
+* add strictly read-only disk analyzer for core, CLI, and GUI ([#17](https://github.com/jonatanlins/bit-janitor/issues/17)) ([439f1bc](https://github.com/jonatanlins/bit-janitor/commit/439f1bcd9866a79eca6eb19a51f4e96d7c8ba4f1))
+
+
+### Bug Fixes
+
+* keep fresh temp files and clean past undeletable entries ([#20](https://github.com/jonatanlins/bit-janitor/issues/20)) ([33eaef2](https://github.com/jonatanlins/bit-janitor/commit/33eaef2fc480834d93eea4af2389d669cabd2f3a))
+* measure cache sizes by reclaimable disk space ([#21](https://github.com/jonatanlins/bit-janitor/issues/21)) ([345151b](https://github.com/jonatanlins/bit-janitor/commit/345151b05b8ce65e2cfbe3418c8cd4ef1dc2e3d5))
+* **release:** publish draft releases after uploading assets ([#19](https://github.com/jonatanlins/bit-janitor/issues/19)) ([351a2f8](https://github.com/jonatanlins/bit-janitor/commit/351a2f88e5b73698d0cb79324e4d6f0274a66e2d))
+* resolve codebase audit bugs, cleanups, and CI hardening ([#13](https://github.com/jonatanlins/bit-janitor/issues/13)) ([55e9fff](https://github.com/jonatanlins/bit-janitor/commit/55e9fff466b66cb116dd08fde50330a205a88611))
+
 ## [0.4.0](https://github.com/jonatanlins/bit-janitor/compare/v0.3.0...v0.4.0) (2026-12-27)
 
 
