@@ -6,7 +6,7 @@ mod tests;
 use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::error::Result;
-use crate::core::safety::measure_path_bytes_cancellable;
+use crate::core::safety::ReclaimableSize;
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{
     CleanContext, CleanReport, CleanerModule, ModuleCategory, RiskLevel, ScanContext, ScanItem,
@@ -70,10 +70,10 @@ impl TrashModule {
     pub(super) fn measure_dir_entries(
         entries: ReadDir,
         cancel: &CancelToken,
+        size: &mut ReclaimableSize,
         skip: impl Fn(&std::ffi::OsStr) -> bool,
-    ) -> Result<(usize, u64)> {
+    ) -> Result<usize> {
         let mut count = 0usize;
-        let mut total_bytes = 0u64;
         for entry_res in entries {
             cancel.check()?;
             let Ok(entry) = entry_res else {
@@ -83,10 +83,9 @@ impl TrashModule {
                 continue;
             }
             count += 1;
-            total_bytes =
-                total_bytes.saturating_add(measure_path_bytes_cancellable(&entry.path(), cancel)?);
+            size.add_path(&entry.path(), Some(cancel))?;
         }
-        Ok((count, total_bytes))
+        Ok(count)
     }
 
     pub(super) fn check_trash_dir(dir: &Path, warnings: &mut Vec<String>) -> Option<ReadDir> {

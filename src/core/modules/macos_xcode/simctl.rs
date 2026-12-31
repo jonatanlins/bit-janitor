@@ -1,6 +1,6 @@
 use crate::core::command::{CommandOutput, CommandSpec};
 use crate::core::error::{CleanerError, Result};
-use crate::core::safety::{canonical_or_normalized, measure_path_bytes_cancellable};
+use crate::core::safety::{canonical_or_normalized, measure_paths_cancellable};
 use crate::core::session::ModuleCleanSession;
 use crate::core::types::{CleanContext, ScanContext, ScanItem};
 use serde::Deserialize;
@@ -132,7 +132,6 @@ fn collect_and_measure_simulator_paths(
     ctx: &ScanContext,
     devices: &[(String, Option<PathBuf>)],
 ) -> Result<(Vec<PathBuf>, u64)> {
-    let mut total_bytes = 0u64;
     let mut seen_paths = HashSet::new();
     let mut unique_paths = Vec::new();
     for (_, data_path) in devices {
@@ -142,25 +141,19 @@ fn collect_and_measure_simulator_paths(
         {
             let canon = canonical_or_normalized(path);
             if seen_paths.insert(canon) {
-                total_bytes =
-                    total_bytes.saturating_add(measure_path_bytes_cancellable(path, &ctx.cancel)?);
                 unique_paths.push(path.clone());
             }
         }
     }
+    let total_bytes = measure_paths_cancellable(&unique_paths, &ctx.cancel)?;
     Ok((unique_paths, total_bytes))
 }
 
 fn measure_paths_remaining(ctx: &ScanContext, paths: &[PathBuf]) -> Result<u64> {
-    let mut remaining = 0u64;
-    for path in paths {
-        ctx.cancel.check()?;
-        if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-            remaining =
-                remaining.saturating_add(measure_path_bytes_cancellable(path, &ctx.cancel)?);
-        }
-    }
-    Ok(remaining)
+    let remaining = paths.iter().filter(|path| {
+        fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    });
+    measure_paths_cancellable(remaining, &ctx.cancel)
 }
 
 fn is_clt_only_message(combined: &str) -> bool {

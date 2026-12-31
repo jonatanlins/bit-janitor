@@ -1,9 +1,11 @@
 use super::validate::{assert_safe_user_clean_dir, canonical_or_normalized};
 use crate::core::cancel::CancelToken;
 use crate::core::error::Result;
+use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 fn check_cancel(cancel: Option<&CancelToken>) -> Result<()> {
@@ -13,35 +15,78 @@ fn check_cancel(cancel: Option<&CancelToken>) -> Result<()> {
     Ok(())
 }
 
-fn measure_path_bytes_inner(path: &Path, cancel: Option<&CancelToken>) -> Result<u64> {
-    check_cancel(cancel)?;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(0);
-    };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        return Ok(meta.len());
+/// Accumulates the disk space that deleting a set of entries would free.
+///
+/// Sparse files count only their allocated blocks. A hardlinked file counts once, and only when
+/// every link to it is among the added entries, because its blocks survive while any other link
+/// remains (for example `pnpm` store files linked into a project's `node_modules`).
+#[derive(Debug, Default)]
+pub struct ReclaimableSize {
+    bytes: u64,
+    /// Links still unaccounted for, per `(dev, ino)` of multiply linked files.
+    missing_links: HashMap<(u64, u64), u64>,
+}
+
+impl ReclaimableSize {
+    /// Returns the total bytes accumulated so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
-    if meta.is_dir() {
-        let mut total = 0u64;
-        for entry_res in walkdir::WalkDir::new(path).follow_links(false) {
-            check_cancel(cancel)?;
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let Ok(entry_meta) = entry.metadata() else {
-                continue;
-            };
-            if !entry_meta.is_dir() {
-                total = total.saturating_add(entry_meta.len());
+
+    /// Adds a single non-directory entry.
+    fn add_entry(&mut self, meta: &Metadata) {
+        if !meta.is_file() {
+            self.bytes = self.bytes.saturating_add(meta.len());
+            return;
+        }
+        if meta.nlink() > 1 {
+            let missing = self
+                .missing_links
+                .entry((meta.dev(), meta.ino()))
+                .or_insert(meta.nlink());
+            *missing = missing.saturating_sub(1);
+            if *missing > 0 {
+                return;
             }
         }
-        Ok(total)
-    } else {
-        Ok(0)
+        // `st_blocks` is always in 512-byte units. The smaller value keeps apparent sizes for
+        // ordinary files, whose allocation is rounded up to whole blocks.
+        let allocated = meta.blocks().saturating_mul(512);
+        self.bytes = self.bytes.saturating_add(meta.len().min(allocated));
+    }
+
+    /// Adds the file, symlink, or directory tree at `path` without following symlinks.
+    /// Unreadable entries are ignored.
+    pub fn add_path(&mut self, path: &Path, cancel: Option<&CancelToken>) -> Result<()> {
+        check_cancel(cancel)?;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || meta.is_file() {
+            self.add_entry(&meta);
+        } else if meta.is_dir() {
+            for entry_res in walkdir::WalkDir::new(path).follow_links(false) {
+                check_cancel(cancel)?;
+                let Ok(entry_meta) = entry_res.and_then(|entry| entry.metadata()) else {
+                    continue;
+                };
+                if !entry_meta.is_dir() {
+                    self.add_entry(&entry_meta);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// Computes the total byte size of a file, symlink, or directory tree without following symlinks.
+fn measure_path_bytes_inner(path: &Path, cancel: Option<&CancelToken>) -> Result<u64> {
+    let mut size = ReclaimableSize::default();
+    size.add_path(path, cancel)?;
+    Ok(size.bytes())
+}
+
+/// Computes the bytes that deleting a file, symlink, or directory tree would free, without
+/// following symlinks. See [`ReclaimableSize`] for how sparse and hardlinked files count.
 pub fn measure_path_bytes(path: &Path) -> u64 {
     match measure_path_bytes_inner(path, None) {
         Ok(bytes) => bytes,
@@ -49,9 +94,30 @@ pub fn measure_path_bytes(path: &Path) -> u64 {
     }
 }
 
-/// Computes the total byte size of a path without following symlinks, aborting promptly when `cancel` fires.
-pub fn measure_path_bytes_cancellable(path: &Path, cancel: &CancelToken) -> Result<u64> {
-    measure_path_bytes_inner(path, Some(cancel))
+/// Measures all paths belonging to one cleanup item like [`measure_path_bytes`], counting files
+/// hardlinked across them and aborting promptly when `cancel` fires. Paths nested inside another
+/// one are measured only once.
+pub fn measure_paths_cancellable<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    cancel: &CancelToken,
+) -> Result<u64> {
+    let mut roots: Vec<PathBuf> = paths
+        .into_iter()
+        // Resolving a symlink would measure its target instead of the link itself.
+        .map(|path| match path.is_symlink() {
+            true => path.clone(),
+            false => canonical_or_normalized(path),
+        })
+        .collect();
+    // Component-wise order puts every path right after the ancestor that already covers it.
+    roots.sort();
+    roots.dedup_by(|path, ancestor| path.starts_with(ancestor));
+
+    let mut size = ReclaimableSize::default();
+    for root in &roots {
+        size.add_path(root, Some(cancel))?;
+    }
+    Ok(size.bytes())
 }
 
 /// Summary of a validated user-scoped directory inspection.
@@ -137,7 +203,7 @@ fn inspect_user_clean_dir_inner(
         Err(outcome) => return Ok(outcome),
     };
 
-    let mut bytes = 0u64;
+    let mut size = ReclaimableSize::default();
     let mut entry_count = 0usize;
     for entry_res in entries {
         check_cancel(cancel)?;
@@ -148,12 +214,12 @@ fn inspect_user_clean_dir_inner(
             continue;
         }
         entry_count += 1;
-        bytes = bytes.saturating_add(measure_path_bytes_inner(&entry.path(), cancel)?);
+        size.add_path(&entry.path(), cancel)?;
     }
 
     Ok(DirInspectOutcome::Safe(InspectedDir {
         path: dir.to_path_buf(),
-        bytes,
+        bytes: size.bytes(),
         entry_count,
     }))
 }
