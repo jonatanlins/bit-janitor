@@ -7,10 +7,10 @@ use bit_janitor::core::schedule::backend::{cron, launchd, systemd};
 use bit_janitor::core::schedule::{
     RunOutcome, ScheduleConfig, ScheduleFrequency, ScheduleProfile, ScheduleRuntime,
     ScheduleTrigger, ScheduledRunResult, SchedulerBackendKind, TimeOfDay, Weekday, disable,
-    inspect_status, load_history, run_scheduled_clean, save_and_apply,
+    inspect_status, load_history, local_datetime_on, run_scheduled_clean, save_and_apply,
 };
 use bit_janitor::core::types::PrivilegedTask;
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Days, Local, NaiveDate, TimeZone};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -112,7 +112,8 @@ fn linux_systemd_scheduled_clean_lifecycle_safe_complete_and_disable() {
     host_paths.nix_store_dir = nix_store;
 
     let today = days_from_now(14).with_timezone(&Local).date_naive();
-    let at_three = |date: NaiveDate| local_dt(date.year(), date.month(), date.day(), 3, 0);
+    let at_three =
+        |date: NaiveDate| local_datetime_on(&Local, date, TimeOfDay { hour: 3, minute: 0 });
     let day1 = at_three(today);
     let runtime = ScheduleRuntime::for_test(
         HostCapabilities::nixos(),

@@ -25,21 +25,27 @@ pub(super) fn measure(
     paths: &HostPaths,
     cancel: &CancelToken,
 ) -> Result<AppTotals> {
-    let (shared, in_home) = match capabilities.platform {
+    let (shared, user_dir) = match capabilities.platform {
         HostPlatform::MacOs => (
             directory_bytes(Path::new("/Applications"), cancel)?,
-            directory_bytes(&paths.home_dir.join("Applications"), cancel)?,
+            paths.home_dir.join("Applications"),
         ),
         HostPlatform::Linux => (
             directory_bytes(Path::new("/var/lib/flatpak"), cancel)?
                 .saturating_add(packaged_bytes(runner, capabilities.distro, cancel)?)
                 .saturating_add(nix_bytes(runner, paths, cancel)?),
-            directory_bytes(&paths.xdg_data_home.join("flatpak"), cancel)?,
+            paths.xdg_data_home.join("flatpak"),
         ),
     };
+    let user = directory_bytes(&user_dir, cancel)?;
     Ok(AppTotals {
-        total: shared.saturating_add(in_home),
-        in_home,
+        total: shared.saturating_add(user),
+        // `XDG_DATA_HOME` can point outside the home directory.
+        in_home: if user_dir.starts_with(&paths.home_dir) {
+            user
+        } else {
+            0
+        },
     })
 }
 
@@ -81,7 +87,7 @@ fn packaged_bytes(
             .map(|bytes| (bytes, unowned_by("dpkg-query", "-S", runner, opt_dirs)))?,
         Some(LinuxDistro::Fedora | LinuxDistro::OpenSuse) => rpm_bytes(runner, &entries)
             .map(|bytes| (bytes, unowned_by("rpm", "-qf", runner, opt_dirs)))?,
-        Some(LinuxDistro::Arch) => pacman_bytes(Path::new("/var/lib/pacman/local"))
+        Some(LinuxDistro::Arch) => pacman_bytes(Path::new("/var/lib/pacman/local"), &entries)
             .map(|bytes| (bytes, unowned_by("pacman", "-Qoq", runner, opt_dirs)))?,
         _ => (0, opt_dirs),
     };
@@ -172,7 +178,7 @@ pub(super) fn rpm_bytes(runner: &dyn CommandRunner, entries: &[PathBuf]) -> Resu
         .fold(0, |sum, (_, size)| sum.saturating_add(*size)))
 }
 
-pub(super) fn pacman_bytes(local_db: &Path) -> Result<u64> {
+pub(super) fn pacman_bytes(local_db: &Path, entries: &[PathBuf]) -> Result<u64> {
     let mut total = 0u64;
     for package in list_dir(local_db)? {
         let Ok(files) = fs::read_to_string(package.join("files")) else {
@@ -180,7 +186,7 @@ pub(super) fn pacman_bytes(local_db: &Path) -> Result<u64> {
         };
         let has_menu_entry = files
             .lines()
-            .any(|f| f.starts_with("usr/share/applications/") && f.ends_with(".desktop"));
+            .any(|file| entries.contains(&Path::new("/").join(file)));
         if !has_menu_entry {
             continue;
         }

@@ -349,3 +349,31 @@ fn tiers_split_items_by_risk_and_keep_selections_apart() {
         ItemSelection::Explicit(HashSet::from(["fedora_dnf:0".into(), "trash:0".into()]))
     );
 }
+
+#[test]
+fn refresh_keeps_choices_except_in_the_cleaned_tier() {
+    use RiskLevel::{Moderate, Safe};
+    let reports = || {
+        vec![
+            tier_report("dev_caches", Safe, &[Safe, Safe]),
+            tier_report("generations", Moderate, &[Moderate]),
+        ]
+    };
+    let mut tiers = TieredSelection::from_reports(reports());
+    tiers
+        .get_mut(CleanTier::Basic)
+        .toggle_item("dev_caches", "dev_caches:0", false);
+    tiers
+        .get_mut(CleanTier::Advanced)
+        .select_all_category("generations");
+
+    tiers.refresh(reports());
+    let selected = |tiers: &TieredSelection, tier| tiers.get(tier).summary().selected_item_count;
+    assert_eq!(selected(&tiers, CleanTier::Basic), 1);
+    assert_eq!(selected(&tiers, CleanTier::Advanced), 1);
+
+    tiers.mark_cleaned(CleanTier::Advanced);
+    tiers.refresh(reports());
+    assert_eq!(selected(&tiers, CleanTier::Basic), 1);
+    assert_eq!(selected(&tiers, CleanTier::Advanced), 0);
+}

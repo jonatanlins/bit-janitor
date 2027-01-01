@@ -120,13 +120,15 @@ fn pacman_sizes_come_from_packages_with_menu_entries() {
     for (name, file, size) in [
         ("gimp-3-1", "usr/share/applications/gimp.desktop", 700),
         ("zlib-1-1", "usr/lib/libz.so", 90),
+        ("hidden-1-1", "usr/share/applications/hidden.desktop", 5),
     ] {
         let dir = db.path().join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("files"), format!("%FILES%\n{file}\n")).unwrap();
         fs::write(dir.join("desc"), format!("%NAME%\nx\n\n%SIZE%\n{size}\n")).unwrap();
     }
-    assert_eq!(pacman_bytes(db.path()).unwrap(), 700);
+    let visible = [PathBuf::from("/usr/share/applications/gimp.desktop")];
+    assert_eq!(pacman_bytes(db.path(), &visible).unwrap(), 700);
 }
 
 #[test]

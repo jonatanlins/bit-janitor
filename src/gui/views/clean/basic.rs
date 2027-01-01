@@ -17,12 +17,20 @@ fn hero(app: &App) -> Element<'_, Message> {
     let selection = app.selection.get(TIER);
     let summary = selection.summary();
     let scanned = !app.selection.is_empty();
+    let has_junk = selection
+        .reports()
+        .iter()
+        .any(|report| report.total_bytes() > 0 || report.has_estimated());
     let (title, note) = match app.phase {
         AppPhase::Scanning => ("Scanning", "Looking for junk".to_string()),
         AppPhase::Cleaning => ("Cleaning", app.status_message.clone()),
         AppPhase::Idle if !scanned => ("Ready to scan", "No scan results yet".to_string()),
-        AppPhase::Idle if summary.total_reclaimable_bytes == 0 => {
-            ("All clean", "No junk found".to_string())
+        AppPhase::Idle if !has_junk => ("All clean", "No junk found".to_string()),
+        AppPhase::Idle if summary.selected_item_count == 0 => {
+            ("Junk found", "Nothing selected".to_string())
+        }
+        AppPhase::Idle if summary.selected_bytes == 0 => {
+            ("Junk selected", "Size known after cleaning".to_string())
         }
         AppPhase::Idle => {
             let categories = selection.selected_module_summaries().len();

@@ -2,7 +2,7 @@ use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
 use crate::core::disk_breakdown::DiskBreakdown;
 use crate::core::format::format_bytes;
-use crate::core::selection::{CleanTier, TieredSelection};
+use crate::core::selection::CleanTier;
 use crate::core::types::CleanReport;
 use crate::gui::state::{
     App, AppPhase, CleanSummary, LogCategory, Message, NavPage, ScanTaskResult,
@@ -128,6 +128,7 @@ impl App {
 
     pub(super) fn begin_scan(&mut self, log_message: String) -> Task<Message> {
         self.cancel_active_scan();
+        self.disk_measurement.is_stale = true;
         self.phase = AppPhase::Scanning;
         self.last_frame = None;
         self.last_error = None;
@@ -159,7 +160,6 @@ impl App {
         if self.is_busy() {
             return Task::none();
         }
-        self.disk_measurement.is_stale = true;
         let log_msg = self.scan_log_message();
         self.begin_scan(log_msg)
     }
@@ -208,7 +208,7 @@ impl App {
             ScanTaskResult::Completed(outcome) => {
                 self.disk_usage = outcome.disk_usage;
                 self.volume_info = outcome.volume_info;
-                self.selection = TieredSelection::from_reports(outcome.reports);
+                self.selection.refresh(outcome.reports);
                 let junk = self.selection.get(CleanTier::Basic).summary();
                 let advanced = self.selection.get(CleanTier::Advanced).summary();
                 self.status_message = format!(
@@ -300,6 +300,7 @@ impl App {
             summary.requires_root,
             format!("[clean] {}", self.status_message),
         );
+        self.selection.mark_cleaned(tier);
         self.spawn_clean_task(tier)
     }
 
@@ -328,7 +329,6 @@ impl App {
                 };
                 self.push_log(log_cat, false, format!("[clean] {}", self.status_message));
 
-                self.disk_measurement.is_stale = true;
                 // Refresh scan results and disk usage after clean
                 self.begin_scan("[scan] Refreshing scan after cleanup...".to_string())
             }

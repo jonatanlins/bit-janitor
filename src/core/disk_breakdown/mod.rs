@@ -96,7 +96,8 @@ fn directory_bytes(path: &Path, cancel: &CancelToken) -> Result<u64> {
 }
 
 /// Adds up distinct volumes. Volumes with the same free space share one pool (Btrfs subvolumes,
-/// ZFS datasets, APFS volumes), so their free space counts once.
+/// ZFS datasets, APFS volumes), so their free space counts once. Filesystem IDs cannot tell this,
+/// because volumes in one pool have different IDs.
 fn combine_volumes(volumes: &[DiskUsage]) -> DiskUsage {
     let mut distinct: Vec<DiskUsage> = Vec::new();
     for volume in volumes {
