@@ -20,7 +20,8 @@ fn hero(app: &App) -> Element<'_, Message> {
     let has_junk = selection
         .reports()
         .iter()
-        .any(|report| report.total_bytes() > 0 || report.has_estimated());
+        .any(|report| !report.items.is_empty());
+    let selected_modules = selection.selected_module_summaries();
     let (title, note) = match app.phase {
         AppPhase::Scanning => ("Scanning", "Looking for junk".to_string()),
         AppPhase::Cleaning => ("Cleaning", app.status_message.clone()),
@@ -29,11 +30,13 @@ fn hero(app: &App) -> Element<'_, Message> {
         AppPhase::Idle if summary.selected_item_count == 0 => {
             ("Junk found", "Nothing selected".to_string())
         }
-        AppPhase::Idle if summary.selected_bytes == 0 => {
+        AppPhase::Idle
+            if summary.selected_bytes == 0 && selected_modules.iter().any(|m| m.has_estimated) =>
+        {
             ("Junk selected", "Size known after cleaning".to_string())
         }
         AppPhase::Idle => {
-            let categories = selection.selected_module_summaries().len();
+            let categories = selected_modules.len();
             let noun = if categories == 1 {
                 "category"
             } else {
