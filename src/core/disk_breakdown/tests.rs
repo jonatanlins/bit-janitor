@@ -1,4 +1,6 @@
-use super::apps::{dpkg_bytes, pacman_bytes, rpm_bytes, same_app_references, visible_menu_entries};
+use super::apps::{
+    dpkg_bytes, is_inside, pacman_bytes, rpm_bytes, same_app_references, visible_menu_entries,
+};
 use super::*;
 use crate::core::command::{CommandOutput, MockCommandRunner};
 use crate::core::types::ScanItem;
@@ -138,4 +140,18 @@ fn nix_references_keep_only_parts_of_the_same_app() {
     let unwrapped = format!("/nix/store/{hash}-firefox-unwrapped-140.0");
     let references = format!("{unwrapped}\n/nix/store/{hash}-glibc-2.40\n");
     assert_eq!(same_app_references(&app, &references), vec![unwrapped]);
+}
+
+#[test]
+fn app_data_is_in_home_only_when_it_resolves_there() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let at = |path: &str| root.path().join(path);
+    fs::create_dir_all(at("home/share/flatpak")).unwrap();
+    fs::create_dir_all(at("external/flatpak")).unwrap();
+    symlink(at("home"), at("home-link")).unwrap();
+    symlink(at("external"), at("home/linked-share")).unwrap();
+
+    assert!(is_inside(&at("home/share/flatpak"), &at("home-link")));
+    assert!(!is_inside(&at("home/linked-share/flatpak"), &at("home")));
 }

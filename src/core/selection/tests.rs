@@ -373,7 +373,8 @@ fn refresh_keeps_choices_except_in_the_cleaned_tier() {
     assert_eq!(selected(&tiers, CleanTier::Advanced), 1);
 
     tiers.mark_cleaned(CleanTier::Advanced);
+    tiers.mark_cleaned(CleanTier::Basic);
     tiers.refresh(reports());
-    assert_eq!(selected(&tiers, CleanTier::Basic), 1);
+    assert_eq!(selected(&tiers, CleanTier::Basic), 2);
     assert_eq!(selected(&tiers, CleanTier::Advanced), 0);
 }

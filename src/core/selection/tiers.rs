@@ -35,7 +35,7 @@ impl CleanTier {
 pub struct TieredSelection {
     basic: CleanupSelection,
     advanced: CleanupSelection,
-    cleaned: Option<CleanTier>,
+    cleaned: HashSet<CleanTier>,
 }
 
 impl TieredSelection {
@@ -86,13 +86,14 @@ impl TieredSelection {
                 advanced,
                 &ItemSelection::Explicit(HashSet::new()),
             ),
-            cleaned: None,
+            cleaned: HashSet::new(),
         }
     }
 
     /// Records that `tier` was cleaned, so the next [`Self::refresh`] resets its choices.
-    pub const fn mark_cleaned(&mut self, tier: CleanTier) {
-        self.cleaned = Some(tier);
+    /// The record lasts until then, even when a scan fails in between.
+    pub fn mark_cleaned(&mut self, tier: CleanTier) {
+        self.cleaned.insert(tier);
     }
 
     /// Loads new `reports`. Choices for items that still exist are kept, except in a tier that was
@@ -100,7 +101,7 @@ impl TieredSelection {
     pub fn refresh(&mut self, reports: Vec<ScanReport>) {
         let mut next = Self::from_reports(reports);
         for tier in [CleanTier::Basic, CleanTier::Advanced] {
-            if self.cleaned != Some(tier) {
+            if !self.cleaned.contains(&tier) {
                 next.get_mut(tier).keep_choices_from(self.get(tier));
             }
         }

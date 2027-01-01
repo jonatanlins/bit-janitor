@@ -41,12 +41,20 @@ pub(super) fn measure(
     Ok(AppTotals {
         total: shared.saturating_add(user),
         // `XDG_DATA_HOME` can point outside the home directory.
-        in_home: if user_dir.starts_with(&paths.home_dir) {
+        in_home: if is_inside(&user_dir, &paths.home_dir) {
             user
         } else {
             0
         },
     })
+}
+
+/// Compares resolved paths, because either one can go through a symlink.
+pub(super) fn is_inside(dir: &Path, parent: &Path) -> bool {
+    match (fs::canonicalize(dir), fs::canonicalize(parent)) {
+        (Ok(dir), Ok(parent)) => dir.starts_with(parent),
+        _ => false,
+    }
 }
 
 fn list_dir(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -192,6 +200,7 @@ pub(super) fn pacman_bytes(local_db: &Path, entries: &[PathBuf]) -> Result<u64> 
         }
         let desc_path = package.join("desc");
         let desc = fs::read_to_string(&desc_path).map_err(|e| CleanerError::io(&desc_path, e))?;
+        // pacman leaves out `%SIZE%` when the package has no size.
         let size = desc
             .lines()
             .skip_while(|line| *line != "%SIZE%")
