@@ -41,6 +41,8 @@ nix develop --command cargo clippy --lib --bins --all-features -- \
 1. **Create a [Conventional Branch](https://conventionalbranch.org/) from `main`:**
    - `feature/<description>` (not `feat/`), `bugfix/<description>` / `fix/<description>`, `hotfix/<description>`, or `chore/<description>`.
    - Never commit or push directly to `main`, and don't create manual `release/` branches.
+   - Don't use tool or agent names as the prefix (`claude/`, `codex/`, `copilot/`).
+   - The only exception is the `release-please--branches--main--components--bit-janitor` branch. `release-please` has no option to change that name and needs it to create the release after the merge (see [googleapis/release-please#997](https://github.com/googleapis/release-please/issues/997)).
 2. **Open a PR targeting `main`:**
    - Use [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) for commits and the PR title (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `ci:`, or `feat!:` / `BREAKING CHANGE:`).
    - Because `main` uses squash merge, the PR title drives `release-please`.
