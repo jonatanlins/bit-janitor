@@ -1,0 +1,81 @@
+name: Rehearse macOS packaging
+on:
+  push:
+    branches: [claude/project-thread-qmm1k2]
+permissions:
+  contents: read
+jobs:
+  build-macos:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      TAG: v0.0.0-rehearsal
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SVG renderer for .icns generation
+        run: brew install librsvg
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-release
+
+      # The CLI and GUI builds write to the same path, so the CLI is packaged before the GUI build.
+      - name: Build, sign, and package headless CLI archives
+        run: |
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            TARGET="${ARCH}-apple-darwin"
+            BIN="target/${TARGET}/release/bit-janitor"
+            cargo build --release --locked --no-default-features --target "$TARGET"
+            lipo "$BIN" -verify_arch "${ARCH/aarch64/arm64}"
+            NAME="bit-janitor-cli-${TAG}-${ARCH}-macos"
+            STAGE="dist/${NAME}"
+            mkdir -p "$STAGE"
+            cp "$BIN" "$STAGE/bit-janitor"
+            codesign --force --sign - "$STAGE/bit-janitor"
+            cp LICENSE README.md "$STAGE/"
+            tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+          done
+
+      - name: Build GUI binaries
+        run: |
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            TARGET="${ARCH}-apple-darwin"
+            cargo build --release --locked --target "$TARGET"
+            lipo "target/${TARGET}/release/bit-janitor" -verify_arch "${ARCH/aarch64/arm64}"
+          done
+
+      - name: Assemble, sign, and package BitJanitor.app archives
+        run: |
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            TARGET="${ARCH}-apple-darwin"
+            export ARCH TARGET
+            bash packaging/macos/package-app.sh
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+      - name: Inspect archives
+        run: |
+          set -euo pipefail
+          ls -l dist
+          for a in aarch64 x86_64; do
+            d="$(mktemp -d)"; ditto -xk "dist/bit-janitor-v0.0.0-rehearsal-$a-macos.zip" "$d"
+            codesign --verify --deep --strict "$d/BitJanitor.app"
+            echo "gui $a: $(lipo -archs "$d/BitJanitor.app/Contents/MacOS/bit-janitor") $(stat -f%z "$d/BitJanitor.app/Contents/MacOS/bit-janitor")"
+            tar -xzf "dist/bit-janitor-cli-v0.0.0-rehearsal-$a-macos.tar.gz" -C "$d"
+            echo "cli $a: $(lipo -archs "$d"/bit-janitor-cli-*/bit-janitor) $(stat -f%z "$d"/bit-janitor-cli-*/bit-janitor)"
+          done
