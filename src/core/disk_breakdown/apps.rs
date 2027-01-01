@@ -146,7 +146,7 @@ pub(super) fn dpkg_bytes(runner: &dyn CommandRunner, entries: &[PathBuf]) -> Res
         .stdout
         .lines()
         .filter(|line| !line.starts_with("diversion by ") && !line.starts_with("local diversion "))
-        .filter_map(|line| line.rsplit_once(": "))
+        .filter_map(|line| line.split_once(": "))
         .flat_map(|(names, _)| names.split(", "))
         .map(str::to_string)
         .collect::<BTreeSet<_>>()

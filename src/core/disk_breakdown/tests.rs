@@ -93,14 +93,14 @@ fn hidden_menu_entries_are_not_apps() {
 
 #[test]
 fn dpkg_and_rpm_count_each_package_once() {
-    let entries = [PathBuf::from("/a.desktop"), PathBuf::from("/b.desktop")];
+    let entries = [PathBuf::from("/a.desktop"), PathBuf::from("/b: c.desktop")];
     let dpkg = MockCommandRunner::new()
         .on_command(
             "dpkg-query",
-            &["-S", "/a.desktop", "/b.desktop"],
+            &["-S", "/a.desktop", "/b: c.desktop"],
             Ok(CommandOutput::ok(
                 "local diversion from: /a.desktop\nlocal diversion to: /a.distrib\n\
-                 diversion by vlc from: /b.desktop\ngimp: /a.desktop\ngimp: /b.desktop\n",
+                 diversion by vlc from: /b: c.desktop\ngimp: /a.desktop\ngimp: /b: c.desktop\n",
             )),
         )
         .on_command(
