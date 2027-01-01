@@ -5,10 +5,10 @@ use crate::core::format::{
 };
 use crate::core::schedule::{RunOutcome, ScheduleHistoryEntry, ScheduleProfile};
 use crate::gui::state::{App, Message, ScheduleMessage};
-use crate::gui::views::components::BannerTone;
+use crate::gui::views::components::{BannerTone, pill_button};
 use crate::gui::{icons, theme};
 use chrono::{DateTime, Utc};
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Color, Element, Fill};
 
 pub(super) fn section(app: &App) -> Element<'_, Message> {
@@ -24,7 +24,7 @@ pub(super) fn section(app: &App) -> Element<'_, Message> {
     };
 
     container(column![history_header(app), body].spacing(14).width(Fill))
-        .padding(20)
+        .padding([20, 24])
         .width(Fill)
         .style(theme::card_style)
         .into()
@@ -33,33 +33,16 @@ pub(super) fn section(app: &App) -> Element<'_, Message> {
 fn history_header(app: &App) -> Element<'_, Message> {
     let count = app.schedule.history.len();
     let run_noun = if count == 1 { "run" } else { "runs" };
-    let count_pill = tone_pill(
-        format!("{count} {run_noun}"),
-        theme::PRIMARY,
-        theme::SURFACE_VARIANT,
-        theme::with_alpha(theme::PRIMARY, 0.3),
-        true,
-    );
-
-    let mut left = row![
-        icons::icon(icons::HISTORY, 18.0, theme::PRIMARY),
-        text("Cleanup History")
-            .size(15)
-            .font(theme::FONT_SANS_SEMIBOLD)
-            .color(theme::ON_SURFACE),
-        count_pill,
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
-
+    let mut left = row![text("History").size(17).font(theme::FONT_SANS_SEMIBOLD)]
+        .spacing(12)
+        .align_y(Alignment::Center);
     if count > 0 {
         left = left.push(
             text(format!(
-                "· {} total reclaimed",
+                "{} freed in {count} {run_noun}",
                 format_bytes(app.schedule.total_reclaimed_bytes())
             ))
-            .size(12)
-            .font(theme::FONT_MONO)
+            .size(15)
             .color(theme::ON_SURFACE_VARIANT),
         );
     }
@@ -73,52 +56,31 @@ fn history_header(app: &App) -> Element<'_, Message> {
             && !app.schedule.is_loading
             && !app.schedule.save_in_flight
             && !app.schedule.pending_save;
-        header = header.push(clear_history_button(
-            enabled,
-            app.schedule.is_clearing_history,
+        let label = if app.schedule.is_clearing_history {
+            "Clearing..."
+        } else {
+            "Clear history"
+        };
+        header = header.push(pill_button(
+            Some(icons::DELETE),
+            label,
+            enabled.then_some(Message::Schedule(ScheduleMessage::ClearHistory)),
         ));
     }
     header.into()
-}
-
-fn clear_history_button<'a>(enabled: bool, is_clearing: bool) -> Element<'a, Message> {
-    let icon_color = if enabled {
-        theme::ON_SURFACE
-    } else {
-        theme::OUTLINE
-    };
-    let label = if is_clearing {
-        "Clearing..."
-    } else {
-        "Clear History"
-    };
-    let mut btn = button(
-        row![
-            icons::icon(icons::DELETE, 13.0, icon_color),
-            text(label).size(12).font(theme::FONT_SANS_SEMIBOLD),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 12])
-    .style(theme::secondary_button);
-    if enabled {
-        btn = btn.on_press(Message::Schedule(ScheduleMessage::ClearHistory));
-    }
-    btn.into()
 }
 
 fn empty_history_state<'a>() -> Element<'a, Message> {
     container(
         column![
             icons::icon(icons::SCHEDULE, 26.0, theme::OUTLINE),
-            text("No scheduled cleanups recorded yet")
-                .size(14)
+            text("No automatic cleans yet")
+                .size(15)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::ON_SURFACE_VARIANT),
-            text("Enable automatic cleanup above or click Run Now to run your first cleanup.")
-                .size(12)
-                .color(theme::OUTLINE),
+            text("Turn on automatic clean, or use Run now for the first one.")
+                .size(14)
+                .color(theme::ON_SURFACE_VARIANT),
         ]
         .spacing(6)
         .align_x(Alignment::Center),
@@ -137,7 +99,7 @@ fn history_entry_card<'a>(
     let mut content = column![
         entry_top_row(entry, now),
         text(entry_summary_text(entry))
-            .size(12)
+            .size(14)
             .color(theme::ON_SURFACE_VARIANT)
             .width(Fill),
     ]
@@ -158,8 +120,8 @@ fn history_entry_card<'a>(
 fn entry_top_row<'a>(entry: &'a ScheduleHistoryEntry, now: DateTime<Utc>) -> Element<'a, Message> {
     let (icon_bytes, fg, bg, border) = outcome_visuals(entry.outcome);
     let profile_label = match entry.profile {
-        ScheduleProfile::Safe => "Safe Clean",
-        ScheduleProfile::Complete => "Complete Clean",
+        ScheduleProfile::Safe => "Safe",
+        ScheduleProfile::Complete => "Complete",
     };
     let reclaimed_color = if entry.total_bytes_reclaimed > 0 {
         theme::SECONDARY
@@ -169,20 +131,19 @@ fn entry_top_row<'a>(entry: &'a ScheduleHistoryEntry, now: DateTime<Utc>) -> Ele
 
     let primary_row = row![
         icons::icon(icon_bytes, 16.0, fg),
-        tone_pill(entry.outcome.label(), fg, bg, border, false),
+        tone_pill(entry.outcome.label(), fg, bg, border),
         text(format_timestamp_local(entry.started_at))
-            .size(13)
+            .size(15)
             .font(theme::FONT_SANS_MEDIUM)
             .color(theme::ON_SURFACE)
             .width(Fill),
         text(format_bytes(entry.total_bytes_reclaimed))
-            .size(13)
-            .font(theme::FONT_MONO_MEDIUM)
+            .size(15)
+            .font(theme::FONT_SANS_SEMIBOLD)
             .color(reclaimed_color),
         text(format_duration_ms(entry.duration_ms))
-            .size(11)
-            .font(theme::FONT_MONO)
-            .color(theme::OUTLINE),
+            .size(13)
+            .color(theme::ON_SURFACE_VARIANT),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -192,9 +153,8 @@ fn entry_top_row<'a>(entry: &'a ScheduleHistoryEntry, now: DateTime<Utc>) -> Ele
         muted_pill(entry.trigger.label()),
         muted_pill(profile_label),
         text(format_relative_ago(entry.started_at, now))
-            .size(11)
-            .font(theme::FONT_MONO)
-            .color(theme::OUTLINE),
+            .size(13)
+            .color(theme::ON_SURFACE_VARIANT),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -262,7 +222,7 @@ fn entry_errors_box(entry: &ScheduleHistoryEntry) -> Option<Element<'_, Message>
             row![
                 icons::icon(icons::WARNING, 14.0, tone.fg),
                 text(preview)
-                    .size(11)
+                    .size(13)
                     .font(theme::FONT_MONO)
                     .color(tone.fg)
                     .width(Fill),

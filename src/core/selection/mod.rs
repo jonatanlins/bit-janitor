@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod tests;
+mod tiers;
+
+pub use tiers::{CleanTier, TieredSelection};
 
 use crate::core::types::{ItemSelection, RiskLevel, ScanItem, ScanReport};
 use std::collections::{HashMap, HashSet};

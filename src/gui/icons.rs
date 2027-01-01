@@ -3,8 +3,6 @@ use iced::{Color, Element};
 
 pub const BRAND_CLEAN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M5 19l1-2.5L8.5 15.5 6 14.5 5 12l-1 2.5-2.5 1 2.5 1L5 19z"/><path d="M19 19l.7-1.8 1.8-.7-1.8-.7-.7-1.8-.7 1.8-1.8.7 1.8.7.7 1.8z"/></svg>"##;
 
-pub const RADAR: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5" fill="#FFFFFF"/><path d="M12 12l6.2-6.2"/></svg>"##;
-
 pub const TERMINAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l4 3-4 3"/><path d="M13 15h4"/></svg>"##;
 
 pub const DONUT_LARGE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5"/><path d="M16 12h5"/></svg>"##;
@@ -26,6 +24,8 @@ pub const HARD_DRIVE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewB
 pub const INFO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8" r="0.8" fill="#FFFFFF"/></svg>"##;
 
 pub const CHECK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"##;
+
+pub const CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg>"##;
 
 pub const VERIFIED_USER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>"##;
 
@@ -109,7 +109,6 @@ mod tests {
     fn all_ui_and_module_icons_are_valid_svg_documents() {
         let ui_icons: &[(&str, &[u8])] = &[
             ("BRAND_CLEAN", BRAND_CLEAN),
-            ("RADAR", RADAR),
             ("TERMINAL", TERMINAL),
             ("DONUT_LARGE", DONUT_LARGE),
             ("SCHEDULE", SCHEDULE),
@@ -121,6 +120,7 @@ mod tests {
             ("HARD_DRIVE", HARD_DRIVE),
             ("INFO", INFO),
             ("CHECK", CHECK),
+            ("CLOSE", CLOSE),
             ("VERIFIED_USER", VERIFIED_USER),
             ("WARNING", WARNING),
             ("ADMIN_SHIELD", ADMIN_SHIELD),

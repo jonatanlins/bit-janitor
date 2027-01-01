@@ -10,6 +10,7 @@ use crate::core::schedule::{
     ScheduleTrigger, ScheduledRunResult, SchedulerBackendKind, TimeOfDay, Weekday,
     compute_next_run, disable, load_config, save_config,
 };
+use crate::core::selection::CleanTier;
 use crate::core::types::{OptInKind, RiskLevel};
 use crate::gui::schedule_state::ScheduleEdit;
 use crate::gui::state::AnalyzerState;
@@ -27,10 +28,11 @@ fn make_test_app() -> App {
         phase: AppPhase::Idle,
         disk_usage: None,
         volume_info: Default::default(),
-        selection: CleanupSelection::empty(),
+        selection: TieredSelection::empty(),
+        disk_measurement: DiskMeasurement::default(),
         keep_generations: 5,
         older_than_days: None,
-        show_confirm_modal: false,
+        confirm_clean: None,
         show_close_during_clean_modal: false,
         active_scan_cancel: None,
         scan_id: 0,
@@ -1320,7 +1322,7 @@ fn navigation_reload_preserves_pending_save_error_and_retry_edits() {
     ))));
 
     // User switches away and disables the schedule; save fails.
-    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::BasicClean));
     let _ = app.update(Message::Schedule(ScheduleMessage::ToggleEnabled(false)));
     let rev = app.schedule.save_revision;
     let _ = app.update(Message::Schedule(ScheduleMessage::Saved {
@@ -1395,9 +1397,14 @@ fn run_now_executed_invalidates_smart_scan_and_cancels_in_flight_scan() {
         items: vec![ScanItem::new("item-1", "Stale file", "desc", 2048)],
         warnings: vec![],
     };
-    app.selection =
-        CleanupSelection::from_reports_with_selection(vec![report], &Default::default());
-    assert_eq!(app.selection.summary().selected_item_count, 1);
+    app.selection = TieredSelection::from_reports(vec![report]);
+    assert_eq!(
+        app.selection
+            .get(CleanTier::Basic)
+            .summary()
+            .selected_item_count,
+        1
+    );
 
     // Simulate an in-flight scan started before Run Now finishes.
     let old_cancel = CancelToken::new();
@@ -1414,7 +1421,13 @@ fn run_now_executed_invalidates_smart_scan_and_cancels_in_flight_scan() {
             reports: vec![],
         },
     ))));
-    assert_eq!(app.selection.summary().selected_item_count, 0);
+    assert_eq!(
+        app.selection
+            .get(CleanTier::Basic)
+            .summary()
+            .selected_item_count,
+        0
+    );
     assert!(old_cancel.is_cancelled());
     assert!(app.scan_id > 3);
     assert_eq!(app.phase, AppPhase::Scanning);
@@ -1436,7 +1449,7 @@ fn run_now_executed_invalidates_smart_scan_and_cancels_in_flight_scan() {
     app.active_scan_cancel = Some(closing_cancel.clone());
     app.schedule.close_after_save = true;
     app.schedule.is_running_now = true;
-    app.selection = CleanupSelection::empty();
+    app.selection = TieredSelection::empty();
     let entry2 = sample_entry("run-exec-2", RunOutcome::Success, 512, vec![]);
     let _ = app.update(Message::Schedule(ScheduleMessage::RunNowFinished(Ok(
         ScheduledRunResult::Executed {
@@ -1463,7 +1476,7 @@ fn navigation_load_captures_history_revision_after_run_now_and_clear_history() {
     ))));
     assert_eq!(app.schedule.history_revision, 1);
 
-    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::BasicClean));
     let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
     assert_eq!(app.schedule.load_started_history_rev, 1);
 
@@ -1477,7 +1490,7 @@ fn navigation_load_captures_history_revision_after_run_now_and_clear_history() {
     // Same after ClearHistory bumps history_revision.
     let _ = app.update(Message::Schedule(ScheduleMessage::HistoryCleared(Ok(()))));
     assert_eq!(app.schedule.history_revision, 2);
-    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::BasicClean));
     let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
     assert_eq!(app.schedule.load_started_history_rev, 2);
 
@@ -1549,9 +1562,14 @@ fn run_now_error_invalidates_smart_scan_and_preserves_error() {
         items: vec![ScanItem::new("item-1", "Stale file", "desc", 2048)],
         warnings: vec![],
     };
-    app.selection =
-        CleanupSelection::from_reports_with_selection(vec![report], &Default::default());
-    assert_eq!(app.selection.summary().selected_item_count, 1);
+    app.selection = TieredSelection::from_reports(vec![report]);
+    assert_eq!(
+        app.selection
+            .get(CleanTier::Basic)
+            .summary()
+            .selected_item_count,
+        1
+    );
 
     let old_cancel = CancelToken::new();
     app.phase = AppPhase::Scanning;
@@ -1568,7 +1586,13 @@ fn run_now_error_invalidates_smart_scan_and_preserves_error() {
             .as_deref()
             .is_some_and(|e| e.contains("history write failed"))
     );
-    assert_eq!(app.selection.summary().selected_item_count, 0);
+    assert_eq!(
+        app.selection
+            .get(CleanTier::Basic)
+            .summary()
+            .selected_item_count,
+        0
+    );
     assert!(old_cancel.is_cancelled());
     assert!(app.scan_id > 7);
     assert_eq!(app.phase, AppPhase::Scanning);
@@ -1627,7 +1651,7 @@ fn retry_save_replays_edits_onto_reloaded_config_so_profile_selection_is_not_dro
         profile: ScheduleProfile::Complete,
         ..initial
     };
-    let _ = app.update(Message::Navigate(NavPage::SmartScan));
+    let _ = app.update(Message::Navigate(NavPage::BasicClean));
     let _ = app.update(Message::Navigate(NavPage::ScheduledClean));
     let _ = app.update(Message::Schedule(ScheduleMessage::Loaded(Ok(
         sample_status(cli_complete.clone(), vec![]),

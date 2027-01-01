@@ -1,5 +1,4 @@
 use super::controls::{READ_ONLY_NOTICE, collapse_breadcrumbs, primary_action_label};
-use super::insights::INSIGHTS_SUBTITLE;
 use super::summary::{
     EMPTY_STATE_SUBTITLE, EMPTY_STATE_TITLE, build_breakdown_slices, skipped_mounts_note,
 };
@@ -34,7 +33,6 @@ fn gui_analyzer_copy_and_insights_contain_zero_deletion_suggestions() {
         READ_ONLY_EMPTY_CALLOUT,
         EMPTY_STATE_TITLE,
         EMPTY_STATE_SUBTITLE,
-        INSIGHTS_SUBTITLE,
         LARGEST_FILES_SUBTITLE,
     ];
 
@@ -101,7 +99,7 @@ fn primary_action_label_and_conditional_notes_match_state() {
 
     app.analyzer.report = Some(Arc::clone(&report));
     app.analyzer.target_input = report.root_path.to_string_lossy().into_owned();
-    assert_eq!(primary_action_label(&app), "Re-analyze");
+    assert_eq!(primary_action_label(&app), "Rescan");
 
     app.analyzer.target_input = "/var/log".to_string();
     assert_eq!(primary_action_label(&app), "Analyze");

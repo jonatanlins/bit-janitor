@@ -1,53 +1,36 @@
-use super::{section_header, stepper_btn, tone_pill};
 use crate::core::schedule::{ScheduleFrequency, TimeOfDay, Weekday};
 use crate::gui::state::{App, Message, ScheduleMessage};
-use crate::gui::{icons, theme};
-use iced::widget::{button, column, container, row, rule, text};
+use crate::gui::theme;
+use crate::gui::views::components::stepper;
+use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Fill};
 
 const TIME_PRESETS: &[(TimeOfDay, &str)] = &[
-    (TimeOfDay { hour: 3, minute: 0 }, "03:00 · Night"),
-    (TimeOfDay { hour: 9, minute: 0 }, "09:00 · Morning"),
+    (TimeOfDay { hour: 3, minute: 0 }, "03:00"),
+    (TimeOfDay { hour: 9, minute: 0 }, "09:00"),
     (
         TimeOfDay {
             hour: 13,
             minute: 0,
         },
-        "13:00 · Midday",
+        "13:00",
     ),
     (
         TimeOfDay {
             hour: 21,
             minute: 0,
         },
-        "21:00 · Evening",
+        "21:00",
     ),
 ];
 
 pub(super) fn section(app: &App) -> Element<'_, Message> {
-    let preview = tone_pill(
-        app.schedule.config.cadence_summary(),
-        theme::PRIMARY,
-        theme::SURFACE_VARIANT,
-        theme::with_alpha(theme::PRIMARY, 0.3),
-        true,
-    );
-
-    let mut body = column![
-        section_header(icons::EVENT_REPEAT, "Schedule Frequency", Some(preview)),
-        frequency_row(app),
-    ]
-    .spacing(16)
-    .width(Fill);
-
+    let mut body = column![super::section_header("When", None), frequency_row(app)].spacing(16);
     if let Some(day_picker) = day_picker_row(app) {
         body = body.push(day_picker);
     }
-
-    body = body.push(rule::horizontal(1)).push(time_row(app));
-
-    container(body)
-        .padding(20)
+    container(body.push(time_row(app)))
+        .padding([20, 24])
         .width(Fill)
         .style(theme::card_style)
         .into()
@@ -60,8 +43,8 @@ fn frequency_row(app: &App) -> Element<'_, Message> {
     let mut pills = row![].spacing(8).align_y(Alignment::Center);
     for &freq in ScheduleFrequency::all() {
         let active = current == freq;
-        let mut btn = button(text(freq.label()).size(12).font(theme::FONT_SANS_SEMIBOLD))
-            .padding([6, 14])
+        let mut btn = button(text(freq.label()).size(14).font(theme::FONT_SANS_MEDIUM))
+            .padding([9, 16])
             .style(theme::pill_filter_button(active));
         if interactive {
             btn = btn.on_press(Message::Schedule(ScheduleMessage::SetFrequency(freq)));
@@ -94,10 +77,10 @@ fn weekday_row(app: &App) -> Element<'_, Message> {
         let active = current == day;
         let mut btn = button(
             text(day.short_label())
-                .size(12)
-                .font(theme::FONT_SANS_SEMIBOLD),
+                .size(14)
+                .font(theme::FONT_SANS_MEDIUM),
         )
-        .padding([6, 12])
+        .padding([9, 15])
         .style(theme::pill_filter_button(active));
         if interactive {
             btn = btn.on_press(Message::Schedule(ScheduleMessage::SetWeekday(day)));
@@ -115,35 +98,22 @@ fn month_day_row(app: &App) -> Element<'_, Message> {
     let day = app.schedule.config.day_of_month;
     let interactive = !app.schedule.is_loading && !app.schedule.is_running_now;
 
-    let stepper = container(
-        row![
-            stepper_btn(
-                "-",
-                interactive && day > 1,
-                Message::Schedule(ScheduleMessage::AdjustDayOfMonth(-1)),
-            ),
-            text(format_ordinal_day(day))
-                .size(13)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(theme::ON_SURFACE),
-            stepper_btn(
-                "+",
-                interactive && day < 28,
-                Message::Schedule(ScheduleMessage::AdjustDayOfMonth(1)),
-            ),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([4, 6])
-    .style(theme::stepper_pill_style);
+    let step = |allowed: bool, delta| {
+        (interactive && allowed)
+            .then_some(Message::Schedule(ScheduleMessage::AdjustDayOfMonth(delta)))
+    };
+    let day_stepper = stepper(
+        format_ordinal_day(day),
+        step(day > 1, -1),
+        step(day < 28, 1),
+    );
 
     column![
         field_label("Day of month"),
         row![
-            stepper,
-            text("Days 1–28 ensure reliable runs every month")
-                .size(12)
+            day_stepper,
+            text("Days 1 to 28 exist in every month")
+                .size(14)
                 .color(theme::ON_SURFACE_VARIANT),
         ]
         .spacing(12)
@@ -163,8 +133,8 @@ fn time_row(app: &App) -> Element<'_, Message> {
     let mut controls = row![].spacing(8).align_y(Alignment::Center);
     for &(preset, label) in TIME_PRESETS {
         let active = current == preset;
-        let mut btn = button(text(label).size(12).font(theme::FONT_SANS_MEDIUM))
-            .padding([6, 12])
+        let mut btn = button(text(label).size(14).font(theme::FONT_SANS_MEDIUM))
+            .padding([9, 15])
             .style(theme::pill_filter_button(active));
         if interactive {
             btn = btn.on_press(Message::Schedule(ScheduleMessage::SetTime(preset)));
@@ -172,12 +142,10 @@ fn time_row(app: &App) -> Element<'_, Message> {
         controls = controls.push(btn);
     }
 
-    controls = controls
-        .push(time_stepper(current, interactive))
-        .push(text("Local time").size(11).color(theme::OUTLINE));
+    controls = controls.push(time_stepper(current, interactive));
 
     column![
-        field_label("Time of day"),
+        field_label("Local time"),
         controls.wrap().vertical_spacing(8),
     ]
     .spacing(8)
@@ -186,52 +154,20 @@ fn time_row(app: &App) -> Element<'_, Message> {
 }
 
 fn time_stepper<'a>(time: TimeOfDay, interactive: bool) -> Element<'a, Message> {
-    container(
-        row![
-            stepper_btn(
-                "-",
-                interactive,
-                Message::Schedule(ScheduleMessage::AdjustHour(-1)),
-            ),
-            text(format!("{:02}", time.hour))
-                .size(13)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(theme::ON_SURFACE),
-            stepper_btn(
-                "+",
-                interactive,
-                Message::Schedule(ScheduleMessage::AdjustHour(1)),
-            ),
-            text(":")
-                .size(13)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(theme::ON_SURFACE_VARIANT),
-            stepper_btn(
-                "-",
-                interactive,
-                Message::Schedule(ScheduleMessage::AdjustMinute(-15)),
-            ),
-            text(format!("{:02}", time.minute))
-                .size(13)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(theme::ON_SURFACE),
-            stepper_btn(
-                "+",
-                interactive,
-                Message::Schedule(ScheduleMessage::AdjustMinute(15)),
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([4, 8])
-    .style(theme::stepper_pill_style)
+    let hour = |delta| interactive.then_some(Message::Schedule(ScheduleMessage::AdjustHour(delta)));
+    let minute =
+        |delta| interactive.then_some(Message::Schedule(ScheduleMessage::AdjustMinute(delta)));
+    row![
+        stepper(format!("{:02} h", time.hour), hour(-1), hour(1)),
+        stepper(format!("{:02} min", time.minute), minute(-15), minute(15)),
+    ]
+    .spacing(8)
     .into()
 }
 
 fn field_label<'a>(label: &'static str) -> Element<'a, Message> {
     text(label)
-        .size(12)
+        .size(14)
         .font(theme::FONT_SANS_MEDIUM)
         .color(theme::ON_SURFACE_VARIANT)
         .into()

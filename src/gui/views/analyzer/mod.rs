@@ -7,8 +7,12 @@ mod tests;
 
 use crate::core::analyzer::{AnalysisReport, AnalyzerNode};
 use crate::gui::state::{App, Message};
-use iced::widget::{column, container, scrollable};
-use iced::{Element, Fill};
+use iced::widget::{column, container, row};
+use iced::{Element, Fill, FillPortion};
+
+const GAP: f32 = 14.0;
+
+pub(crate) use controls::primary_action_label;
 
 pub(super) const READ_ONLY_EMPTY_CALLOUT: &str = "Read-Only Boundary: BitJanitor inspects filesystem metadata without altering files on disk. Use Copy Path or Reveal to inspect directories manually in your file manager.";
 
@@ -20,29 +24,28 @@ pub(super) fn focused_node<'a>(app: &App, report: &'a AnalysisReport) -> &'a Ana
 }
 
 fn report_body<'a>(app: &'a App, report: &'a AnalysisReport) -> Element<'a, Message> {
-    let mut sections = column![
-        controls::breadcrumb_bar(app, report),
-        summary::report_summary_section(app, report),
-    ]
-    .spacing(16)
-    .width(Fill);
-
-    if let Some(insights_el) = insights::insights_section(app) {
-        sections = sections.push(insights_el);
-    }
-
-    sections = sections.push(table::entries_section(app, report));
-
+    let entries = table::entries_section(app, report);
+    let breakdown: Element<'a, Message> = match insights::insights_column(app) {
+        Some(insights) => row![
+            container(entries).width(FillPortion(13)),
+            container(insights).width(FillPortion(5)),
+        ]
+        .spacing(GAP)
+        .into(),
+        None => entries,
+    };
+    let mut sections = column![summary::report_summary_section(app, report), breakdown]
+        .spacing(GAP)
+        .width(Fill);
     if let Some(largest_el) = table::largest_files_section(app, report) {
         sections = sections.push(largest_el);
     }
-
     sections.into()
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let mut body = column![controls::target_controls_card(app)]
-        .spacing(16)
+    let mut body = column![controls::target_controls(app)]
+        .spacing(GAP)
         .width(Fill);
 
     if let Some(banners) = summary::status_banners(app) {
@@ -54,14 +57,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else if let Some(report) = &app.analyzer.report {
         body = body.push(report_body(app, report));
     } else {
-        body = body.push(summary::empty_state_card(app));
+        body = body.push(summary::empty_state_card());
     }
 
-    let scroll = scrollable(container(body).padding(24).width(Fill))
-        .width(Fill)
-        .height(Fill);
-
-    column![controls::top_bar_section(app), scroll]
+    crate::gui::views::components::scroll_area(container(body).padding(24).width(Fill))
         .width(Fill)
         .height(Fill)
         .into()

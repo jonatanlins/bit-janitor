@@ -3,7 +3,7 @@ use crate::core::schedule::{
     RunOutcome, ScheduleConfig, ScheduleHistoryEntry, ScheduleStatus, ScheduledRunResult,
     compute_next_run, local_datetime_on,
 };
-use crate::core::selection::CleanupSelection;
+use crate::core::selection::TieredSelection;
 use crate::core::sys::primary_disk_usage;
 use crate::gui::schedule_state::ScheduleEdit;
 use crate::gui::state::{
@@ -302,8 +302,8 @@ impl App {
     }
 
     fn invalidate_or_refresh_smart_scan_after_scheduled_clean(&mut self) -> Task<Message> {
-        self.selection = CleanupSelection::empty();
-        self.show_confirm_modal = false;
+        self.selection = TieredSelection::empty();
+        self.confirm_clean = None;
         let cancelled_active = self.active_scan_cancel.is_some();
         self.cancel_active_scan();
         if !cancelled_active {

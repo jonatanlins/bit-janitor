@@ -27,6 +27,8 @@
     &middot;
     <a href="https://github.com/jonatanlins/bit-janitor/issues/new?labels=enhancement&template=feature-request.md">Request Feature</a>
   </p>
+
+  <img src="assets/screenshot.png" alt="BitJanitor Basic clean page with junk to remove and a disk usage chart" width="860">
 </div>
 
 <!-- TABLE OF CONTENTS -->
@@ -109,7 +111,7 @@ For **NixOS / `nix-darwin` flake modules**, **overlays**, **macOS `.zip` / Homeb
 <!-- USAGE EXAMPLES -->
 ## Usage
 
-Launch the desktop GUI by running `bit-janitor` with no arguments (or open **BitJanitor** from your app launcher). Use **Smart Scan** for curated cleanup or **Disk Analyzer** for interactive, strictly read-only directory drill-down (`Disk Size` vs `Apparent` toggle, breakdown bar, observational Space Insights, and `Copy Path` / `Reveal` helpers).
+Launch the desktop GUI by running `bit-janitor` with no arguments (or open **BitJanitor** from your app launcher). Use **Basic clean** for low-risk junk such as caches and trash, **Advanced clean** to review medium- and high-risk items one by one, or **Disk Analyzer** for interactive, strictly read-only directory drill-down (`Disk Size` vs `Apparent` toggle, breakdown bar, observational insights, and `Copy path` / `Open folder` helpers).
 
 Common CLI commands:
 
@@ -197,7 +199,7 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev sh
 
 Distributed under the MIT License. See [`LICENSE`](LICENSE) for more information.
 
-GUI builds also bundle static IBM Plex Sans and IBM Plex Mono fonts under the [SIL Open Font License 1.1](assets/fonts/OFL-IBM-Plex.txt).
+GUI builds also bundle static [Inter](assets/fonts/OFL-Inter.txt) and [IBM Plex Mono](assets/fonts/OFL-IBM-Plex.txt) fonts under the SIL Open Font License 1.1.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -215,7 +217,7 @@ Project Link: [https://github.com/jonatanlins/bit-janitor](https://github.com/jo
 
 * [Iced](https://iced.rs/) — Cross-platform GUI library for Rust
 * [clap](https://docs.rs/clap/latest/clap/) — Command-line argument parser
-* [IBM Plex](assets/fonts/OFL-IBM-Plex.txt) — Bundled sans and monospace fonts (SIL OFL-1.1)
+* [Inter](assets/fonts/OFL-Inter.txt) and [IBM Plex Mono](assets/fonts/OFL-IBM-Plex.txt) — Bundled fonts (SIL OFL-1.1)
 * [Best-README-Template](https://github.com/othneildrew/Best-README-Template) — README structure
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>

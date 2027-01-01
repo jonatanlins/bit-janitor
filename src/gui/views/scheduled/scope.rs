@@ -1,22 +1,22 @@
-use super::{muted_pill, section_header, stepper_btn, tone_pill};
+use super::{muted_pill, section_header};
 use crate::core::command::HostPlatform;
 use crate::core::schedule::{EligibleModuleInfo, ScheduleProfile};
 use crate::core::types::{OptInKind, RiskLevel};
 use crate::gui::state::{App, Message, ScheduleMessage};
-use crate::gui::views::components::risk_badge;
+use crate::gui::views::components::{risk_badge, segmented, stepper};
 use crate::gui::{icons, theme};
-use iced::widget::{button, checkbox, column, container, row, rule, space, text};
+use iced::widget::{Column, button, checkbox, column, container, row, space, text};
 use iced::{Alignment, Element, Fill, FillPortion};
 
 const MIN_KEEP_COUNT: usize = 1;
 const MAX_KEEP_COUNT: usize = 50;
 
 const AGE_PRESETS: &[(Option<u64>, &str)] = &[
-    (None, "Off"),
-    (Some(7), "7d"),
-    (Some(14), "14d"),
-    (Some(30), "30d"),
-    (Some(90), "90d"),
+    (None, "Any age"),
+    (Some(7), "7 days"),
+    (Some(14), "14 days"),
+    (Some(30), "30 days"),
+    (Some(90), "90 days"),
 ];
 
 struct ProfileCardSpec {
@@ -26,41 +26,38 @@ struct ProfileCardSpec {
     description: &'static str,
 }
 
-pub(super) fn section(app: &App) -> Element<'_, Message> {
+fn card<'a>(body: Column<'a, Message>) -> Element<'a, Message> {
+    container(body.spacing(16))
+        .padding([20, 24])
+        .width(Fill)
+        .style(theme::card_style)
+        .into()
+}
+
+pub(super) fn profile_section(app: &App) -> Element<'_, Message> {
+    card(column![
+        section_header("What to clean", None),
+        profile_cards_row(app),
+    ])
+}
+
+pub(super) fn options_section(app: &App) -> Element<'_, Message> {
     let active = app.schedule.active_module_count();
     let total = app.schedule.eligible_modules.len();
-    let badge = tone_pill(
-        format!("{active} of {total} active"),
-        theme::ON_SURFACE_VARIANT,
-        theme::SURFACE_CONTAINER_LOW,
-        theme::OUTLINE_VARIANT,
-        true,
-    );
-
+    let count = text(format!("{active} of {total} on"))
+        .size(15)
+        .color(theme::ON_SURFACE_VARIANT);
     let mut body = column![
-        section_header(icons::VERIFIED_USER, "What to Clean", Some(badge)),
-        profile_cards_row(app),
-    ]
-    .spacing(16)
-    .width(Fill);
-
+        section_header("Categories", Some(count.into())),
+        modules_section(app),
+    ];
     if let Some(retention) = retention_row(app) {
         body = body.push(retention);
     }
     if let Some(opt_ins) = opt_ins_section(app) {
         body = body.push(opt_ins);
     }
-
-    body = body
-        .push(rule::horizontal(1))
-        .push(modules_section(app))
-        .push(safety_footer());
-
-    container(body)
-        .padding(20)
-        .width(Fill)
-        .style(theme::card_style)
-        .into()
+    card(body.push(safety_footer()))
 }
 
 fn profile_cards_row(app: &App) -> Element<'_, Message> {
@@ -72,9 +69,9 @@ fn profile_cards_row(app: &App) -> Element<'_, Message> {
         interactive,
         ProfileCardSpec {
             profile: ScheduleProfile::Safe,
-            title: "Safe Clean",
+            title: "Safe",
             risk: RiskLevel::Safe,
-            description: "Low-risk caches and temporary files only (dev caches, temp files, user package caches, Nix store GC). Keeps Trash, containers, and generations untouched.",
+            description: "Caches, temporary files, and unused Nix store paths. Keeps the trash, containers, and generations.",
         },
     );
     let complete_card = profile_card(
@@ -82,9 +79,9 @@ fn profile_cards_row(app: &App) -> Element<'_, Message> {
         interactive,
         ProfileCardSpec {
             profile: ScheduleProfile::Complete,
-            title: "Complete Clean",
+            title: "Complete",
             risk: RiskLevel::Moderate,
-            description: "All Safe items plus Trash, unused container images & build cache, stale Nix GC roots, and old Home Manager generations.",
+            description: "Also empties the trash and removes unused container images, old Nix build links, and old Home Manager generations.",
         },
     );
 
@@ -100,13 +97,13 @@ fn profile_card<'a>(
     spec: ProfileCardSpec,
 ) -> Element<'a, Message> {
     let radio_content: Element<'a, Message> = if selected {
-        icons::icon(icons::CHECK, 11.0, theme::ON_PRIMARY)
+        icons::icon(icons::CHECK, 14.0, theme::ON_PRIMARY)
     } else {
         space::horizontal().into()
     };
     let radio = container(radio_content)
-        .width(18)
-        .height(18)
+        .width(24)
+        .height(24)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(theme::radio_dot_style(selected));
@@ -114,7 +111,7 @@ fn profile_card<'a>(
     let header = row![
         radio,
         text(spec.title)
-            .size(14)
+            .size(15)
             .font(theme::FONT_SANS_SEMIBOLD)
             .color(theme::ON_SURFACE),
         space::horizontal(),
@@ -128,14 +125,14 @@ fn profile_card<'a>(
         column![
             header,
             text(spec.description)
-                .size(12)
+                .size(14)
                 .color(theme::ON_SURFACE_VARIANT)
                 .width(Fill),
         ]
         .spacing(8)
         .width(Fill),
     )
-    .padding(14)
+    .padding([18, 20])
     .width(FillPortion(1))
     .style(theme::profile_card_button(selected));
 
@@ -160,8 +157,8 @@ fn retention_row(app: &App) -> Option<Element<'_, Message>> {
     let keep = app.schedule.config.retention.keep_generations.unwrap_or(5);
 
     let controls = row![
-        labeled_control("Retention:", keep_stepper(keep, interactive)),
-        labeled_control("Older than:", age_preset_buttons(app, interactive)),
+        labeled_control("Keep the newest", keep_stepper(keep, interactive)),
+        labeled_control("Older than", age_preset_buttons(app, interactive)),
     ]
     .spacing(16)
     .align_y(Alignment::Center)
@@ -171,8 +168,8 @@ fn retention_row(app: &App) -> Option<Element<'_, Message>> {
     let mut content = column![controls].spacing(8).width(Fill);
     if app.schedule.config.profile == ScheduleProfile::Safe {
         content = content.push(
-            text("Applies in Complete Clean")
-                .size(11)
+            text("Only used by the Complete clean")
+                .size(13)
                 .color(theme::OUTLINE)
                 .width(Fill),
         );
@@ -190,7 +187,7 @@ fn retention_row(app: &App) -> Option<Element<'_, Message>> {
 fn labeled_control<'a>(label: &'static str, control: Element<'a, Message>) -> Element<'a, Message> {
     row![
         text(label)
-            .size(12)
+            .size(14)
             .font(theme::FONT_SANS_MEDIUM)
             .color(theme::ON_SURFACE_VARIANT),
         control,
@@ -201,29 +198,16 @@ fn labeled_control<'a>(label: &'static str, control: Element<'a, Message>) -> El
 }
 
 fn keep_stepper<'a>(keep: usize, interactive: bool) -> Element<'a, Message> {
-    container(
-        row![
-            stepper_btn(
-                "-",
-                interactive && keep > MIN_KEEP_COUNT,
-                Message::Schedule(ScheduleMessage::AdjustKeepGenerations(-1)),
-            ),
-            text(format!("Keep newest {keep} generations"))
-                .size(12)
-                .font(theme::FONT_MONO)
-                .color(theme::ON_SURFACE),
-            stepper_btn(
-                "+",
-                interactive && keep < MAX_KEEP_COUNT,
-                Message::Schedule(ScheduleMessage::AdjustKeepGenerations(1)),
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+    let step = |allowed: bool, delta| {
+        (interactive && allowed).then_some(Message::Schedule(
+            ScheduleMessage::AdjustKeepGenerations(delta),
+        ))
+    };
+    stepper(
+        format!("{keep} generations"),
+        step(keep > MIN_KEEP_COUNT, -1),
+        step(keep < MAX_KEEP_COUNT, 1),
     )
-    .padding([4, 6])
-    .style(theme::stepper_pill_style)
-    .into()
 }
 
 fn custom_age_label(current: Option<u64>) -> Option<String> {
@@ -231,30 +215,24 @@ fn custom_age_label(current: Option<u64>) -> Option<String> {
     if AGE_PRESETS.iter().any(|&(preset, _)| preset == current) {
         None
     } else {
-        Some(format!("{days}d (custom)"))
+        Some(if days == 1 {
+            "1 day".to_string()
+        } else {
+            format!("{days} days")
+        })
     }
 }
 
 fn age_preset_buttons(app: &App, interactive: bool) -> Element<'_, Message> {
     let current = app.schedule.config.retention.older_than_days;
-    let mut buttons = row![].spacing(6).align_y(Alignment::Center);
-    for &(preset, label) in AGE_PRESETS {
-        let active = current == preset;
-        let mut btn = button(text(label).size(12).font(theme::FONT_SANS_MEDIUM))
-            .padding([4, 10])
-            .style(theme::pill_filter_button(active));
-        if interactive {
-            btn = btn.on_press(Message::Schedule(ScheduleMessage::SetOlderThanDays(preset)));
-        }
-        buttons = buttons.push(btn);
-    }
-    if let Some(label) = custom_age_label(current) {
-        let custom = button(text(label).size(12).font(theme::FONT_SANS_MEDIUM))
-            .padding([4, 10])
-            .style(theme::pill_filter_button(true));
-        buttons = buttons.push(custom);
-    }
-    buttons.into()
+    let presets = AGE_PRESETS.iter().map(|&(preset, label)| {
+        (
+            label.to_string(),
+            current == preset,
+            interactive.then_some(Message::Schedule(ScheduleMessage::SetOlderThanDays(preset))),
+        )
+    });
+    segmented(presets.chain(custom_age_label(current).map(|label| (label, true, None))))
 }
 
 fn opt_ins_section(app: &App) -> Option<Element<'_, Message>> {
@@ -301,8 +279,8 @@ fn opt_ins_section(app: &App) -> Option<Element<'_, Message>> {
 
     Some(
         column![
-            text("Optional Extras")
-                .size(12)
+            text("Extras")
+                .size(14)
                 .font(theme::FONT_SANS_MEDIUM)
                 .color(theme::ON_SURFACE_VARIANT),
             chips.wrap().vertical_spacing(8),
@@ -323,7 +301,7 @@ fn opt_in_item<'a>(
     let enabled = app.schedule.has_opt_in(kind);
     let mut cb = checkbox(enabled)
         .label(label)
-        .text_size(12)
+        .text_size(15)
         .style(theme::checkbox_style);
     if interactive {
         cb = cb.on_toggle(move |val| {
@@ -345,19 +323,12 @@ fn modules_section(app: &App) -> Element<'_, Message> {
     let modules = &app.schedule.eligible_modules;
     if modules.is_empty() {
         return text("No eligible unprivileged modules detected on this host.")
-            .size(13)
+            .size(15)
             .color(theme::ON_SURFACE_VARIANT)
             .into();
     }
 
-    let mut grid = column![
-        text("Eligible Modules")
-            .size(12)
-            .font(theme::FONT_SANS_MEDIUM)
-            .color(theme::ON_SURFACE_VARIANT),
-    ]
-    .spacing(10)
-    .width(Fill);
+    let mut grid = column![].spacing(10).width(Fill);
 
     for chunk in modules.chunks(2) {
         let mut r = row![].spacing(10).width(Fill);
@@ -427,7 +398,7 @@ fn module_chip_meta<'a>(
 
     column![
         text(&module.short_name)
-            .size(13)
+            .size(15)
             .font(theme::FONT_SANS_MEDIUM)
             .color(name_color)
             .width(Fill),
@@ -441,8 +412,8 @@ fn module_chip_meta<'a>(
 fn safety_footer<'a>() -> Element<'a, Message> {
     row![
         icons::icon(icons::VERIFIED_USER, 15.0, theme::SECONDARY),
-        text("Scheduled runs execute unattended without administrator prompts. Root-only system cleanups remain available in manual Smart Scan.")
-            .size(12)
+        text("Scheduled cleans never ask for a password. System items that need one stay in Basic clean and Advanced clean.")
+            .size(14)
             .color(theme::ON_SURFACE_VARIANT)
             .width(Fill),
     ]
@@ -467,11 +438,8 @@ mod tests {
 
     #[test]
     fn custom_age_label_formats_non_preset_days() {
-        assert_eq!(custom_age_label(Some(60)).as_deref(), Some("60d (custom)"));
-        assert_eq!(custom_age_label(Some(1)).as_deref(), Some("1d (custom)"));
-        assert_eq!(
-            custom_age_label(Some(365)).as_deref(),
-            Some("365d (custom)")
-        );
+        assert_eq!(custom_age_label(Some(60)).as_deref(), Some("60 days"));
+        assert_eq!(custom_age_label(Some(1)).as_deref(), Some("1 day"));
+        assert_eq!(custom_age_label(Some(365)).as_deref(), Some("365 days"));
     }
 }

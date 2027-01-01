@@ -1,31 +1,35 @@
 mod retention;
 mod table;
 
-use super::components::{BannerTone, category_badge, privilege_badge, risk_badge, top_bar};
+use super::components::{BannerTone, pill_button, privilege_badge, risk_badge, top_bar};
+use super::nav::{tier_label, tier_page};
 use crate::core::format::format_bytes;
+use crate::core::selection::CleanTier;
 use crate::core::types::ScanReport;
-use crate::gui::state::{App, Message, NavPage};
+use crate::gui::state::{App, Message};
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Element, Fill};
+use iced::{Alignment, Element, Fill, Padding};
 
-fn missing_report_view<'a>() -> Element<'a, Message> {
+fn missing_report_view<'a>(tier: CleanTier) -> Element<'a, Message> {
     container(
         column![
             button(
                 row![
                     icons::icon(icons::ARROW_LEFT, 14.0, theme::ON_SURFACE),
-                    text("Smart Scan").size(13).font(theme::FONT_SANS_MEDIUM),
+                    text(tier_label(tier))
+                        .size(15)
+                        .font(theme::FONT_SANS_MEDIUM),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
             )
             .padding([7, 12])
             .style(theme::secondary_button)
-            .on_press(Message::Navigate(NavPage::SmartScan)),
+            .on_press(Message::Navigate(tier_page(tier))),
             container(
-                text("No scan data yet for this category. Click Rescan on Smart Scan.")
-                    .size(14)
+                text("No scan data yet for this category. Click Rescan.")
+                    .size(15)
                     .color(theme::ON_SURFACE_VARIANT),
             )
             .padding(20)
@@ -40,87 +44,111 @@ fn missing_report_view<'a>() -> Element<'a, Message> {
     .into()
 }
 
-fn title_row<'a>(report: &'a ScanReport) -> Element<'a, Message> {
-    let back_btn = button(
-        row![
-            icons::icon(icons::ARROW_LEFT, 14.0, theme::ON_SURFACE),
-            text("Smart Scan").size(12).font(theme::FONT_SANS_MEDIUM),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([6, 10])
-    .style(theme::secondary_button)
-    .on_press(Message::Navigate(NavPage::SmartScan));
+fn title_row<'a>(tier: CleanTier, report: &'a ScanReport) -> Element<'a, Message> {
+    let back_btn =
+        button(container(icons::icon(icons::ARROW_LEFT, 18.0, theme::ON_SURFACE)).center(Fill))
+            .width(44)
+            .height(44)
+            .padding(0)
+            .style(theme::secondary_button)
+            .on_press(Message::Navigate(tier_page(tier)));
 
-    let mut row_el = row![
+    let mut title = row![
         back_btn,
         text(&report.module_name)
-            .size(19)
-            .font(theme::FONT_SANS_SEMIBOLD)
-            .color(theme::ON_SURFACE),
-        category_badge(report.category),
+            .size(26)
+            .font(theme::FONT_SANS_SEMIBOLD),
         risk_badge(report.risk_level),
     ]
-    .spacing(10)
+    .spacing(12)
     .align_y(Alignment::Center);
-
     if report.requires_root {
-        row_el = row_el.push(privilege_badge());
+        title = title.push(privilege_badge());
     }
-    row_el.into()
+    title.into()
 }
 
 fn detail_top_bar<'a>(
     app: &'a App,
+    tier: CleanTier,
     report: &'a ScanReport,
-    selected_bytes: u64,
 ) -> Element<'a, Message> {
-    let mut select_all_btn = button(text("Select All").size(13).font(theme::FONT_SANS_SEMIBOLD))
-        .padding([7, 14])
-        .style(theme::secondary_button);
-    let mut clear_btn = button(text("Clear").size(13).font(theme::FONT_SANS_SEMIBOLD))
-        .padding([7, 14])
-        .style(theme::secondary_button);
-
-    if !app.is_busy() && report.available && !report.items.is_empty() {
-        select_all_btn =
-            select_all_btn.on_press(Message::SelectAllCategory(report.module_id.clone()));
-        clear_btn = clear_btn.on_press(Message::ClearCategory(report.module_id.clone()));
-    }
-
+    let editable = !app.is_busy() && report.available && !report.items.is_empty();
+    let id = || report.module_id.clone();
     top_bar(
         column![
             row![
-                title_row(report),
+                title_row(tier, report),
                 space::horizontal(),
-                row![
-                    text(format!("Selected: ~{}", format_bytes(selected_bytes)))
-                        .size(13)
-                        .font(theme::FONT_MONO_MEDIUM)
-                        .color(theme::PRIMARY),
-                    select_all_btn,
-                    clear_btn,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                pill_button(
+                    None,
+                    "Clear",
+                    editable.then(|| Message::ClearCategory(tier, id())),
+                ),
+                pill_button(
+                    None,
+                    "Select all",
+                    editable.then(|| Message::SelectAllCategory(tier, id())),
+                ),
             ]
-            .align_y(Alignment::Center)
-            .width(Fill),
+            .spacing(8)
+            .align_y(Alignment::Center),
             text(&report.module_description)
-                .size(13)
+                .size(15)
                 .color(theme::ON_SURFACE_VARIANT),
         ]
-        .spacing(8)
-        .width(Fill),
+        .spacing(10),
     )
+}
+
+/// Total of the whole page, because the clean covers every category selected in it.
+fn selection_bar(app: &App, tier: CleanTier) -> Element<'_, Message> {
+    let summary = app.selection.get(tier).summary();
+    let noun = if summary.selected_item_count == 1 {
+        "item"
+    } else {
+        "items"
+    };
+    let action = button(
+        container(
+            text("Review and clean")
+                .size(16)
+                .font(theme::FONT_SANS_SEMIBOLD),
+        )
+        .center_y(Fill),
+    )
+    .height(50)
+    .padding([0, 26])
+    .style(theme::light_button)
+    .on_press_maybe(
+        (!app.is_busy() && summary.selected_item_count > 0)
+            .then_some(Message::OpenCleanModal(tier)),
+    );
+    container(
+        row![
+            text(format!(
+                "{} {noun} selected in {}, {}",
+                summary.selected_item_count,
+                tier_label(tier),
+                format_bytes(summary.selected_bytes)
+            ))
+            .size(16)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .width(Fill),
+            action,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding::new(12.0).left(24.0))
+    .style(theme::card_style)
+    .into()
 }
 
 fn warnings_banner<'a>(warnings: &'a [String]) -> Element<'a, Message> {
     let tone = BannerTone::warning();
     let mut warn_col = column![].spacing(4);
     for warning in warnings {
-        warn_col = warn_col.push(text(format!("Warning: {warning}")).size(13).color(tone.fg));
+        warn_col = warn_col.push(text(format!("Warning: {warning}")).size(15).color(tone.fg));
     }
     container(
         row![icons::icon(icons::WARNING, 18.0, tone.fg), warn_col]
@@ -133,17 +161,17 @@ fn warnings_banner<'a>(warnings: &'a [String]) -> Element<'a, Message> {
     .into()
 }
 
-pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
-    let Some(report) = app.selection.report(module_id) else {
-        return missing_report_view();
+pub fn view<'a>(app: &'a App, tier: CleanTier, module_id: &'a str) -> Element<'a, Message> {
+    let selection = app.selection.get(tier);
+    let Some(report) = selection.report(module_id) else {
+        return missing_report_view(tier);
     };
 
-    let mod_summary = app.selection.module_summary(&report.module_id);
-    let selected_bytes = mod_summary.as_ref().map_or(0, |m| m.selected_bytes);
+    let mod_summary = selection.module_summary(&report.module_id);
     let selected_count = mod_summary.as_ref().map_or(0, |m| m.selected_count);
     let all_selected = !report.items.is_empty() && selected_count == report.items.len();
 
-    let mut body = column![].spacing(16).width(Fill).height(Fill);
+    let mut body = column![].spacing(14).width(Fill).height(Fill);
 
     if report.available
         && let Some(card) = retention::retention_card(app, report.retention_mode)
@@ -155,11 +183,16 @@ pub fn view<'a>(app: &'a App, module_id: &'a str) -> Element<'a, Message> {
         body = body.push(warnings_banner(&report.warnings));
     }
 
-    body = body.push(table::table_section(app, report, all_selected));
+    body = body.push(table::table_section(app, tier, report, all_selected));
+
+    body = body.push(selection_bar(app, tier));
 
     column![
-        detail_top_bar(app, report, selected_bytes),
-        container(body).padding(24).width(Fill).height(Fill)
+        detail_top_bar(app, tier, report),
+        container(body)
+            .padding(Padding::new(24.0).top(0.0))
+            .width(Fill)
+            .height(Fill)
     ]
     .width(Fill)
     .height(Fill)

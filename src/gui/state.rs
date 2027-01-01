@@ -3,8 +3,9 @@ use crate::core::analyzer::{
     AnalysisReport, AnalyzeProgress, AnalyzerInsight, LargeFileEntry, NodeId, SizeMetric,
 };
 use crate::core::cancel::CancelToken;
+use crate::core::disk_breakdown::DiskBreakdown;
 use crate::core::platform::HostCapabilities;
-use crate::core::selection::CleanupSelection;
+use crate::core::selection::{CleanTier, TieredSelection};
 use crate::core::sys::{DiskUsage, VolumeInfo};
 use crate::core::types::{CleanReport, ScanReport};
 pub use crate::gui::schedule_state::{
@@ -22,8 +23,9 @@ pub const MAX_VISIBLE_ENTRIES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavPage {
-    SmartScan,
-    ModuleDetail(String),
+    BasicClean,
+    AdvancedClean,
+    ModuleDetail(CleanTier, String),
     ExecutionLogs,
     DiskAnalyzer,
     ScheduledClean,
@@ -82,6 +84,34 @@ pub enum ScanTaskResult {
     Completed(ScanOutcome),
     Cancelled,
     Failed(String),
+}
+
+/// Background disk measurement shown under the basic clean. Independent of [`AppPhase`], so
+/// the user can already clean while it runs.
+#[derive(Debug, Default)]
+pub struct DiskMeasurement {
+    pub run_id: u64,
+    pub active_cancel: Option<CancelToken>,
+    pub result: Option<Result<DiskBreakdown, String>>,
+    /// Set when the disk changed or the user asked for a fresh scan.
+    pub is_stale: bool,
+}
+
+impl DiskMeasurement {
+    /// State for a launch that has not measured anything yet.
+    pub fn pending() -> Self {
+        Self {
+            is_stale: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(token) = self.active_cancel.take() {
+            token.cancel();
+            self.run_id = self.run_id.wrapping_add(1);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -184,17 +214,19 @@ pub enum Message {
     Navigate(NavPage),
     StartScan,
     ScanFinished(u64, ScanTaskResult),
-    ToggleCategory(String, bool),
+    ToggleCategory(CleanTier, String, bool),
     ToggleItem {
+        tier: CleanTier,
         module_id: String,
         item_id: String,
         checked: bool,
     },
-    SelectAllCategory(String),
-    ClearCategory(String),
+    SelectAllCategory(CleanTier, String),
+    ClearCategory(CleanTier, String),
     AdjustKeepGenerations(isize),
     AdjustOlderThanDays(Option<u64>),
-    OpenCleanModal,
+    DiskMeasured(u64, Result<DiskBreakdown, String>),
+    OpenCleanModal(CleanTier),
     CancelCleanModal,
     ConfirmClean,
     CleanFinished(Result<Vec<CleanReport>, String>),
@@ -233,10 +265,12 @@ pub struct App {
     pub phase: AppPhase,
     pub disk_usage: Option<DiskUsage>,
     pub volume_info: VolumeInfo,
-    pub selection: CleanupSelection,
+    pub selection: TieredSelection,
+    pub disk_measurement: DiskMeasurement,
     pub keep_generations: usize,
     pub older_than_days: Option<u64>,
-    pub show_confirm_modal: bool,
+    /// Tier awaiting confirmation. Only its items are shown and cleaned.
+    pub confirm_clean: Option<CleanTier>,
     pub show_close_during_clean_modal: bool,
     pub active_scan_cancel: Option<CancelToken>,
     pub scan_id: u64,
@@ -256,6 +290,7 @@ impl Drop for App {
     fn drop(&mut self) {
         self.cancel_active_scan();
         self.cancel_active_analyze();
+        self.disk_measurement.cancel();
     }
 }
 
@@ -334,8 +369,8 @@ impl App {
         if self.show_close_during_clean_modal {
             self.show_close_during_clean_modal = false;
             self.schedule.close_after_save = false;
-        } else if self.show_confirm_modal {
-            self.show_confirm_modal = false;
+        } else {
+            self.confirm_clean = None;
         }
     }
 }

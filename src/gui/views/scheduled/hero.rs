@@ -1,22 +1,18 @@
-use super::{cyan_pill, emerald_pill, muted_pill, tone_pill};
-use crate::core::format::{
-    format_bytes, format_relative_ago, format_relative_until, format_timestamp_local,
-};
-use crate::core::schedule::{BackendStatus, RunOutcome, SchedulerBackendKind};
+use crate::core::format::{format_bytes, format_relative_until};
+use crate::core::schedule::{RunOutcome, SchedulerBackendKind};
 use crate::gui::state::{
     App, Message, NavPage, ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus,
 };
 use crate::gui::views::components::{BannerTone, link_action};
 use crate::gui::{icons, theme};
-use chrono::Utc;
-use iced::widget::{column, container, row, rule, space, text, toggler};
-use iced::{Alignment, Element, Fill, FillPortion};
+use chrono::{Local, Utc};
+use iced::widget::{column, container, row, space, text, toggler};
+use iced::{Alignment, Element, Fill};
 
-pub(super) fn section(app: &App) -> Element<'_, Message> {
-    let mut col = column![hero_card(app)].spacing(12).width(Fill);
-
+pub(super) fn banners(app: &App) -> Option<Element<'_, Message>> {
+    let mut items: Vec<Element<'_, Message>> = Vec::new();
     if let ScheduleSaveStatus::Error(save_err) = &app.schedule.save_status {
-        col = col.push(save_error_banner(save_err));
+        items.push(save_error_banner(save_err));
     }
     if let Some(err) = &app.schedule.last_error {
         let already_shown_as_save_error = matches!(
@@ -24,299 +20,128 @@ pub(super) fn section(app: &App) -> Element<'_, Message> {
             ScheduleSaveStatus::Error(save_err) if save_err == err
         );
         if !already_shown_as_save_error {
-            col = col.push(operation_error_banner(err));
+            items.push(operation_error_banner(err));
         }
     }
     if app.schedule.backend_unavailable()
         && let Some(backend) = &app.schedule.backend
     {
-        col = col.push(unavailable_banner(&backend.detail));
+        items.push(unavailable_banner(&backend.detail));
     }
     if let Some(banner) = &app.schedule.last_run_banner {
-        col = col.push(run_result_banner(banner));
+        items.push(run_result_banner(banner));
     }
-
-    col.into()
+    (!items.is_empty()).then(|| column(items).spacing(10).into())
 }
 
-fn hero_card(app: &App) -> Element<'_, Message> {
-    let summary_strip = row![next_clean_tile(app), backend_tile(app), last_run_tile(app),]
-        .spacing(12)
-        .width(Fill);
-
-    container(
-        column![master_switch_row(app), rule::horizontal(1), summary_strip]
-            .spacing(16)
-            .width(Fill),
-    )
-    .padding(20)
-    .width(Fill)
-    .style(theme::card_style)
-    .into()
-}
-
-fn master_switch_row(app: &App) -> Element<'_, Message> {
-    let (dot_color, heading) = match super::idle_schedule_status(&app.schedule) {
-        super::IdleScheduleStatus::Active => (theme::SECONDARY, "Automatic Cleanup is Active"),
-        super::IdleScheduleStatus::Inactive => (
-            theme::TERTIARY,
-            "Automatic Cleanup is Enabled (Scheduler Inactive)",
-        ),
-        super::IdleScheduleStatus::Enabled => (theme::PRIMARY, "Automatic Cleanup is Enabled"),
-        super::IdleScheduleStatus::Paused => (theme::OUTLINE, "Automatic Cleanup is Paused"),
-    };
-
-    let title_col = column![
-        text(heading)
-            .size(17)
-            .font(theme::FONT_SANS_SEMIBOLD)
-            .color(theme::ON_SURFACE),
-        text(app.schedule.summary_line())
-            .size(13)
-            .color(theme::ON_SURFACE_VARIANT)
-            .width(Fill),
-    ]
-    .spacing(3)
-    .width(Fill);
-
-    row![
-        container(space::horizontal())
-            .width(10)
-            .height(10)
-            .style(theme::status_dot_style(dot_color)),
-        title_col,
-        master_toggle_control(app),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .width(Fill)
-    .into()
-}
-
-fn master_toggle_control(app: &App) -> Element<'_, Message> {
-    let enabled = app.schedule.config.enabled;
-    let can_toggle = !app.schedule.is_loading && !app.schedule.is_running_now;
-    let (label, color) = if enabled {
-        ("Enabled", theme::SECONDARY)
-    } else {
-        ("Paused", theme::ON_SURFACE_VARIANT)
-    };
-    let mut toggle = toggler(enabled).size(24.0).style(theme::toggler_style);
-    if can_toggle {
-        toggle = toggle.on_toggle(|val| Message::Schedule(ScheduleMessage::ToggleEnabled(val)));
-    }
-    row![
-        text(label)
-            .size(13)
-            .font(theme::FONT_SANS_SEMIBOLD)
-            .color(color),
-        toggle,
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn next_clean_tile(app: &App) -> Element<'_, Message> {
-    let now = Utc::now();
-    let (primary, secondary, sec_color) = if app.schedule.config.enabled {
-        match app.schedule.next_run_at {
-            Some(next) => (
-                format_timestamp_local(next),
-                format_relative_until(next, now),
-                theme::PRIMARY,
-            ),
-            None => (
-                "Calculating...".to_string(),
-                "Syncing schedule".to_string(),
-                theme::ON_SURFACE_VARIANT,
-            ),
+/// Explains which OS scheduler runs the cleans, or why none can.
+fn scheduler_note(app: &App) -> String {
+    match &app.schedule.backend {
+        None => "Checking the system scheduler".to_string(),
+        Some(backend) if backend.backend == SchedulerBackendKind::Unavailable => {
+            "No system scheduler found".to_string()
         }
-    } else {
-        (
-            "Paused".to_string(),
-            "Enable switch to schedule".to_string(),
-            theme::OUTLINE,
-        )
-    };
-
-    let primary_color = if app.schedule.config.enabled {
-        theme::ON_SURFACE
-    } else {
-        theme::ON_SURFACE_VARIANT
-    };
-
-    summary_tile(
-        "NEXT CLEAN",
-        text(primary)
-            .size(13)
-            .font(theme::FONT_MONO_MEDIUM)
-            .color(primary_color)
-            .width(Fill)
-            .into(),
-        text(secondary)
-            .size(12)
-            .font(theme::FONT_MONO)
-            .color(sec_color)
-            .width(Fill)
-            .into(),
-    )
+        Some(backend) => match super::idle_schedule_status(&app.schedule) {
+            super::IdleScheduleStatus::Inactive => {
+                format!("{} is not running yet", backend.backend.label())
+            }
+            _ => format!("Runs with {}", backend.backend.label()),
+        },
+    }
 }
 
-fn backend_tile(app: &App) -> Element<'_, Message> {
-    let Some(backend) = &app.schedule.backend else {
-        return summary_tile(
-            "SYSTEM SCHEDULER",
-            text("Detecting...")
-                .size(13)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(theme::ON_SURFACE_VARIANT)
-                .width(Fill)
-                .into(),
-            text("Checking OS scheduler")
-                .size(12)
-                .color(theme::OUTLINE)
-                .width(Fill)
-                .into(),
-        );
-    };
-
-    let (badge, note) = backend_badge_and_note(backend);
-    let primary = column![
-        text(backend.backend.label())
-            .size(13)
-            .font(theme::FONT_SANS_SEMIBOLD)
-            .color(theme::ON_SURFACE)
-            .width(Fill),
-        badge,
-    ]
-    .spacing(4)
-    .width(Fill);
-
-    summary_tile(
-        "SYSTEM SCHEDULER",
-        primary.into(),
-        text(note)
-            .size(12)
-            .color(theme::ON_SURFACE_VARIANT)
-            .width(Fill)
-            .into(),
-    )
-}
-
-fn backend_badge_and_note<'a>(backend: &BackendStatus) -> (Element<'a, Message>, &'static str) {
-    if backend.backend == SchedulerBackendKind::Unavailable {
+/// Large lines of the card: when the next clean runs, or that none is planned.
+fn next_run_lines(app: &App) -> (&'static str, String, String) {
+    if !app.schedule.config.enabled {
         return (
-            tone_pill(
-                "Unavailable",
-                theme::ON_ERROR_CONTAINER,
-                theme::ERROR_CONTAINER,
-                theme::with_alpha(theme::ERROR, 0.35),
-                false,
-            ),
-            "No native OS scheduler detected",
+            "Turn it on to clean",
+            "Off".to_string(),
+            app.schedule.config.cadence_summary(),
         );
     }
-    if backend.active {
-        (emerald_pill("Active"), "Native background timer active")
-    } else if backend.installed {
-        (cyan_pill("Installed"), "Timer installed (currently paused)")
+    match app.schedule.next_run_at {
+        Some(next) => {
+            let local = next.with_timezone(&Local);
+            (
+                "Next clean",
+                local.format("%A\n%H:%M").to_string(),
+                format!(
+                    "{}, {}",
+                    local.format("%B %-d"),
+                    format_relative_until(next, Utc::now())
+                ),
+            )
+        }
+        None => (
+            "Next clean",
+            "Soon".to_string(),
+            app.schedule.config.cadence_summary(),
+        ),
+    }
+}
+
+pub(super) fn card(app: &App) -> Element<'_, Message> {
+    let enabled = app.schedule.config.enabled;
+    let (ink, muted) = if enabled {
+        (theme::ON_PRIMARY, theme::ON_PRIMARY_VARIANT)
     } else {
-        (muted_pill("Not installed"), "Ready to register on enable")
-    }
-}
-
-fn last_run_tile(app: &App) -> Element<'_, Message> {
-    let Some(latest) = app.schedule.history.first() else {
-        return summary_tile(
-            "LAST RUN",
-            text("No runs yet")
-                .size(13)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(theme::ON_SURFACE_VARIANT)
-                .into(),
-            text("Click Run Now to run one")
-                .size(12)
-                .color(theme::OUTLINE)
-                .into(),
-        );
+        (theme::ON_SURFACE, theme::ON_SURFACE_VARIANT)
     };
+    let can_toggle = !app.schedule.is_loading && !app.schedule.is_running_now;
+    let switch = toggler(enabled)
+        .size(32)
+        .style(theme::schedule_toggler_style)
+        .on_toggle_maybe(
+            can_toggle.then_some(|on| Message::Schedule(ScheduleMessage::ToggleEnabled(on))),
+        );
+    let title = if enabled {
+        "Automatic clean is on"
+    } else {
+        "Automatic clean is off"
+    };
+    let (label, headline, detail) = next_run_lines(app);
+    let status =
+        super::activity_label(&app.schedule).map_or_else(|| scheduler_note(app), str::to_string);
 
-    let outcome_badge = outcome_pill(latest.outcome);
-    let reclaimed = text(format_bytes(latest.total_bytes_reclaimed))
-        .size(13)
-        .font(theme::FONT_MONO_MEDIUM)
-        .color(theme::ON_SURFACE);
-    let primary_row = row![outcome_badge, reclaimed]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-    let secondary = format!(
-        "{} · {}",
-        format_relative_ago(latest.started_at, Utc::now()),
-        latest.trigger.label()
-    );
-
-    summary_tile(
-        "LAST RUN",
-        primary_row.into(),
-        text(secondary)
-            .size(12)
-            .font(theme::FONT_MONO)
-            .color(theme::ON_SURFACE_VARIANT)
-            .width(Fill)
-            .into(),
-    )
-}
-
-fn summary_tile<'a>(
-    label: &'static str,
-    primary: Element<'a, Message>,
-    secondary: Element<'a, Message>,
-) -> Element<'a, Message> {
-    container(
-        column![
-            text(label)
-                .size(10)
-                .font(theme::FONT_SANS_SEMIBOLD)
-                .color(theme::ON_SURFACE_VARIANT),
-            primary,
-            secondary,
+    container(column![
+        row![
+            column![
+                text(title).size(18).font(theme::FONT_SANS_SEMIBOLD),
+                text(status).size(14).color(muted),
+            ]
+            .spacing(4)
+            .width(Fill),
+            switch,
         ]
-        .spacing(5)
-        .width(Fill),
-    )
-    .padding([12, 14])
-    .width(FillPortion(1))
-    .style(theme::subtle_panel_style)
+        .spacing(12),
+        space::vertical(),
+        column![
+            text(label).size(16).color(muted),
+            text(headline)
+                .size(50)
+                .line_height(1.08)
+                .font(theme::FONT_SANS_MEDIUM)
+                .color(ink),
+            text(detail).size(16).color(muted),
+        ]
+        .spacing(8),
+    ])
+    .padding(26)
+    .width(Fill)
+    .height(Fill)
+    .style(if enabled {
+        theme::accent_card_style
+    } else {
+        theme::card_style
+    })
     .into()
-}
-
-fn outcome_pill<'a>(outcome: RunOutcome) -> Element<'a, Message> {
-    match outcome {
-        RunOutcome::Success => emerald_pill(outcome.label()),
-        RunOutcome::Partial => tone_pill(
-            outcome.label(),
-            theme::ON_TERTIARY_CONTAINER,
-            theme::TERTIARY_CONTAINER,
-            theme::with_alpha(theme::TERTIARY, 0.35),
-            false,
-        ),
-        RunOutcome::Failed => tone_pill(
-            outcome.label(),
-            theme::ON_ERROR_CONTAINER,
-            theme::ERROR_CONTAINER,
-            theme::with_alpha(theme::ERROR, 0.35),
-            false,
-        ),
-    }
 }
 
 fn save_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
     let tone = BannerTone::error();
     let row_el = row![
         icons::icon(icons::WARNING, 16.0, tone.fg),
-        text(err).size(13).color(tone.fg).width(Fill),
+        text(err).size(15).color(tone.fg).width(Fill),
         link_action(
             "Retry",
             tone.fg,
@@ -343,7 +168,7 @@ fn operation_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
     let tone = BannerTone::error();
     let row_el = row![
         icons::icon(icons::WARNING, 16.0, tone.fg),
-        text(err).size(13).color(tone.fg).width(Fill),
+        text(err).size(15).color(tone.fg).width(Fill),
         link_action(
             "Dismiss",
             tone.fg,
@@ -364,12 +189,12 @@ fn operation_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
 fn unavailable_banner(detail: &str) -> Element<'_, Message> {
     let tone = BannerTone::warning();
     let msg = format!(
-        "Automatic scheduling unavailable: {detail}. You can still run unattended cleanups manually with Run Now."
+        "Automatic scheduling unavailable: {detail}. You can still run unattended cleanups manually with Run now."
     );
     container(
         row![
             icons::icon(icons::WARNING, 16.0, tone.fg),
-            text(msg).size(13).color(tone.fg).width(Fill),
+            text(msg).size(15).color(tone.fg).width(Fill),
         ]
         .spacing(10)
         .align_y(Alignment::Start)
@@ -388,14 +213,14 @@ fn run_result_banner(banner: &ScheduleRunBanner) -> Element<'_, Message> {
         RunOutcome::Failed => (BannerTone::error(), icons::WARNING),
     };
     let msg = format!(
-        "Run Now: {} (~{} reclaimed)",
+        "Run now: {} (~{} reclaimed)",
         banner.summary,
         format_bytes(banner.bytes_reclaimed)
     );
 
     let mut row_el = row![
         icons::icon(icon_bytes, 16.0, tone.fg),
-        text(msg).size(13).color(tone.fg).width(Fill),
+        text(msg).size(15).color(tone.fg).width(Fill),
     ]
     .spacing(10)
     .align_y(Alignment::Start)

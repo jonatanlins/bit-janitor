@@ -3,12 +3,12 @@ use crate::core::analyzer::{AnalysisReport, AnalysisTree, AnalyzerNode, NodeId, 
 use crate::core::format::format_bytes;
 use crate::gui::copy::shorten_home_path;
 use crate::gui::state::{App, Message};
-use crate::gui::views::components::{BannerTone, link_action};
+use crate::gui::views::components::{BannerTone, link_action, size_figure};
 use crate::gui::widgets::breakdown::{BreakdownSegment, breakdown_bar};
 use crate::gui::widgets::ring::hero_ring;
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Color, Element, Fill, FillPortion};
+use iced::{Alignment, Color, Element, Fill};
 
 pub(super) const EMPTY_STATE_TITLE: &str = "Inspect Storage Distribution";
 pub(super) const EMPTY_STATE_SUBTITLE: &str = "Measure directory sizes, compare allocated vs apparent bytes, and drill down instantly without re-scanning.";
@@ -30,7 +30,7 @@ fn dismissible_banner<'a>(
     container(
         row![
             icons::icon(svg_bytes, 16.0, tone.fg),
-            text(message).size(13).color(tone.fg),
+            text(message).size(15).color(tone.fg),
             space::horizontal(),
             link_action("Dismiss", tone.fg, Message::AnalyzerDismissNotice),
         ]
@@ -64,75 +64,31 @@ pub(super) fn status_banners(app: &App) -> Option<Element<'_, Message>> {
     has_any.then(|| stack_col.into())
 }
 
-fn empty_state_icon_box<'a>() -> Element<'a, Message> {
-    container(icons::icon(icons::DONUT_LARGE, 22.0, theme::PRIMARY))
-        .width(44)
-        .height(44)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|_| {
-            theme::banner_style(
-                theme::PRIMARY,
-                theme::SURFACE_VARIANT,
-                theme::with_alpha(theme::PRIMARY, 0.35),
-            )
-        })
-        .into()
-}
-
-fn read_only_callout<'a>() -> Element<'a, Message> {
-    container(
-        row![
-            icons::icon(icons::VERIFIED_USER, 16.0, theme::SECONDARY),
-            text(READ_ONLY_EMPTY_CALLOUT)
-                .size(13)
-                .color(theme::ON_SURFACE_VARIANT),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 14])
-    .width(Fill)
-    .style(theme::stepper_pill_style)
-    .into()
-}
-
-pub(super) fn empty_state_card(app: &App) -> Element<'_, Message> {
-    let target_label = if app.analyzer.target_input.trim().is_empty() {
-        "Analyze Target"
-    } else {
-        "Analyze Selected Directory"
-    };
-    let start_btn = button(text(target_label).size(13).font(theme::FONT_SANS_SEMIBOLD))
-        .padding([9, 18])
-        .style(theme::primary_button)
-        .on_press(Message::StartAnalyze);
-
+pub(super) fn empty_state_card<'a>() -> Element<'a, Message> {
     container(
         column![
-            row![
-                empty_state_icon_box(),
-                column![
-                    text(EMPTY_STATE_TITLE)
-                        .size(18)
-                        .font(theme::FONT_SANS_SEMIBOLD)
-                        .color(theme::ON_SURFACE),
-                    text(EMPTY_STATE_SUBTITLE)
-                        .size(13)
-                        .color(theme::ON_SURFACE_VARIANT),
-                ]
-                .spacing(4),
-            ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-            read_only_callout(),
-            row![start_btn].align_y(Alignment::Center),
+            container(icons::icon(icons::DONUT_LARGE, 34.0, theme::PRIMARY))
+                .center(84)
+                .style(theme::icon_ring_style),
+            text(EMPTY_STATE_TITLE)
+                .size(26)
+                .font(theme::FONT_SANS_SEMIBOLD),
+            text(EMPTY_STATE_SUBTITLE)
+                .size(16)
+                .color(theme::ON_SURFACE_VARIANT),
+            button(text("Analyze").size(16).font(theme::FONT_SANS_SEMIBOLD))
+                .padding([15, 34])
+                .style(theme::primary_button)
+                .on_press(Message::StartAnalyze),
+            text(READ_ONLY_EMPTY_CALLOUT)
+                .size(15)
+                .color(theme::ON_SURFACE_VARIANT),
         ]
-        .spacing(16)
-        .width(Fill),
+        .spacing(20)
+        .align_x(Alignment::Center),
     )
-    .padding(24)
-    .width(Fill)
+    .padding([72, 40])
+    .center_x(Fill)
     .style(theme::card_style)
     .into()
 }
@@ -164,144 +120,59 @@ fn scanning_status_lines(app: &App) -> (String, String) {
 
 pub(super) fn scanning_card(app: &App) -> Element<'_, Message> {
     let (stats_line, path_line) = scanning_status_lines(app);
-    let cancel_btn = button(text("Cancel").size(13).font(theme::FONT_SANS_SEMIBOLD))
-        .padding([7, 16])
-        .style(theme::secondary_button)
-        .on_press(Message::CancelAnalyze);
-
     container(
         row![
             hero_ring(true, false, app.anim_phase, 76.0),
             column![
-                text("Analyzing Directory Tree (Read-Only)")
-                    .size(16)
+                text("Analyzing")
+                    .size(17)
                     .font(theme::FONT_SANS_SEMIBOLD)
                     .color(theme::ON_SURFACE),
-                text(stats_line)
-                    .size(13)
-                    .font(theme::FONT_MONO_MEDIUM)
-                    .color(theme::PRIMARY),
+                text(stats_line).size(15).color(theme::ON_SURFACE),
                 text(path_line)
-                    .size(12)
+                    .size(14)
                     .font(theme::FONT_MONO)
                     .color(theme::ON_SURFACE_VARIANT),
             ]
             .spacing(5)
             .width(Fill),
-            cancel_btn,
         ]
         .spacing(18)
         .align_y(Alignment::Center)
         .width(Fill),
     )
-    .padding(22)
+    .padding(26)
     .width(Fill)
     .style(theme::card_style)
     .into()
 }
 
-fn metric_tile<'a>(
-    label: &'static str,
-    value: String,
-    subtitle: String,
-    value_color: Color,
-    large: bool,
-) -> Element<'a, Message> {
-    let size = if large { 22 } else { 18 };
-    container(
-        column![
-            text(label)
-                .size(11)
-                .font(theme::FONT_SANS_SEMIBOLD)
-                .color(theme::ON_SURFACE_VARIANT),
-            text(value)
-                .size(size)
-                .font(theme::FONT_MONO_MEDIUM)
-                .color(value_color),
-            text(subtitle)
-                .size(11)
-                .font(theme::FONT_MONO)
-                .color(theme::ON_SURFACE_VARIANT),
-        ]
-        .spacing(4),
-    )
-    .padding([12, 14])
-    .width(FillPortion(1))
-    .style(theme::stepper_pill_style)
-    .into()
-}
-
-fn scope_metric_tile<'a>(report: &AnalysisReport) -> Element<'a, Message> {
-    match report.disk_usage {
-        Some(du) => metric_tile(
-            "Volume Capacity",
-            format!("{} free", format_bytes(du.available_bytes)),
-            format!(
-                "{:.0}% used of {}",
-                du.used_percent(),
-                format_bytes(du.total_bytes)
-            ),
-            theme::SECONDARY,
-            false,
-        ),
-        None => metric_tile(
-            "Traversal",
-            format!("{} ms", report.summary.duration_ms),
-            if report.one_file_system {
-                "Same filesystem".to_string()
-            } else {
-                "All filesystems".to_string()
-            },
-            theme::SECONDARY,
-            false,
-        ),
-    }
-}
-
-fn summary_metrics_row<'a>(
-    report: &AnalysisReport,
-    focused: &AnalyzerNode,
-    metric: SizeMetric,
-) -> Element<'a, Message> {
-    let focused_bytes = focused.size(metric);
-    let primary_sub = if focused.id == report.tree.root_id() {
-        metric.label().to_string()
-    } else {
-        let root_bytes = report.tree.root().size(metric);
+/// Facts about the focused folder in one line, starting with its other size metric.
+fn summary_facts(report: &AnalysisReport, focused: &AnalyzerNode, metric: SizeMetric) -> String {
+    let other = metric.other();
+    let mut facts = vec![
         format!(
-            "{:.1}% of analyzed root",
-            AnalysisTree::share_pct(focused_bytes, root_bytes)
-        )
-    };
-    let other_metric = metric.other();
-
-    row![
-        metric_tile(
-            metric.short_label(),
-            format_bytes(focused_bytes),
-            primary_sub,
-            theme::PRIMARY,
-            true,
+            "{} {}",
+            other.short_label(),
+            format_bytes(focused.size(other))
         ),
-        metric_tile(
-            other_metric.short_label(),
-            format_bytes(focused.size(other_metric)),
-            other_metric.label().to_string(),
-            theme::ON_SURFACE,
-            false,
-        ),
-        metric_tile(
-            "Analyzed Contents",
-            format!("{} files", focused.file_count),
-            format!("{} folders", focused.dir_count),
-            theme::ON_SURFACE,
-            false,
-        ),
-        scope_metric_tile(report),
-    ]
-    .spacing(12)
-    .width(Fill)
-    .into()
+        format!("{} files", focused.file_count),
+        format!("{} folders", focused.dir_count),
+    ];
+    if focused.id != report.tree.root_id() {
+        let root_bytes = report.tree.root().size(metric);
+        facts.push(format!(
+            "{:.1}% of everything analyzed",
+            AnalysisTree::share_pct(focused.size(metric), root_bytes)
+        ));
+    }
+    if let Some(disk) = report.disk_usage {
+        facts.push(format!(
+            "{} free on this disk",
+            format_bytes(disk.available_bytes)
+        ));
+    }
+    facts.join("  ·  ")
 }
 
 fn push_breakdown_slice(
@@ -382,16 +253,15 @@ fn breakdown_legend_row<'a>(legend: &[BreakdownLegendItem]) -> Element<'a, Messa
         items = items.push(
             row![
                 container(space::horizontal())
-                    .width(9)
-                    .height(9)
+                    .width(14)
+                    .height(14)
                     .style(theme::status_dot_style(item.color)),
                 text(item.label.clone())
-                    .size(12)
+                    .size(14)
                     .font(theme::FONT_SANS_MEDIUM)
                     .color(theme::ON_SURFACE),
                 text(format!("{:.1}%", item.share_pct))
-                    .size(11)
-                    .font(theme::FONT_MONO)
+                    .size(14)
                     .color(theme::ON_SURFACE_VARIANT),
             ]
             .spacing(6)
@@ -465,7 +335,7 @@ fn disclosures_strip<'a>(
         container(
             row![
                 icons::icon(icon_bytes, 15.0, tone.fg),
-                text(notes.join(" · ")).size(12).color(tone.fg),
+                text(notes.join(" · ")).size(14).color(tone.fg),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -491,10 +361,26 @@ pub(super) fn report_summary_section<'a>(
     );
 
     let mut content = column![
-        summary_metrics_row(report, focused, metric),
-        breakdown_bar(segments, 14.0),
+        super::controls::breadcrumb_bar(app, report),
+        row![
+            size_figure(
+                focused.size(metric),
+                52.0,
+                24.0,
+                theme::ON_SURFACE,
+                theme::ON_SURFACE,
+            ),
+            text(summary_facts(report, focused, metric))
+                .size(15)
+                .color(theme::ON_SURFACE_VARIANT)
+                .width(Fill)
+                .align_x(Alignment::End),
+        ]
+        .spacing(24)
+        .align_y(Alignment::End),
+        breakdown_bar(segments, 42.0),
     ]
-    .spacing(12)
+    .spacing(18)
     .width(Fill);
 
     if !legend.is_empty() {
@@ -505,7 +391,7 @@ pub(super) fn report_summary_section<'a>(
     }
 
     container(content)
-        .padding(18)
+        .padding([20, 24])
         .width(Fill)
         .style(theme::card_style)
         .into()

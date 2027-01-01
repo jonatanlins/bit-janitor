@@ -1,6 +1,7 @@
 use super::palette::*;
-use iced::widget::{button, checkbox, progress_bar, text_input, toggler};
-use iced::{Border, Color, Shadow, Theme, Vector};
+use super::{RADIUS_INNER, RADIUS_PILL};
+use iced::widget::{button, checkbox, progress_bar, scrollable, text_input, toggler};
+use iced::{Border, Color, Shadow, Theme, Vector, border};
 
 pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
@@ -18,7 +19,7 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 8.0.into(),
+            radius: RADIUS_PILL.into(),
         },
         ..button::Style::default()
     }
@@ -26,9 +27,9 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
 
 pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => SURFACE_BRIGHT,
-        button::Status::Disabled => SURFACE_CONTAINER_LOW,
-        button::Status::Active => SURFACE_CONTAINER,
+        button::Status::Hovered | button::Status::Pressed => SURFACE_CONTAINER_HIGHEST,
+        button::Status::Disabled => SURFACE_CONTAINER,
+        button::Status::Active => SURFACE_BRIGHT,
     };
     let fg = match status {
         button::Status::Disabled => OUTLINE,
@@ -38,9 +39,9 @@ pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style
         background: Some(bg.into()),
         text_color: fg,
         border: Border {
-            color: OUTLINE_VARIANT,
-            width: 1.0,
-            radius: 8.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_PILL.into(),
         },
         ..button::Style::default()
     }
@@ -62,43 +63,56 @@ pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 8.0.into(),
+            radius: RADIUS_PILL.into(),
         },
         ..button::Style::default()
     }
 }
 
 pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = if active {
-            SURFACE_VARIANT
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            SURFACE_CONTAINER
+    move |theme, status| {
+        if active {
+            primary_button(theme, status)
         } else {
-            Color::TRANSPARENT
-        };
-        let border_color = if active {
-            with_alpha(PRIMARY, 0.45)
-        } else {
-            Color::TRANSPARENT
-        };
-        let text_color = if active {
-            PRIMARY
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            ON_SURFACE
-        } else {
-            ON_SURFACE_VARIANT
-        };
-        button::Style {
-            background: Some(bg.into()),
-            text_color,
-            border: Border {
-                color: border_color,
-                width: if active { 1.0 } else { 0.0 },
-                radius: 8.0.into(),
-            },
-            ..button::Style::default()
+            button::Style {
+                text_color: ON_SURFACE_VARIANT,
+                ..secondary_button(theme, status)
+            }
         }
+    }
+}
+
+/// Light button for actions that should stand out without the accent color.
+pub fn light_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Disabled => (SURFACE_BRIGHT, OUTLINE),
+        button::Status::Hovered | button::Status::Pressed => {
+            (Color::from_rgb8(0xDD, 0xDD, 0xDD), SURFACE)
+        }
+        button::Status::Active => (ON_SURFACE, SURFACE),
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: fg,
+        border: Border::default().rounded(RADIUS_PILL),
+        ..button::Style::default()
+    }
+}
+
+/// Dark button placed on a [`PRIMARY`] surface.
+pub fn on_accent_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Disabled => (with_alpha(ON_PRIMARY, 0.25), ON_PRIMARY_VARIANT),
+        button::Status::Hovered | button::Status::Pressed => {
+            (Color::from_rgb8(0x2E, 0x36, 0x10), ON_SURFACE)
+        }
+        button::Status::Active => (ON_PRIMARY, ON_SURFACE),
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: fg,
+        border: Border::default().rounded(RADIUS_PILL),
+        ..button::Style::default()
     }
 }
 
@@ -107,9 +121,9 @@ pub fn pill_filter_button(active: bool) -> impl Fn(&Theme, button::Status) -> bu
         let bg = if active {
             PRIMARY
         } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            SURFACE_BRIGHT
+            SURFACE_CONTAINER_HIGHEST
         } else {
-            SURFACE_CONTAINER_LOW
+            SURFACE_BRIGHT
         };
         button::Style {
             background: Some(bg.into()),
@@ -118,16 +132,20 @@ pub fn pill_filter_button(active: bool) -> impl Fn(&Theme, button::Status) -> bu
             } else {
                 ON_SURFACE_VARIANT
             },
-            border: Border {
-                color: if active {
-                    Color::TRANSPARENT
-                } else {
-                    OUTLINE_VARIANT
-                },
-                width: if active { 0.0 } else { 1.0 },
-                radius: 9999.0.into(),
-            },
+            border: Border::default().rounded(RADIUS_PILL),
             ..button::Style::default()
+        }
+    }
+}
+
+/// Option inside a segmented control; the control itself draws the track.
+pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let filled = pill_filter_button(active)(theme, status);
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: (active || hovered).then_some(filled.background).flatten(),
+            ..filled
         }
     }
 }
@@ -141,22 +159,22 @@ pub fn circular_check_button(
             if disabled {
                 SURFACE_CONTAINER_HIGHEST
             } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                PRIMARY_CONTAINER
+                with_alpha(ON_SURFACE, 0.85)
             } else {
-                PRIMARY
+                ON_SURFACE
             }
         } else if matches!(status, button::Status::Hovered | button::Status::Pressed) && !disabled {
             SURFACE_BRIGHT
         } else {
-            SURFACE_CONTAINER_LOW
+            Color::TRANSPARENT
         };
         button::Style {
             background: Some(bg.into()),
-            text_color: if checked { ON_PRIMARY } else { OUTLINE },
+            text_color: if checked { SURFACE } else { OUTLINE },
             border: Border {
-                color: if checked { PRIMARY } else { OUTLINE },
+                color: if checked { Color::TRANSPARENT } else { OUTLINE },
                 width: 1.5,
-                radius: 9999.0.into(),
+                radius: RADIUS_PILL.into(),
             },
             ..button::Style::default()
         }
@@ -172,35 +190,6 @@ pub fn transparent_card_button(_theme: &Theme, _status: button::Status) -> butto
     }
 }
 
-pub fn hero_ring_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => with_alpha(SURFACE_BRIGHT, 0.25),
-        _ => Color::TRANSPARENT,
-    };
-    button::Style {
-        background: Some(bg.into()),
-        text_color: ON_SURFACE,
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 9999.0.into(),
-        },
-        ..button::Style::default()
-    }
-}
-
-pub fn disk_bar_style(_theme: &Theme) -> progress_bar::Style {
-    progress_bar::Style {
-        background: SURFACE_CONTAINER_LOW.into(),
-        bar: PRIMARY.into(),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 9999.0.into(),
-        },
-    }
-}
-
 pub fn share_bar_style(fill_color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
     move |_theme| progress_bar::Style {
         background: SURFACE_CONTAINER_LOW.into(),
@@ -208,7 +197,7 @@ pub fn share_bar_style(fill_color: Color) -> impl Fn(&Theme) -> progress_bar::St
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 9999.0.into(),
+            radius: RADIUS_PILL.into(),
         },
     }
 }
@@ -224,7 +213,7 @@ pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_inpu
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: RADIUS_PILL.into(),
         },
         icon: ON_SURFACE_VARIANT,
         placeholder: OUTLINE,
@@ -244,7 +233,7 @@ pub fn table_row_button(_theme: &Theme, status: button::Status) -> button::Style
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 6.0.into(),
+            radius: 12.0.into(),
         },
         ..button::Style::default()
     }
@@ -275,7 +264,7 @@ pub fn breadcrumb_button(active: bool) -> impl Fn(&Theme, button::Status) -> but
                     Color::TRANSPARENT
                 },
                 width: if active { 1.0 } else { 0.0 },
-                radius: 6.0.into(),
+                radius: 12.0.into(),
             },
             ..button::Style::default()
         }
@@ -293,7 +282,7 @@ pub fn subtle_icon_button(_theme: &Theme, status: button::Status) -> button::Sty
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 6.0.into(),
+            radius: 12.0.into(),
         },
         ..button::Style::default()
     }
@@ -317,7 +306,7 @@ pub fn checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Sty
         border: Border {
             color: if is_checked { PRIMARY } else { OUTLINE },
             width: 1.5,
-            radius: 5.0.into(),
+            radius: 7.0.into(),
         },
         text_color: Some(ON_SURFACE),
     }
@@ -364,6 +353,43 @@ pub fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style 
     }
 }
 
+/// Toggler for the schedule card, which turns [`PRIMARY`] when the toggler is on.
+pub fn schedule_toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    match status {
+        toggler::Status::Active { is_toggled: true }
+        | toggler::Status::Hovered { is_toggled: true }
+        | toggler::Status::Disabled { is_toggled: true } => toggler::Style {
+            background: ON_PRIMARY.into(),
+            background_border_width: 0.0,
+            foreground: PRIMARY.into(),
+            ..toggler_style(theme, status)
+        },
+        _ => toggler_style(theme, status),
+    }
+}
+
+pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let scroller = match status {
+        scrollable::Status::Dragged { .. } => OUTLINE,
+        _ => OUTLINE_VARIANT,
+    };
+    let base = scrollable::default(theme, status);
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: scroller.into(),
+            border: border::rounded(RADIUS_PILL),
+        },
+    };
+    scrollable::Style {
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        ..base
+    }
+}
+
 pub fn profile_card_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -396,7 +422,7 @@ pub fn profile_card_button(selected: bool) -> impl Fn(&Theme, button::Status) ->
             border: Border {
                 color: border_color,
                 width: if selected { 1.5 } else { 1.0 },
-                radius: 10.0.into(),
+                radius: RADIUS_INNER.into(),
             },
             shadow,
             ..button::Style::default()
