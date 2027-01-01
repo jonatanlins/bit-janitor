@@ -430,22 +430,36 @@ fn write_history_file(path: &Path, entries: &[ScheduleHistoryEntry]) -> Result<(
     write_atomic(path, json.as_bytes())
 }
 
+/// Locked file that is unlocked explicitly on drop.
+///
+/// Closing the file is not enough: a child process forked by another thread shares the open file
+/// until it calls `exec`, and would keep the lock held for that time.
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Closing the file releases the lock as well, so a failure here needs no handling.
+        let _ = self.0.unlock();
+    }
+}
+
 /// RAII guard holding an exclusive non-blocking advisory lock on `schedule.lock`.
 #[derive(Debug)]
 pub struct ScheduleRunLock {
-    _file: File,
+    _file: LockedFile,
 }
 
 /// RAII guard holding an exclusive blocking advisory lock on `schedule-config.lock`.
 #[derive(Debug)]
 pub struct ScheduleConfigLock {
-    _file: File,
+    _file: LockedFile,
 }
 
 /// RAII guard holding an exclusive blocking advisory lock on `schedule-history.lock`.
 #[derive(Debug)]
 pub struct ScheduleHistoryLock {
-    _file: File,
+    _file: LockedFile,
 }
 
 fn open_lock_file(lock_path: &Path) -> Result<File> {
@@ -468,7 +482,9 @@ fn open_lock_file(lock_path: &Path) -> Result<File> {
 pub fn acquire_run_lock(lock_path: &Path) -> Result<ScheduleRunLock> {
     let file = open_lock_file(lock_path)?;
     match file.try_lock() {
-        Ok(()) => Ok(ScheduleRunLock { _file: file }),
+        Ok(()) => Ok(ScheduleRunLock {
+            _file: LockedFile(file),
+        }),
         Err(TryLockError::WouldBlock) => Err(CleanerError::ScheduleLocked(
             "Another scheduled clean is already running".to_string(),
         )),
@@ -484,7 +500,9 @@ pub fn acquire_config_lock(lock_path: &Path) -> Result<ScheduleConfigLock> {
     let file = open_lock_file(lock_path)?;
     file.lock()
         .map_err(|err| CleanerError::io(lock_path, err))?;
-    Ok(ScheduleConfigLock { _file: file })
+    Ok(ScheduleConfigLock {
+        _file: LockedFile(file),
+    })
 }
 
 /// Acquires a blocking exclusive advisory lock at `lock_path` using safe [`File::lock`].
@@ -495,5 +513,23 @@ pub fn acquire_history_lock(lock_path: &Path) -> Result<ScheduleHistoryLock> {
     let file = open_lock_file(lock_path)?;
     file.lock()
         .map_err(|err| CleanerError::io(lock_path, err))?;
-    Ok(ScheduleHistoryLock { _file: file })
+    Ok(ScheduleHistoryLock {
+        _file: LockedFile(file),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_guard_releases_the_lock_while_a_child_still_shares_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("schedule.lock");
+        let guard = acquire_run_lock(&lock_path).unwrap();
+        let held_by_child = guard._file.0.try_clone().unwrap();
+        drop(guard);
+        acquire_run_lock(&lock_path).unwrap();
+        drop(held_by_child);
+    }
 }
