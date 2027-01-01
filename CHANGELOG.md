@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/jonatanlins/bit-janitor/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+
+### Features
+
+* **gui:** split cleaning into basic and advanced pages ([#23](https://github.com/jonatanlins/bit-janitor/issues/23)) ([b515f30](https://github.com/jonatanlins/bit-janitor/commit/b515f3043269ae10a2691eed8f63b0f8a7a09a2a))
+* **nix:** include the commit in the package version ([#25](https://github.com/jonatanlins/bit-janitor/issues/25)) ([a8e98d8](https://github.com/jonatanlins/bit-janitor/commit/a8e98d86bd37a5a1bb40be71d9641807a5e7393b))
+
+
+### Bug Fixes
+
+* **release:** build Apple Silicon archives in a single macOS job ([#26](https://github.com/jonatanlins/bit-janitor/issues/26)) ([80bd5a2](https://github.com/jonatanlins/bit-janitor/commit/80bd5a21bc4af9a0a2c5425306ce3c542c4fac21))
+
 ## [0.5.0](https://github.com/jonatanlins/bit-janitor/compare/v0.4.0...v0.5.0) (2026-12-31)
 
 
