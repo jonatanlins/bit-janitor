@@ -18,6 +18,8 @@ set -euo pipefail
 
 APP="dist/stage/BitJanitor.app"
 CONTENTS="$APP/Contents"
+# Start clean: one job packages several architectures in turn.
+rm -rf "$APP"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 
 cp "target/${TARGET}/release/bit-janitor" "$CONTENTS/MacOS/bit-janitor"
