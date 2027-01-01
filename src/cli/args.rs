@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(
     name = "bit-janitor",
-    version,
+    version = crate::VERSION,
     about = "Nix-first multi-OS disk-cleaning and maintenance application for NixOS, Fedora, Arch, openSUSE, Linux, and macOS"
 )]
 pub struct Cli {
