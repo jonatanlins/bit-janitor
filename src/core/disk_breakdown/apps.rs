@@ -145,7 +145,7 @@ pub(super) fn dpkg_bytes(runner: &dyn CommandRunner, entries: &[PathBuf]) -> Res
     let packages: Vec<String> = owners
         .stdout
         .lines()
-        .filter(|line| !line.starts_with("diversion by"))
+        .filter(|line| !line.starts_with("diversion by ") && !line.starts_with("local diversion "))
         .filter_map(|line| line.rsplit_once(": "))
         .flat_map(|(names, _)| names.split(", "))
         .map(str::to_string)

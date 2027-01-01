@@ -98,7 +98,10 @@ fn dpkg_and_rpm_count_each_package_once() {
         .on_command(
             "dpkg-query",
             &["-S", "/a.desktop", "/b.desktop"],
-            Ok(CommandOutput::ok("gimp: /a.desktop\ngimp: /b.desktop\n")),
+            Ok(CommandOutput::ok(
+                "local diversion from: /a.desktop\nlocal diversion to: /a.distrib\n\
+                 diversion by vlc from: /b.desktop\ngimp: /a.desktop\ngimp: /b.desktop\n",
+            )),
         )
         .on_command(
             "dpkg-query",
