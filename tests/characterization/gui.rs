@@ -3,12 +3,12 @@ use bit_janitor::core::cancel::CancelToken;
 use bit_janitor::core::command::HostPlatform;
 use bit_janitor::core::platform::HostCapabilities;
 use bit_janitor::core::schedule::ScheduleFrequency;
-use bit_janitor::core::selection::CleanupSelection;
+use bit_janitor::core::selection::{CleanTier, TieredSelection};
 use bit_janitor::core::sys::VolumeInfo;
 use bit_janitor::core::types::{ModuleCategory, RetentionMode, RiskLevel, ScanItem, ScanReport};
 use bit_janitor::gui::app::{
-    AnalyzerState, App, AppPhase, LogCategory, LogFilter, Message, NavPage, ScanOutcome,
-    ScanTaskResult, ScheduleMessage, ScheduleSaveStatus, ScheduleUiState,
+    AnalyzerState, App, AppPhase, DiskMeasurement, LogCategory, LogFilter, Message, NavPage,
+    ScanOutcome, ScanTaskResult, ScheduleMessage, ScheduleSaveStatus, ScheduleUiState,
 };
 use bit_janitor::gui::copy;
 use std::path::{Path, PathBuf};
@@ -20,14 +20,15 @@ fn gui_app_state_transitions_and_copy_contract() {
         engine: Arc::new(Engine::for_capabilities(&HostCapabilities::nixos())),
         capabilities: HostCapabilities::nixos(),
         home_dir: Some(PathBuf::from("/home/alice")),
-        active_page: NavPage::SmartScan,
+        active_page: NavPage::BasicClean,
         phase: AppPhase::Scanning,
         disk_usage: None,
         volume_info: VolumeInfo::default(),
-        selection: CleanupSelection::empty(),
+        selection: TieredSelection::empty(),
+        disk_measurement: DiskMeasurement::default(),
         keep_generations: 5,
         older_than_days: None,
-        show_confirm_modal: false,
+        confirm_clean: None,
         show_close_during_clean_modal: false,
         active_scan_cancel: Some(CancelToken::new()),
         scan_id: 1,
@@ -81,7 +82,10 @@ fn gui_app_state_transitions_and_copy_contract() {
         }),
     ));
     assert_eq!(app.phase, AppPhase::Idle);
-    assert_eq!(app.selection.summary().selected_bytes, 2048);
+    assert_eq!(
+        app.selection.get(CleanTier::Basic).summary().selected_bytes,
+        2048
+    );
 
     // Retention clamps [1, 50] and restarts scan immediately
     let _ = app.update(Message::AdjustKeepGenerations(-100));
@@ -95,8 +99,8 @@ fn gui_app_state_transitions_and_copy_contract() {
     app.active_scan_cancel = None;
 
     // Modals and Escape precedence
-    let _ = app.update(Message::OpenCleanModal);
-    assert!(app.show_confirm_modal);
+    let _ = app.update(Message::OpenCleanModal(CleanTier::Basic));
+    assert_eq!(app.confirm_clean, Some(CleanTier::Basic));
     app.phase = AppPhase::Cleaning;
     let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
     assert!(app.show_close_during_clean_modal);
@@ -113,10 +117,10 @@ fn gui_app_state_transitions_and_copy_contract() {
     // First Escape closes close-during-clean modal, leaving confirm modal open
     let _ = app.update(Message::Event(esc.clone()));
     assert!(!app.show_close_during_clean_modal);
-    assert!(app.show_confirm_modal);
+    assert_eq!(app.confirm_clean, Some(CleanTier::Basic));
     // Second Escape closes confirm modal
     let _ = app.update(Message::Event(esc));
-    assert!(!app.show_confirm_modal);
+    assert_eq!(app.confirm_clean, None);
 
     // CleanFinished(Err) returns to Idle and records error + log
     let _ = app.update(Message::CleanFinished(Err("boom".into())));
@@ -196,14 +200,15 @@ fn gui_disk_analyzer_state_navigation_metric_toggle_and_cancellation_contract() 
         engine: Arc::new(Engine::for_capabilities(&HostCapabilities::nixos())),
         capabilities: HostCapabilities::nixos(),
         home_dir: Some(PathBuf::from("/home/alice")),
-        active_page: NavPage::SmartScan,
+        active_page: NavPage::BasicClean,
         phase: AppPhase::Idle,
         disk_usage: None,
         volume_info: VolumeInfo::default(),
-        selection: CleanupSelection::empty(),
+        selection: TieredSelection::empty(),
+        disk_measurement: DiskMeasurement::default(),
         keep_generations: 5,
         older_than_days: None,
-        show_confirm_modal: false,
+        confirm_clean: None,
         show_close_during_clean_modal: false,
         active_scan_cancel: None,
         scan_id: 0,

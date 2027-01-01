@@ -1,14 +1,15 @@
 use crate::core::format::format_bytes;
+use crate::core::selection::CleanTier;
 use crate::core::types::{ScanItem, ScanReport};
 use crate::gui::copy::shorten_home_path;
 use crate::gui::state::{App, Message};
 use crate::gui::theme;
 use crate::gui::views::components::{privilege_badge, risk_badge};
-use iced::widget::{checkbox, column, container, row, rule, scrollable, text};
+use iced::widget::{checkbox, column, container, row, rule, text};
 use iced::{Alignment, Element, Fill, FillPortion};
 
 fn empty_state_card<'a>(message: &'a str) -> Element<'a, Message> {
-    container(text(message).size(14).color(theme::ON_SURFACE_VARIANT))
+    container(text(message).size(15).color(theme::ON_SURFACE_VARIANT))
         .padding(20)
         .width(Fill)
         .style(theme::card_style)
@@ -16,6 +17,7 @@ fn empty_state_card<'a>(message: &'a str) -> Element<'a, Message> {
 }
 
 fn table_header<'a>(
+    tier: CleanTier,
     report: &'a ScanReport,
     all_selected: bool,
     busy: bool,
@@ -25,9 +27,9 @@ fn table_header<'a>(
         let mod_id = report.module_id.clone();
         master_cb = master_cb.on_toggle(move |checked| {
             if checked {
-                Message::SelectAllCategory(mod_id.clone())
+                Message::SelectAllCategory(tier, mod_id.clone())
             } else {
-                Message::ClearCategory(mod_id.clone())
+                Message::ClearCategory(tier, mod_id.clone())
             }
         });
     }
@@ -36,23 +38,23 @@ fn table_header<'a>(
         row![
             container(master_cb).width(36).align_x(Alignment::Start),
             text("Item")
-                .size(12)
+                .size(14)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::ON_SURFACE_VARIANT)
                 .width(FillPortion(3)),
-            text("Target / Path")
-                .size(12)
+            text("Location")
+                .size(14)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::ON_SURFACE_VARIANT)
                 .width(FillPortion(4)),
-            text("Safety & Scope")
-                .size(12)
+            text("Risk")
+                .size(14)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::ON_SURFACE_VARIANT)
-                .width(165),
+                .width(175),
             container(
                 text("Size")
-                    .size(12)
+                    .size(14)
                     .font(theme::FONT_SANS_SEMIBOLD)
                     .color(theme::ON_SURFACE_VARIANT),
             )
@@ -85,7 +87,7 @@ fn item_title_and_target<'a>(
 ) -> (Element<'a, Message>, Element<'a, Message>) {
     let mut title_col = column![
         text(&item.title)
-            .size(14)
+            .size(15)
             .font(theme::FONT_SANS_MEDIUM)
             .color(theme::ON_SURFACE),
     ]
@@ -97,19 +99,19 @@ fn item_title_and_target<'a>(
         if !item.description.is_empty() && item.description != path_str {
             title_col = title_col.push(
                 text(&item.description)
-                    .size(12)
+                    .size(14)
                     .color(theme::ON_SURFACE_VARIANT),
             );
         }
         text(path_str)
-            .size(12)
+            .size(14)
             .font(theme::FONT_MONO)
             .color(theme::ON_SURFACE_VARIANT)
             .width(FillPortion(4))
             .into()
     } else {
         text(&item.description)
-            .size(12)
+            .size(14)
             .color(theme::ON_SURFACE_VARIANT)
             .width(FillPortion(4))
             .into()
@@ -120,15 +122,20 @@ fn item_title_and_target<'a>(
 
 fn table_item_row<'a>(
     app: &'a App,
+    tier: CleanTier,
     module_id: &'a str,
     item: &'a ScanItem,
 ) -> Element<'a, Message> {
-    let checked = app.selection.is_item_selected(module_id, &item.id);
+    let checked = app
+        .selection
+        .get(tier)
+        .is_item_selected(module_id, &item.id);
     let mut cb = checkbox(checked).style(theme::checkbox_style);
     if !app.is_busy() {
         let m_id = module_id.to_string();
         let i_id = item.id.clone();
         cb = cb.on_toggle(move |val| Message::ToggleItem {
+            tier,
             module_id: m_id.clone(),
             item_id: i_id.clone(),
             checked: val,
@@ -141,23 +148,17 @@ fn table_item_row<'a>(
         pills = pills.push(privilege_badge());
     }
 
-    let size_color = if checked {
-        theme::PRIMARY
-    } else {
-        theme::ON_SURFACE
-    };
-
     container(
         row![
             container(cb).width(36).align_x(Alignment::Start),
             title_el,
             target_el,
-            container(pills).width(165),
+            container(pills).width(175),
             container(
                 text(item_size_label(item))
-                    .size(13)
-                    .font(theme::FONT_MONO_MEDIUM)
-                    .color(size_color),
+                    .size(15)
+                    .font(theme::FONT_SANS_SEMIBOLD)
+                    .color(theme::ON_SURFACE),
             )
             .width(95)
             .align_x(Alignment::End),
@@ -174,6 +175,7 @@ fn table_item_row<'a>(
 
 pub(super) fn table_section<'a>(
     app: &'a App,
+    tier: CleanTier,
     report: &'a ScanReport,
     all_selected: bool,
 ) -> Element<'a, Message> {
@@ -189,19 +191,24 @@ pub(super) fn table_section<'a>(
         return empty_state_card("No cleanable items detected in this category.");
     }
 
-    let header_row = table_header(report, all_selected, app.is_busy());
+    let header_row = table_header(tier, report, all_selected, app.is_busy());
     let mut rows_col = column![].width(Fill);
     for (idx, item) in report.items.iter().enumerate() {
-        rows_col = rows_col.push(table_item_row(app, &report.module_id, item));
+        rows_col = rows_col.push(table_item_row(app, tier, &report.module_id, item));
         if idx + 1 < report.items.len() {
             rows_col = rows_col.push(rule::horizontal(1));
         }
     }
 
     container(
-        column![header_row, scrollable(rows_col).width(Fill).height(Fill)]
-            .width(Fill)
-            .height(Fill),
+        column![
+            header_row,
+            crate::gui::views::components::scroll_list(rows_col)
+                .width(Fill)
+                .height(Fill)
+        ]
+        .width(Fill)
+        .height(Fill),
     )
     .width(Fill)
     .height(Fill)

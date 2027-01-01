@@ -1,8 +1,9 @@
 use crate::core::cancel::CancelToken;
 use crate::core::command::HostPlatform;
+use crate::core::disk_breakdown::DiskBreakdown;
 use crate::core::format::format_bytes;
-use crate::core::selection::CleanupSelection;
-use crate::core::types::{CleanReport, ItemSelection};
+use crate::core::selection::CleanTier;
+use crate::core::types::CleanReport;
 use crate::gui::state::{
     App, AppPhase, CleanSummary, LogCategory, Message, NavPage, ScanTaskResult,
 };
@@ -27,7 +28,8 @@ impl App {
             | Message::ClearCategory(..)) => self.handle_selection_message(msg),
             Message::AdjustKeepGenerations(delta) => self.handle_adjust_keep(delta),
             Message::AdjustOlderThanDays(days) => self.handle_adjust_age(days),
-            Message::OpenCleanModal => self.handle_open_clean_modal(),
+            Message::DiskMeasured(id, result) => self.handle_disk_measured(id, result),
+            Message::OpenCleanModal(tier) => self.handle_open_clean_modal(tier),
             Message::ConfirmClean => self.handle_confirm_clean(),
             Message::CleanFinished(result) => self.handle_clean_finished(result),
             Message::CloseRequested(_id) => self.handle_close_requested(),
@@ -57,7 +59,7 @@ impl App {
     fn handle_ui_state(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Navigate(page) => return self.handle_navigate(page),
-            Message::CancelCleanModal => self.show_confirm_modal = false,
+            Message::CancelCleanModal => self.confirm_clean = None,
             Message::SetLogFilter(filter) => self.log_filter = filter,
             Message::ClearLogs => self.execution_logs.clear(),
             Message::DismissBanner => self.banner_dismissed = true,
@@ -98,21 +100,26 @@ impl App {
             return Task::none();
         }
         match message {
-            Message::ToggleCategory(module_id, checked) => {
-                self.selection.toggle_category(&module_id, checked);
+            Message::ToggleCategory(tier, module_id, checked) => {
+                self.selection
+                    .get_mut(tier)
+                    .toggle_category(&module_id, checked);
             }
             Message::ToggleItem {
+                tier,
                 module_id,
                 item_id,
                 checked,
             } => {
-                self.selection.toggle_item(&module_id, &item_id, checked);
+                self.selection
+                    .get_mut(tier)
+                    .toggle_item(&module_id, &item_id, checked);
             }
-            Message::SelectAllCategory(module_id) => {
-                self.selection.select_all_category(&module_id);
+            Message::SelectAllCategory(tier, module_id) => {
+                self.selection.get_mut(tier).select_all_category(&module_id);
             }
-            Message::ClearCategory(module_id) => {
-                self.selection.clear_category(&module_id);
+            Message::ClearCategory(tier, module_id) => {
+                self.selection.get_mut(tier).clear_category(&module_id);
             }
             _ => {}
         }
@@ -121,6 +128,7 @@ impl App {
 
     pub(super) fn begin_scan(&mut self, log_message: String) -> Task<Message> {
         self.cancel_active_scan();
+        self.disk_measurement.is_stale = true;
         self.phase = AppPhase::Scanning;
         self.last_frame = None;
         self.last_error = None;
@@ -143,7 +151,7 @@ impl App {
             None => String::new(),
         };
         format!(
-            "[scan] Starting smart scan (keep newest {}{age_note})...",
+            "[scan] Starting scan (keep newest {}{age_note})...",
             self.keep_generations
         )
     }
@@ -154,6 +162,38 @@ impl App {
         }
         let log_msg = self.scan_log_message();
         self.begin_scan(log_msg)
+    }
+
+    fn measure_disk_if_stale(&mut self) -> Task<Message> {
+        if !self.disk_measurement.is_stale {
+            return Task::none();
+        }
+        self.disk_measurement.cancel();
+        self.disk_measurement.is_stale = false;
+        self.disk_measurement.run_id = self.disk_measurement.run_id.wrapping_add(1);
+        let cancel = CancelToken::new();
+        self.disk_measurement.active_cancel = Some(cancel.clone());
+        self.spawn_measure_disk_task(cancel)
+    }
+
+    fn handle_disk_measured(
+        &mut self,
+        id: u64,
+        result: Result<DiskBreakdown, String>,
+    ) -> Task<Message> {
+        if id != self.disk_measurement.run_id {
+            return Task::none();
+        }
+        self.disk_measurement.active_cancel = None;
+        if let Err(err) = &result {
+            self.push_log(
+                LogCategory::Error,
+                false,
+                format!("[error] Disk measurement failed: {err}"),
+            );
+        }
+        self.disk_measurement.result = Some(result);
+        Task::none()
     }
 
     fn handle_scan_finished(&mut self, id: u64, result: ScanTaskResult) -> Task<Message> {
@@ -168,22 +208,20 @@ impl App {
             ScanTaskResult::Completed(outcome) => {
                 self.disk_usage = outcome.disk_usage;
                 self.volume_info = outcome.volume_info;
-                self.selection = CleanupSelection::from_reports_with_selection(
-                    outcome.reports,
-                    &ItemSelection::default(),
-                );
-                let summary = self.selection.summary();
+                self.selection.refresh(outcome.reports);
+                let junk = self.selection.get(CleanTier::Basic).summary();
+                let advanced = self.selection.get(CleanTier::Advanced).summary();
                 self.status_message = format!(
-                    "Scan complete: ~{} detected, ~{} selected across {} item(s).",
-                    format_bytes(summary.total_reclaimable_bytes),
-                    format_bytes(summary.selected_bytes),
-                    summary.selected_item_count
+                    "Scan complete: ~{} of junk, ~{} to review in advanced clean.",
+                    format_bytes(junk.total_reclaimable_bytes),
+                    format_bytes(advanced.total_reclaimable_bytes),
                 );
                 self.push_log(
                     LogCategory::Scan,
                     false,
                     format!("[scan] {}", self.status_message),
                 );
+                return self.measure_disk_if_stale();
             }
             ScanTaskResult::Cancelled => {
                 self.status_message = "Scan cancelled.".to_string();
@@ -229,19 +267,21 @@ impl App {
         Task::none()
     }
 
-    fn handle_open_clean_modal(&mut self) -> Task<Message> {
+    fn handle_open_clean_modal(&mut self, tier: CleanTier) -> Task<Message> {
         if !self.is_busy()
             && !self.schedule.is_running_now
-            && self.selection.summary().selected_item_count > 0
+            && self.selection.get(tier).summary().selected_item_count > 0
         {
-            self.show_confirm_modal = true;
+            self.confirm_clean = Some(tier);
         }
         Task::none()
     }
 
     fn handle_confirm_clean(&mut self) -> Task<Message> {
-        self.show_confirm_modal = false;
-        let summary = self.selection.summary();
+        let Some(tier) = self.confirm_clean.take() else {
+            return Task::none();
+        };
+        let summary = self.selection.get(tier).summary();
         if self.is_busy() || self.schedule.is_running_now || summary.selected_item_count == 0 {
             return Task::none();
         }
@@ -260,7 +300,8 @@ impl App {
             summary.requires_root,
             format!("[clean] {}", self.status_message),
         );
-        self.spawn_clean_task()
+        self.selection.mark_cleaned(tier);
+        self.spawn_clean_task(tier)
     }
 
     fn handle_clean_finished(&mut self, result: Result<Vec<CleanReport>, String>) -> Task<Message> {

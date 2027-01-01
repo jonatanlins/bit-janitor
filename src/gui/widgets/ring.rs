@@ -217,20 +217,3 @@ pub fn hero_ring<'a, Message: 'a>(
     .height(px)
     .into()
 }
-
-pub fn module_gauge<'a, Message: 'a>(
-    ratio: f32,
-    color: Color,
-    track_color: Color,
-    size: impl Into<Pixels>,
-) -> Element<'a, Message> {
-    let px = size.into();
-    iced::widget::canvas(ModuleGaugeRing {
-        ratio,
-        color,
-        track_color,
-    })
-    .width(px)
-    .height(px)
-    .into()
-}

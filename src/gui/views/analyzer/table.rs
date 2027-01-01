@@ -4,6 +4,7 @@ use crate::core::analyzer::{
 use crate::core::format::format_bytes;
 use crate::gui::copy::shorten_home_path;
 use crate::gui::state::{AnalyzerEntryFilter, App, Message};
+use crate::gui::views::components::segmented;
 use crate::gui::{icons, theme};
 use iced::widget::{button, column, container, progress_bar, row, rule, space, text};
 use iced::{Alignment, Color, Element, Fill, FillPortion};
@@ -23,75 +24,26 @@ fn rank_color(rank: usize) -> Color {
 }
 
 fn filter_pills(active_filter: AnalyzerEntryFilter) -> Element<'static, Message> {
-    let mut pills = row![].spacing(6).align_y(Alignment::Center);
-    for (filter, label) in [
-        (AnalyzerEntryFilter::All, "All"),
-        (AnalyzerEntryFilter::DirectoriesOnly, "Folders"),
-        (AnalyzerEntryFilter::FilesOnly, "Files"),
-    ] {
-        let active = active_filter == filter;
-        pills = pills.push(
-            button(text(label).size(12).font(theme::FONT_SANS_SEMIBOLD))
-                .padding([5, 12])
-                .style(theme::pill_filter_button(active))
-                .on_press(Message::AnalyzerSetEntryFilter(filter)),
-        );
-    }
-    pills.into()
-}
-
-fn entries_table_header() -> Element<'static, Message> {
-    container(
-        row![
-            text("Entry")
-                .size(12)
-                .font(theme::FONT_SANS_SEMIBOLD)
-                .color(theme::ON_SURFACE_VARIANT)
-                .width(FillPortion(4)),
-            text("Share")
-                .size(12)
-                .font(theme::FONT_SANS_SEMIBOLD)
-                .color(theme::ON_SURFACE_VARIANT)
-                .width(165),
-            container(
-                text("Contents")
-                    .size(12)
-                    .font(theme::FONT_SANS_SEMIBOLD)
-                    .color(theme::ON_SURFACE_VARIANT),
-            )
-            .width(120)
-            .align_x(Alignment::End),
-            container(
-                text("Size")
-                    .size(12)
-                    .font(theme::FONT_SANS_SEMIBOLD)
-                    .color(theme::ON_SURFACE_VARIANT),
-            )
-            .width(100)
-            .align_x(Alignment::End),
-            container(
-                text("Actions")
-                    .size(12)
-                    .font(theme::FONT_SANS_SEMIBOLD)
-                    .color(theme::ON_SURFACE_VARIANT),
-            )
-            .width(72)
-            .align_x(Alignment::End),
+    segmented(
+        [
+            (AnalyzerEntryFilter::All, "All"),
+            (AnalyzerEntryFilter::DirectoriesOnly, "Folders"),
+            (AnalyzerEntryFilter::FilesOnly, "Files"),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Fill),
+        .map(|(filter, label)| {
+            (
+                label,
+                active_filter == filter,
+                Some(Message::AnalyzerSetEntryFilter(filter)),
+            )
+        }),
     )
-    .padding([10, 16])
-    .width(Fill)
-    .style(theme::table_header_style)
-    .into()
 }
 
 fn category_pill(category: FootprintCategory) -> Element<'static, Message> {
     container(
         text(category.label())
-            .size(10)
+            .size(13)
             .font(theme::FONT_SANS_MEDIUM)
             .color(theme::ON_SURFACE_VARIANT),
     )
@@ -120,21 +72,18 @@ fn entry_name_cell<'a>(node: &'a AnalyzerNode, bar_color: Color) -> Element<'a, 
 
     let mut label_row = row![
         icons::icon(icon_bytes, 16.0, icon_color),
-        text(&node.name)
-            .size(13)
-            .font(if node.is_dir() {
-                theme::FONT_SANS_MEDIUM
-            } else {
-                theme::FONT_SANS_REGULAR
-            })
-            .color(theme::ON_SURFACE),
+        column![text(&node.name).size(15).font(if node.is_dir() {
+            theme::FONT_SANS_SEMIBOLD
+        } else {
+            theme::FONT_SANS_REGULAR
+        })]
+        .push(
+            entry_note(node).map(|label| { text(label).size(13).color(theme::ON_SURFACE_VARIANT) })
+        )
+        .spacing(2),
     ]
-    .spacing(8)
+    .spacing(12)
     .align_y(Alignment::Center);
-
-    if let Some(cat) = node.category {
-        label_row = label_row.push(category_pill(cat));
-    }
 
     if node.is_dir() {
         label_row = label_row.push(space::horizontal()).push(icons::icon(
@@ -176,34 +125,36 @@ fn path_action_buttons(path: PathBuf) -> Element<'static, Message> {
         .into()
 }
 
-fn format_contents_label(node: &AnalyzerNode) -> String {
-    if !node.is_dir() {
-        return "File".to_string();
-    }
-    if node.dir_count == 0 {
-        format!("{} files", node.file_count)
-    } else {
-        format!("{}f · {}d", node.file_count, node.dir_count)
+/// Second line of an entry: what a folder holds, then its recognized category.
+fn entry_note(node: &AnalyzerNode) -> Option<String> {
+    let contents = match (node.is_dir(), node.dir_count) {
+        (false, _) => None,
+        (true, 0) => Some(format!("{} files", node.file_count)),
+        (true, dirs) => Some(format!("{} files, {dirs} folders", node.file_count)),
+    };
+    let category = node.category.map(|category| category.label().to_string());
+    match (contents, category) {
+        (Some(contents), Some(category)) => Some(format!("{contents}  ·  {category}")),
+        (contents, category) => contents.or(category),
     }
 }
 
 fn share_cell(share_pct: f64, bar_color: Color) -> Element<'static, Message> {
     row![
         progress_bar(0.0..=100.0, share_pct as f32)
-            .girth(6)
+            .girth(10)
             .style(theme::share_bar_style(bar_color)),
         container(
             text(format!("{share_pct:.1}%"))
-                .size(11)
-                .font(theme::FONT_MONO)
+                .size(13)
                 .color(theme::ON_SURFACE_VARIANT),
         )
-        .width(44)
+        .width(50)
         .align_x(Alignment::End),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
-    .width(165)
+    .width(190)
     .into()
 }
 
@@ -221,17 +172,9 @@ fn entry_row<'a>(
             entry_name_cell(node, bar_color),
             share_cell(share_pct, bar_color),
             container(
-                text(format_contents_label(node))
-                    .size(12)
-                    .font(theme::FONT_MONO)
-                    .color(theme::ON_SURFACE_VARIANT),
-            )
-            .width(120)
-            .align_x(Alignment::End),
-            container(
                 text(format_bytes(bytes))
-                    .size(13)
-                    .font(theme::FONT_MONO_MEDIUM)
+                    .size(15)
+                    .font(theme::FONT_SANS_SEMIBOLD)
                     .color(theme::ON_SURFACE),
             )
             .width(100)
@@ -244,7 +187,7 @@ fn entry_row<'a>(
         .align_y(Alignment::Center)
         .width(Fill),
     )
-    .padding([8, 16])
+    .padding([8, 20])
     .width(Fill)
     .style(theme::table_row_style(false))
     .into()
@@ -270,14 +213,13 @@ fn omitted_files_footer(focused: &AnalyzerNode, metric: SizeMetric) -> Element<'
         row![
             icons::icon(icons::INFO, 14.0, theme::ON_SURFACE_VARIANT),
             text(omitted_footer_text(focused, metric))
-                .size(12)
-                .font(theme::FONT_MONO)
+                .size(14)
                 .color(theme::ON_SURFACE_VARIANT),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .padding([10, 16])
+    .padding([12, 24])
     .width(Fill)
     .style(theme::table_header_style)
     .into()
@@ -289,11 +231,11 @@ fn pagination_footer(shown: usize, total: usize) -> Element<'static, Message> {
             text(format!(
                 "Showing {shown} of {total} entries (sorted by size)"
             ))
-            .size(12)
+            .size(14)
             .font(theme::FONT_MONO)
             .color(theme::ON_SURFACE_VARIANT),
             space::horizontal(),
-            button(text("Show more").size(12).font(theme::FONT_SANS_SEMIBOLD))
+            button(text("Show more").size(14).font(theme::FONT_SANS_SEMIBOLD))
                 .padding([5, 12])
                 .style(theme::secondary_button)
                 .on_press(Message::AnalyzerShowMoreEntries),
@@ -302,7 +244,7 @@ fn pagination_footer(shown: usize, total: usize) -> Element<'static, Message> {
         .align_y(Alignment::Center)
         .width(Fill),
     )
-    .padding([10, 16])
+    .padding([12, 24])
     .width(Fill)
     .style(theme::table_header_style)
     .into()
@@ -327,13 +269,12 @@ fn empty_filter_message(filter: AnalyzerEntryFilter) -> &'static str {
 fn entries_toolbar<'a>(entry_count: usize, filter: AnalyzerEntryFilter) -> Element<'a, Message> {
     container(
         row![
-            text("Directory Breakdown")
-                .size(15)
+            text("Contents")
+                .size(16)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::ON_SURFACE),
             text(format!("{entry_count} entries"))
-                .size(12)
-                .font(theme::FONT_MONO)
+                .size(14)
                 .color(theme::ON_SURFACE_VARIANT),
             space::horizontal(),
             filter_pills(filter),
@@ -342,7 +283,7 @@ fn entries_toolbar<'a>(entry_count: usize, filter: AnalyzerEntryFilter) -> Eleme
         .align_y(Alignment::Center)
         .width(Fill),
     )
-    .padding([14, 16])
+    .padding([16, 24])
     .width(Fill)
     .into()
 }
@@ -356,7 +297,7 @@ fn entries_rows<'a>(
     if filtered.is_empty() {
         return container(
             text(empty_filter_message(filter))
-                .size(13)
+                .size(15)
                 .color(theme::ON_SURFACE_VARIANT),
         )
         .padding(20)
@@ -400,7 +341,6 @@ pub(super) fn entries_section<'a>(
 
     let mut card_col = column![
         entries_toolbar(total_filtered, filter),
-        entries_table_header(),
         entries_rows(focused, &visible, metric, filter),
     ]
     .width(Fill);
@@ -430,7 +370,7 @@ fn largest_file_left<'a>(app: &'a App, entry: &'a LargeFileEntry) -> Element<'a,
     let mut title_row = row![
         icons::icon(icons::DESCRIPTION, 15.0, theme::ON_SURFACE_VARIANT),
         text(&entry.name)
-            .size(13)
+            .size(15)
             .font(theme::FONT_SANS_MEDIUM)
             .color(theme::ON_SURFACE),
     ]
@@ -443,7 +383,7 @@ fn largest_file_left<'a>(app: &'a App, entry: &'a LargeFileEntry) -> Element<'a,
     column![
         title_row,
         text(display_path)
-            .size(11)
+            .size(13)
             .font(theme::FONT_MONO)
             .color(theme::ON_SURFACE_VARIANT),
     ]
@@ -462,23 +402,19 @@ fn largest_file_row<'a>(
 
     let mut right = row![
         text(format!("{} ({share_pct:.1}%)", format_bytes(bytes)))
-            .size(12)
-            .font(theme::FONT_MONO_MEDIUM)
-            .color(theme::PRIMARY),
+            .size(14)
+            .font(theme::FONT_SANS_SEMIBOLD)
+            .color(theme::ON_SURFACE),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
 
     if entry.parent_id != app.analyzer.current_node {
         right = right.push(
-            button(
-                text("Focus Folder")
-                    .size(11)
-                    .font(theme::FONT_SANS_SEMIBOLD),
-            )
-            .padding([4, 9])
-            .style(theme::secondary_button)
-            .on_press(Message::AnalyzerSelectNode(entry.parent_id)),
+            button(text("Open folder").size(13).font(theme::FONT_SANS_SEMIBOLD))
+                .padding([4, 9])
+                .style(theme::secondary_button)
+                .on_press(Message::AnalyzerSelectNode(entry.parent_id)),
         );
     }
     right = right.push(path_action_buttons(entry.path.clone()));
@@ -489,7 +425,7 @@ fn largest_file_row<'a>(
             .align_y(Alignment::Center)
             .width(Fill),
     )
-    .padding([10, 16])
+    .padding([12, 24])
     .width(Fill)
     .style(theme::table_row_style(false))
     .into()
@@ -498,19 +434,19 @@ fn largest_file_row<'a>(
 fn largest_files_header() -> Element<'static, Message> {
     container(
         row![
-            text("Largest Individual Files")
-                .size(15)
+            text("Largest files")
+                .size(16)
                 .font(theme::FONT_SANS_SEMIBOLD)
                 .color(theme::ON_SURFACE),
             space::horizontal(),
             text(LARGEST_FILES_SUBTITLE)
-                .size(12)
+                .size(14)
                 .color(theme::ON_SURFACE_VARIANT),
         ]
         .align_y(Alignment::Center)
         .width(Fill),
     )
-    .padding([14, 16])
+    .padding([16, 24])
     .width(Fill)
     .into()
 }

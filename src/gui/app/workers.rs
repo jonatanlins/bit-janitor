@@ -1,12 +1,14 @@
 use crate::core::Engine;
 use crate::core::cancel::CancelToken;
 use crate::core::command::{CommandRunner, PrivilegeEscalator, SystemCommandRunner};
+use crate::core::disk_breakdown::{self, DiskBreakdown, JunkTotals};
 use crate::core::error::CleanerError;
-use crate::core::platform::HostCapabilities;
+use crate::core::platform::{HostCapabilities, HostPaths};
 use crate::core::schedule::{
     ScheduleRuntime, ScheduleStatus, ScheduleTrigger, ScheduledRunResult, clear_history,
     inspect_status, run_scheduled_clean, update_and_apply,
 };
+use crate::core::selection::CleanTier;
 use crate::core::sys::{primary_disk_usage, primary_volume_info};
 use crate::core::types::{
     CleanContext, CleanReport, ItemSelection, RetentionPolicy, ScanContext, ScanReport,
@@ -104,6 +106,18 @@ fn execute_scan_job(job: ScanJob) -> ScanTaskResult {
     }
 }
 
+fn execute_measure_disk(
+    capabilities: HostCapabilities,
+    junk_reports: Vec<ScanReport>,
+    cancel: CancelToken,
+) -> Result<DiskBreakdown, String> {
+    let runner = SystemCommandRunner::new().with_cancel(cancel.clone());
+    let paths = HostPaths::from_host(capabilities.platform).map_err(|e| e.to_string())?;
+    let junk = JunkTotals::from_reports(&junk_reports, &paths.home_dir);
+    disk_breakdown::measure(&runner, &capabilities, &paths, junk, &cancel)
+        .map_err(|e| e.to_string())
+}
+
 fn execute_clean_job(job: CleanJob) -> Result<Vec<CleanReport>, String> {
     let runner = Arc::new(SystemCommandRunner::new());
     let mut scan_ctx = ScanContext::from_host_with_capabilities(runner, job.capabilities)
@@ -192,9 +206,25 @@ impl App {
         )
     }
 
-    pub(super) fn spawn_clean_task(&self) -> Task<Message> {
-        let selected_modules: Vec<String> = self
-            .selection
+    pub(super) fn spawn_measure_disk_task(&self, cancel: CancelToken) -> Task<Message> {
+        if self.schedule.backend_mode == ScheduleBackendMode::NoOp {
+            return Task::none();
+        }
+        let run_id = self.disk_measurement.run_id;
+        let capabilities = self.capabilities.clone();
+        let junk_reports = self.selection.get(CleanTier::Basic).reports().to_vec();
+        spawn_worker(
+            "bit-janitor-disk",
+            "Disk measurement",
+            move || execute_measure_disk(capabilities, junk_reports, cancel),
+            Err,
+            move |result| Message::DiskMeasured(run_id, result),
+        )
+    }
+
+    pub(super) fn spawn_clean_task(&self, tier: CleanTier) -> Task<Message> {
+        let selection = self.selection.get(tier);
+        let selected_modules: Vec<String> = selection
             .selected_module_summaries()
             .into_iter()
             .map(|m| m.module_id)
@@ -206,9 +236,9 @@ impl App {
                 keep_generations: Some(self.keep_generations),
                 older_than_days: self.older_than_days,
             },
-            selection: self.selection.to_item_selection(),
+            selection: selection.to_item_selection(),
             selected_modules,
-            cached_scans: self.selection.reports().to_vec(),
+            cached_scans: selection.reports().to_vec(),
         };
 
         spawn_worker(

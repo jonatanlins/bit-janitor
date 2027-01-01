@@ -10,19 +10,19 @@ mod workers;
 use crate::core::Engine;
 use crate::core::command::{HostPlatform, SystemCommandRunner};
 use crate::core::platform::{HostCapabilities, HostPaths};
-use crate::core::selection::CleanupSelection;
+use crate::core::selection::TieredSelection;
 use crate::core::sys::{primary_disk_usage, primary_volume_info};
 use crate::gui::theme;
 use crate::gui::views;
 use iced::event;
-use iced::widget::{container, row, stack};
+use iced::widget::{column, container, stack};
 use iced::{Element, Fill, Subscription, Task, window};
 use std::sync::Arc;
 
 pub use crate::gui::state::{
     AnalyzeTaskResult, AnalyzerEntryFilter, AnalyzerPhase, AnalyzerState, App, AppPhase,
-    CleanSummary, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome, ScanTaskResult,
-    ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus, ScheduleUiState,
+    CleanSummary, DiskMeasurement, LogCategory, LogEntry, LogFilter, Message, NavPage, ScanOutcome,
+    ScanTaskResult, ScheduleMessage, ScheduleRunBanner, ScheduleSaveStatus, ScheduleUiState,
 };
 
 fn modal_overlay<'a>(
@@ -67,14 +67,15 @@ impl App {
             engine,
             capabilities,
             home_dir,
-            active_page: NavPage::SmartScan,
+            active_page: NavPage::BasicClean,
             phase: AppPhase::Idle,
             disk_usage: primary_disk_usage().ok(),
             volume_info: primary_volume_info(),
-            selection: CleanupSelection::empty(),
+            selection: TieredSelection::empty(),
+            disk_measurement: DiskMeasurement::pending(),
             keep_generations: 5,
             older_than_days: None,
-            show_confirm_modal: false,
+            confirm_clean: None,
             show_close_during_clean_modal: false,
             active_scan_cancel: None,
             scan_id: 0,
@@ -92,7 +93,7 @@ impl App {
         state.push_log(
             LogCategory::Scan,
             false,
-            "BitJanitor ready. Starting initial smart scan...",
+            "BitJanitor ready. Starting initial scan...",
         );
         let load_schedule = state.spawn_load_schedule_task();
         (
@@ -112,18 +113,19 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let sidebar = views::sidebar::view(self);
+        let nav = views::nav::view(self);
         let main_body = match &self.active_page {
-            NavPage::SmartScan => views::overview::view(self),
-            NavPage::ModuleDetail(id) => views::detail::view(self, id),
+            NavPage::BasicClean => views::clean::basic::view(self),
+            NavPage::AdvancedClean => views::clean::advanced::view(self),
+            NavPage::ModuleDetail(tier, id) => views::detail::view(self, *tier, id),
             NavPage::ExecutionLogs => views::logs::view(self),
             NavPage::DiskAnalyzer => views::analyzer::view(self),
             NavPage::ScheduledClean => views::scheduled::view(self),
         };
 
         let base: Element<'_, Message> = container(
-            row![
-                sidebar,
+            column![
+                nav,
                 container(main_body)
                     .width(Fill)
                     .height(Fill)
@@ -146,8 +148,12 @@ impl App {
                 views::modal::close_during_clean_view(is_saving_schedule_only),
                 Message::DismissCloseModal,
             )
-        } else if self.show_confirm_modal {
-            modal_overlay(base, views::modal::view(self), Message::CancelCleanModal)
+        } else if let Some(tier) = self.confirm_clean {
+            modal_overlay(
+                base,
+                views::modal::view(self, tier),
+                Message::CancelCleanModal,
+            )
         } else {
             base
         }

@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod cancel;
 pub mod command;
+pub mod disk_breakdown;
 pub mod error;
 pub mod format;
 pub mod modules;

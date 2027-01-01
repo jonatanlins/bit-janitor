@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod tests;
+mod tiers;
+
+pub use tiers::{CleanTier, TieredSelection};
 
 use crate::core::types::{ItemSelection, RiskLevel, ScanItem, ScanReport};
 use std::collections::{HashMap, HashSet};
@@ -59,6 +62,25 @@ impl CleanupSelection {
             selected.insert(report.module_id.clone(), ids);
         }
         Self { reports, selected }
+    }
+
+    /// Applies the choices made in `previous` to the items that still exist. New items keep their
+    /// current state.
+    fn keep_choices_from(&mut self, previous: &Self) {
+        for report in &self.reports {
+            let Some(old_report) = previous.report(&report.module_id) else {
+                continue;
+            };
+            let known: HashSet<&str> = old_report.items.iter().map(|i| i.id.as_str()).collect();
+            let ids = self.selected.entry(report.module_id.clone()).or_default();
+            for item in report.items.iter().filter(|i| known.contains(&*i.id)) {
+                if previous.is_item_selected(&report.module_id, &item.id) {
+                    ids.insert(item.id.clone());
+                } else {
+                    ids.remove(&item.id);
+                }
+            }
+        }
     }
 
     /// Returns `true` when no scan reports have been loaded yet.

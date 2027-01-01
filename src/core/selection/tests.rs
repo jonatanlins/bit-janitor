@@ -290,3 +290,91 @@ fn summarize_reports_matches_cleanup_selection_summary() {
         );
     }
 }
+
+fn tier_report(module_id: &str, module_risk: RiskLevel, risks: &[RiskLevel]) -> ScanReport {
+    ScanReport {
+        module_id: module_id.into(),
+        module_name: module_id.into(),
+        module_description: String::new(),
+        category: Default::default(),
+        retention_mode: Default::default(),
+        risk_level: module_risk,
+        requires_root: false,
+        available: true,
+        unavailable_reason: None,
+        items: risks
+            .iter()
+            .enumerate()
+            .map(|(i, &risk)| {
+                ScanItem::new(format!("{module_id}:{i}"), "item", "", 10).with_risk(risk)
+            })
+            .collect(),
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn tiers_split_items_by_risk_and_keep_selections_apart() {
+    use RiskLevel::{Caution, Moderate, Safe};
+    let mut tiers = TieredSelection::from_reports(vec![
+        tier_report("fedora_dnf", Safe, &[Safe, Caution]),
+        tier_report("trash", Moderate, &[Moderate]),
+        tier_report("generations", Moderate, &[Moderate]),
+        tier_report("snapper", Moderate, &[]),
+    ]);
+    let ids = |tiers: &TieredSelection, tier| -> Vec<String> {
+        tiers
+            .get(tier)
+            .reports()
+            .iter()
+            .map(|r| r.module_id.clone())
+            .collect()
+    };
+    assert_eq!(ids(&tiers, CleanTier::Basic), ["fedora_dnf", "trash"]);
+    assert_eq!(
+        ids(&tiers, CleanTier::Advanced),
+        ["fedora_dnf", "generations", "snapper"]
+    );
+
+    assert_eq!(tiers.get(CleanTier::Basic).summary().selected_item_count, 2);
+    let advanced = tiers.get(CleanTier::Advanced);
+    assert_eq!(advanced.summary().selected_item_count, 0);
+    assert_eq!(advanced.report("fedora_dnf").unwrap().risk_level, Caution);
+
+    tiers
+        .get_mut(CleanTier::Advanced)
+        .select_all_category("generations");
+    assert_eq!(
+        tiers.get(CleanTier::Basic).to_item_selection(),
+        ItemSelection::Explicit(HashSet::from(["fedora_dnf:0".into(), "trash:0".into()]))
+    );
+}
+
+#[test]
+fn refresh_keeps_choices_except_in_the_cleaned_tier() {
+    use RiskLevel::{Moderate, Safe};
+    let reports = || {
+        vec![
+            tier_report("dev_caches", Safe, &[Safe, Safe]),
+            tier_report("generations", Moderate, &[Moderate]),
+        ]
+    };
+    let mut tiers = TieredSelection::from_reports(reports());
+    tiers
+        .get_mut(CleanTier::Basic)
+        .toggle_item("dev_caches", "dev_caches:0", false);
+    tiers
+        .get_mut(CleanTier::Advanced)
+        .select_all_category("generations");
+
+    tiers.refresh(reports());
+    let selected = |tiers: &TieredSelection, tier| tiers.get(tier).summary().selected_item_count;
+    assert_eq!(selected(&tiers, CleanTier::Basic), 1);
+    assert_eq!(selected(&tiers, CleanTier::Advanced), 1);
+
+    tiers.mark_cleaned(CleanTier::Advanced);
+    tiers.mark_cleaned(CleanTier::Basic);
+    tiers.refresh(reports());
+    assert_eq!(selected(&tiers, CleanTier::Basic), 2);
+    assert_eq!(selected(&tiers, CleanTier::Advanced), 0);
+}

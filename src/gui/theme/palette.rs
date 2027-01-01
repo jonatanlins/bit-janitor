@@ -1,45 +1,50 @@
 use crate::core::types::RiskLevel;
 use iced::Color;
 
-// BitJanitor Midnight Utility System — Dark Mode Palette
-pub const SURFACE: Color = Color::from_rgb8(0x15, 0x19, 0x2B);
-pub const SURFACE_DIM: Color = Color::from_rgb8(0x10, 0x14, 0x23);
-pub const SURFACE_CONTAINER_LOW: Color = Color::from_rgb8(0x1B, 0x21, 0x38);
-pub const SURFACE_CONTAINER: Color = Color::from_rgb8(0x21, 0x28, 0x42);
-pub const SURFACE_BRIGHT: Color = Color::from_rgb8(0x2A, 0x33, 0x52);
-pub const SURFACE_CONTAINER_HIGHEST: Color = Color::from_rgb8(0x33, 0x3E, 0x63);
-pub const SURFACE_VARIANT: Color = Color::from_rgb8(0x1E, 0x3A, 0x5F);
+// Neutral dark surfaces with one lime accent. Violet marks personal files in disk charts.
+pub const SURFACE: Color = Color::from_rgb8(0x1B, 0x1B, 0x1B);
+pub const SURFACE_DIM: Color = Color::from_rgb8(0x22, 0x22, 0x22);
+pub const SURFACE_CONTAINER_LOW: Color = Color::from_rgb8(0x22, 0x22, 0x22);
+pub const SURFACE_CONTAINER: Color = Color::from_rgb8(0x29, 0x29, 0x29);
+pub const SURFACE_BRIGHT: Color = Color::from_rgb8(0x36, 0x36, 0x36);
+pub const SURFACE_CONTAINER_HIGHEST: Color = Color::from_rgb8(0x40, 0x40, 0x40);
+pub const SURFACE_VARIANT: Color = Color::from_rgb8(0x33, 0x3C, 0x1D);
 
-pub const OUTLINE: Color = Color::from_rgb8(0x64, 0x74, 0x8B);
-pub const OUTLINE_VARIANT: Color = Color::from_rgb8(0x2E, 0x38, 0x59);
+pub const OUTLINE: Color = Color::from_rgb8(0x7A, 0x7A, 0x7A);
+pub const OUTLINE_VARIANT: Color = Color::from_rgb8(0x38, 0x38, 0x38);
 
-pub const ON_SURFACE: Color = Color::from_rgb8(0xF1, 0xF5, 0xF9);
-pub const ON_SURFACE_VARIANT: Color = Color::from_rgb8(0x95, 0xA4, 0xB8);
+pub const ON_SURFACE: Color = Color::from_rgb8(0xFF, 0xFF, 0xFF);
+pub const ON_SURFACE_VARIANT: Color = Color::from_rgb8(0xB4, 0xB4, 0xB4);
 
-pub const PRIMARY: Color = Color::from_rgb8(0x38, 0xBD, 0xF8);
-pub const ON_PRIMARY: Color = Color::from_rgb8(0x08, 0x2F, 0x49);
-pub const PRIMARY_CONTAINER: Color = Color::from_rgb8(0x02, 0x84, 0xC7);
+pub const PRIMARY: Color = Color::from_rgb8(0xD6, 0xFB, 0x6B);
+pub const ON_PRIMARY: Color = Color::from_rgb8(0x16, 0x1A, 0x08);
+pub const PRIMARY_CONTAINER: Color = Color::from_rgb8(0xC3, 0xE8, 0x5A);
 
-pub const SECONDARY: Color = Color::from_rgb8(0x34, 0xD3, 0x99);
-pub const SECONDARY_CONTAINER: Color = Color::from_rgb8(0x06, 0x4E, 0x3B);
-pub const ON_SECONDARY_CONTAINER: Color = Color::from_rgb8(0xA7, 0xF3, 0xD0);
+/// Secondary text on a [`PRIMARY`] surface.
+pub const ON_PRIMARY_VARIANT: Color = Color::from_rgb8(0x4B, 0x5A, 0x1C);
 
-pub const TERTIARY: Color = Color::from_rgb8(0xFB, 0xBF, 0x24);
-pub const TERTIARY_CONTAINER: Color = Color::from_rgb8(0x78, 0x35, 0x0F);
-pub const ON_TERTIARY_CONTAINER: Color = Color::from_rgb8(0xFD, 0xE6, 0x8A);
+pub const VIOLET: Color = Color::from_rgb8(0xA1, 0x8C, 0xFF);
 
-pub const ERROR: Color = Color::from_rgb8(0xF8, 0x71, 0x71);
-pub const ON_ERROR: Color = Color::from_rgb8(0x45, 0x0A, 0x0A);
-pub const ERROR_CONTAINER: Color = Color::from_rgb8(0x7F, 0x1D, 0x1D);
-pub const ON_ERROR_CONTAINER: Color = Color::from_rgb8(0xFE, 0xCA, 0xCA);
+pub const SECONDARY: Color = Color::from_rgb8(0xD6, 0xFB, 0x6B);
+pub const SECONDARY_CONTAINER: Color = Color::from_rgb8(0x33, 0x3C, 0x1D);
+pub const ON_SECONDARY_CONTAINER: Color = Color::from_rgb8(0xD6, 0xFB, 0x6B);
+
+pub const TERTIARY: Color = Color::from_rgb8(0xFF, 0xD2, 0x7A);
+pub const TERTIARY_CONTAINER: Color = Color::from_rgb8(0x40, 0x35, 0x1A);
+pub const ON_TERTIARY_CONTAINER: Color = Color::from_rgb8(0xFF, 0xD2, 0x7A);
+
+pub const ERROR: Color = Color::from_rgb8(0xFF, 0x8A, 0x78);
+pub const ON_ERROR: Color = Color::from_rgb8(0x2B, 0x0B, 0x07);
+pub const ERROR_CONTAINER: Color = Color::from_rgb8(0x48, 0x23, 0x1F);
+pub const ON_ERROR_CONTAINER: Color = Color::from_rgb8(0xFF, 0xA7, 0x98);
 
 /// Palette slices for the Disk Analyzer segmented breakdown bar and ranked entry swatches.
 pub const ANALYZER_SEGMENTS: [Color; 6] = [
+    VIOLET,
     PRIMARY,
-    SECONDARY,
-    TERTIARY,
-    Color::from_rgb8(0xA7, 0x8B, 0xFA),
-    Color::from_rgb8(0xFB, 0x71, 0x85),
+    ON_SURFACE,
+    Color::from_rgb8(0xFF, 0x9D, 0x5C),
+    Color::from_rgb8(0x5C, 0xC8, 0xFF),
     OUTLINE,
 ];
 

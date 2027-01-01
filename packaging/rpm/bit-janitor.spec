@@ -108,6 +108,7 @@ install -Dm644 assets/bit-janitor.svg %{buildroot}%{_datadir}/icons/hicolor/scal
 %files
 %license LICENSE
 %if %{with gui}
+%license assets/fonts/OFL-Inter.txt
 %license assets/fonts/OFL-IBM-Plex.txt
 %endif
 %doc README.md

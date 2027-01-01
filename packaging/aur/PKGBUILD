@@ -64,5 +64,6 @@ package() {
   install -Dm644 "assets/bit-janitor.desktop" "${pkgdir}/usr/share/applications/bit-janitor.desktop"
   install -Dm644 "assets/bit-janitor.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/bit-janitor.svg"
   install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "assets/fonts/OFL-Inter.txt" "${pkgdir}/usr/share/licenses/${pkgname}/OFL-Inter.txt"
   install -Dm644 "assets/fonts/OFL-IBM-Plex.txt" "${pkgdir}/usr/share/licenses/${pkgname}/OFL-IBM-Plex.txt"
 }

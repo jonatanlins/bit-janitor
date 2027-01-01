@@ -1,6 +1,6 @@
 # ADR-0006: Read-Only Disk Space Analyzer, Observational Insights, and Interactive GUI/CLI Exploration
 
-- **Status:** Accepted (extends [ADR-0001](./0001-initial-architecture.md), [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./0003-macos-support-and-cross-platform-privileges.md), and [ADR-0004](./0004-multi-os-module-registry-and-resilient-batching.md))
+- **Status:** Accepted, GUI palette, fonts, and layout superseded by [ADR-0008](./0008-clean-tiers-and-capsule-ui.md) (extends [ADR-0001](./0001-initial-architecture.md), [ADR-0002](./0002-cross-distro-linux-and-privilege-escalation.md), [ADR-0003](./0003-macos-support-and-cross-platform-privileges.md), and [ADR-0004](./0004-multi-os-module-registry-and-resilient-batching.md))
 - **Date:** 2026-12-29
 
 ## Context

@@ -1,11 +1,11 @@
 use super::components::BannerTone;
 use crate::core::command::HostPlatform;
 use crate::core::format::format_bytes;
-use crate::core::selection::SelectionSummary;
+use crate::core::selection::{CleanTier, CleanupSelection, SelectionSummary};
 use crate::gui::state::{App, Message};
 use crate::gui::{icons, theme};
-use iced::widget::{button, column, container, row, rule, scrollable, space, text};
-use iced::{Alignment, Element, Fill};
+use iced::widget::{button, column, container, row, rule, space, text};
+use iced::{Alignment, Element, Fill, Theme};
 
 fn modal_notice_banner<'a>(
     icon_bytes: &'static [u8],
@@ -15,12 +15,12 @@ fn modal_notice_banner<'a>(
     container(
         row![
             icons::icon(icon_bytes, 18.0, tone.fg),
-            text(message.into()).size(13).color(tone.fg),
+            text(message.into()).size(15).color(tone.fg),
         ]
         .spacing(10)
         .align_y(Alignment::Start),
     )
-    .padding(10)
+    .padding([12, 16])
     .width(Fill)
     .style(tone.style())
     .into()
@@ -45,37 +45,83 @@ fn caution_notice_text(caution_titles: &[String]) -> String {
     }
 }
 
-fn breakdown_scroll(app: &App) -> Element<'_, Message> {
-    let mut breakdown = column![].spacing(8);
-    for mod_summary in app.selection.selected_module_summaries() {
-        let item_noun = if mod_summary.selected_count == 1 {
+fn breakdown_scroll<'a>(app: &'a App, selection: &'a CleanupSelection) -> Element<'a, Message> {
+    let mut breakdown = column![];
+    for category in selection.selected_module_summaries() {
+        let noun = if category.selected_count == 1 {
             "item"
         } else {
             "items"
         };
-        breakdown = breakdown.push(
+        let size = if category.selected_bytes == 0 && category.has_estimated {
+            "Auto".to_string()
+        } else {
+            format_bytes(category.selected_bytes)
+        };
+        breakdown = breakdown.push(rule::horizontal(1)).push(
             row![
-                text(format!(
-                    "{} ({} {item_noun})",
-                    mod_summary.module_name, mod_summary.selected_count
-                ))
-                .size(14)
-                .color(theme::ON_SURFACE),
+                icons::icon(
+                    icons::module_icon(&category.module_id),
+                    20.0,
+                    theme::ON_SURFACE
+                ),
+                text(app.module_short_name(&category.module_id).to_string())
+                    .size(15)
+                    .font(theme::FONT_SANS_SEMIBOLD),
+                text(format!("{} {noun}", category.selected_count))
+                    .size(15)
+                    .color(theme::ON_SURFACE_VARIANT),
                 space::horizontal(),
-                text(format!("~{}", format_bytes(mod_summary.selected_bytes)))
-                    .size(13)
-                    .font(theme::FONT_MONO_MEDIUM)
-                    .color(theme::PRIMARY),
+                text(size).size(15).font(theme::FONT_SANS_SEMIBOLD),
             ]
-            .align_y(Alignment::Center)
-            .width(Fill),
+            .spacing(14)
+            .padding([13, 0])
+            .align_y(Alignment::Center),
         );
     }
 
-    container(scrollable(breakdown).width(Fill))
-        .max_height(220.0)
+    container(crate::gui::views::components::scroll_list(breakdown).width(Fill))
+        .max_height(260.0)
         .width(Fill)
         .into()
+}
+
+fn dialog_button<'a>(
+    label: &'static str,
+    style: fn(&Theme, button::Status) -> button::Style,
+    message: Message,
+) -> Element<'a, Message> {
+    button(container(text(label).size(16).font(theme::FONT_SANS_SEMIBOLD)).center(Fill))
+        .width(Fill)
+        .height(54)
+        .style(style)
+        .on_press(message)
+        .into()
+}
+
+fn dialog<'a>(
+    title: String,
+    subtitle: &'static str,
+    body: Element<'a, Message>,
+    actions: [Element<'a, Message>; 2],
+) -> Element<'a, Message> {
+    let [dismiss, confirm] = actions;
+    container(
+        column![
+            column![
+                text(title).size(28).font(theme::FONT_SANS_SEMIBOLD),
+                text(subtitle).size(16).color(theme::ON_SURFACE_VARIANT),
+            ]
+            .spacing(6),
+            body,
+            row![dismiss, confirm].spacing(10),
+        ]
+        .spacing(20),
+    )
+    .width(540)
+    .padding(30)
+    .style(theme::modal_card_style)
+    .into()
 }
 
 fn cleanup_notices<'a>(summary: &SelectionSummary) -> Element<'a, Message> {
@@ -97,47 +143,30 @@ fn cleanup_notices<'a>(summary: &SelectionSummary) -> Element<'a, Message> {
     notices.into()
 }
 
-pub fn view(app: &App) -> Element<'_, Message> {
-    let summary = app.selection.summary();
-    let confirm_btn = button(text("Clean Now").size(13).font(theme::FONT_SANS_SEMIBOLD))
-        .padding([8, 18])
-        .style(theme::danger_button)
-        .on_press(Message::ConfirmClean);
-    let cancel_btn = button(text("Cancel").size(13).font(theme::FONT_SANS_SEMIBOLD))
-        .padding([8, 18])
-        .style(theme::secondary_button)
-        .on_press(Message::CancelCleanModal);
-
-    container(
-        column![
-            column![
-                text("Confirm Cleanup")
-                    .size(20)
-                    .font(theme::FONT_SANS_SEMIBOLD)
-                    .color(theme::ON_SURFACE),
-                text(format!(
-                    "{} item(s) selected · ~{} estimated space to free",
-                    summary.selected_item_count,
-                    format_bytes(summary.selected_bytes)
-                ))
-                .size(13)
-                .color(theme::ON_SURFACE_VARIANT),
-            ]
-            .spacing(4),
-            rule::horizontal(1),
-            breakdown_scroll(app),
-            cleanup_notices(&summary),
-            row![space::horizontal(), cancel_btn, confirm_btn]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .width(Fill),
-        ]
-        .spacing(16),
+pub fn view(app: &App, tier: CleanTier) -> Element<'_, Message> {
+    let selection = app.selection.get(tier);
+    let summary = selection.summary();
+    let confirm_style = if summary.has_caution {
+        theme::danger_button
+    } else {
+        theme::primary_button
+    };
+    let title = if summary.selected_bytes == 0 {
+        "Clean selected items?".to_string()
+    } else {
+        format!("Clean {}?", format_bytes(summary.selected_bytes))
+    };
+    dialog(
+        title,
+        "This cannot be undone.",
+        column![breakdown_scroll(app, selection), cleanup_notices(&summary)]
+            .spacing(14)
+            .into(),
+        [
+            dialog_button("Cancel", theme::secondary_button, Message::CancelCleanModal),
+            dialog_button("Clean now", confirm_style, Message::ConfirmClean),
+        ],
     )
-    .width(520)
-    .padding(24)
-    .style(theme::modal_card_style)
-    .into()
 }
 
 pub fn close_during_clean_view<'a>(is_saving_schedule_only: bool) -> Element<'a, Message> {
@@ -155,44 +184,17 @@ pub fn close_during_clean_view<'a>(is_saving_schedule_only: bool) -> Element<'a,
         )
     };
     let notice = modal_notice_banner(icons::WARNING, notice_text, BannerTone::warning());
-    let keep_btn = button(
-        text("Keep Waiting")
-            .size(13)
-            .font(theme::FONT_SANS_SEMIBOLD),
+    dialog(
+        title.to_string(),
+        subtitle,
+        notice,
+        [
+            dialog_button(
+                "Keep waiting",
+                theme::secondary_button,
+                Message::DismissCloseModal,
+            ),
+            dialog_button("Close anyway", theme::danger_button, Message::ForceClose),
+        ],
     )
-    .padding([8, 18])
-    .style(theme::secondary_button)
-    .on_press(Message::DismissCloseModal);
-    let force_btn = button(
-        text("Close Anyway")
-            .size(13)
-            .font(theme::FONT_SANS_SEMIBOLD),
-    )
-    .padding([8, 18])
-    .style(theme::danger_button)
-    .on_press(Message::ForceClose);
-
-    container(
-        column![
-            column![
-                text(title)
-                    .size(20)
-                    .font(theme::FONT_SANS_SEMIBOLD)
-                    .color(theme::ON_SURFACE),
-                text(subtitle).size(13).color(theme::ON_SURFACE_VARIANT),
-            ]
-            .spacing(4),
-            rule::horizontal(1),
-            notice,
-            row![space::horizontal(), keep_btn, force_btn]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .width(Fill),
-        ]
-        .spacing(16),
-    )
-    .width(480)
-    .padding(24)
-    .style(theme::modal_card_style)
-    .into()
 }

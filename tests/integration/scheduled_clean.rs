@@ -1,4 +1,4 @@
-use crate::common::{set_file_age_days, write_sized_file};
+use crate::common::{days_from_now, set_modified, write_sized_file};
 use bit_janitor::core::command::{CommandOutput, CommandRunner, HostPlatform, MockCommandRunner};
 use bit_janitor::core::error::{CleanerError, Result};
 use bit_janitor::core::platform::{HostCapabilities, HostPaths, LinuxDistro};
@@ -7,10 +7,10 @@ use bit_janitor::core::schedule::backend::{cron, launchd, systemd};
 use bit_janitor::core::schedule::{
     RunOutcome, ScheduleConfig, ScheduleFrequency, ScheduleProfile, ScheduleRuntime,
     ScheduleTrigger, ScheduledRunResult, SchedulerBackendKind, TimeOfDay, Weekday, disable,
-    inspect_status, load_history, run_scheduled_clean, save_and_apply,
+    inspect_status, load_history, local_datetime_on, run_scheduled_clean, save_and_apply,
 };
 use bit_janitor::core::types::PrivilegedTask;
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Days, Local, NaiveDate, TimeZone};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -55,8 +55,8 @@ fn linux_systemd_scheduled_clean_lifecycle_safe_complete_and_disable() {
     let stale_tmp = tmp_dir.join("stale-build.tmp");
     let fresh_tmp = tmp_dir.join("fresh-build.tmp");
     write_sized_file(&stale_tmp, 1024);
-    set_file_age_days(&stale_tmp, 14);
     write_sized_file(&fresh_tmp, 512);
+    set_modified(&fresh_tmp, days_from_now(14));
 
     // Moderate user Trash (untouched in Safe mode, cleaned in Complete mode)
     let trash_file = home.join(".local/share/Trash/files/old-backup.tar");
@@ -111,7 +111,10 @@ fn linux_systemd_scheduled_clean_lifecycle_safe_complete_and_disable() {
     host_paths.system_profiles_dir = sys_profiles;
     host_paths.nix_store_dir = nix_store;
 
-    let day1 = local_dt(2026, 12, 29, 3, 0);
+    let today = days_from_now(14).with_timezone(&Local).date_naive();
+    let at_three =
+        |date: NaiveDate| local_datetime_on(&Local, date, TimeOfDay { hour: 3, minute: 0 });
+    let day1 = at_three(today);
     let runtime = ScheduleRuntime::for_test(
         HostCapabilities::nixos(),
         host_paths,
@@ -193,7 +196,7 @@ fn linux_systemd_scheduled_clean_lifecycle_safe_complete_and_disable() {
     );
 
     // 3. Switch to Complete profile and advance to next day: Trash is now cleaned, still zero root batches
-    let day2 = local_dt(2026, 12, 30, 3, 0);
+    let day2 = at_three(today + Days::new(1));
     let runtime_day2 = runtime.clone().with_now(day2);
     let mut complete_cfg = ScheduleConfig::default_at(day2);
     complete_cfg.enabled = true;
