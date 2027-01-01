@@ -11,6 +11,12 @@
       version = cargoToml.package.version;
       edition = cargoToml.package.edition;
 
+      # `main` and the latest release share the Cargo version, so packages also
+      # carry the commit as SemVer build metadata (e.g. `0.5.0+b515f30`).
+      # Sources without Git metadata (such as `path:` flakes) have no revision.
+      shortRev = self.shortRev or self.dirtyShortRev or null;
+      packageVersion = version + nixpkgs.lib.optionalString (shortRev != null) "+${shortRev}";
+
       supportedSystems = nixpkgs.lib.filter
         (system: builtins.elem system nixpkgs.lib.systems.flakeExposed)
         [
@@ -65,9 +71,14 @@
           guiRuntimeLibs = mkGuiRuntimeLibs pkgs;
 
           commonRustAttrs = {
-            inherit version;
+            version = packageVersion;
             src = cleanSrc;
             cargoLock.lockFile = ./Cargo.lock;
+            env.BIT_JANITOR_VERSION = packageVersion;
+
+            # Fails the build if the binary does not report `packageVersion`.
+            doInstallCheck = true;
+            nativeInstallCheckInputs = [ pkgs.versionCheckHook ];
           };
 
           commonMeta = {

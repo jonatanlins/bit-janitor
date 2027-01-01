@@ -14,6 +14,8 @@ nix run github:jonatanlins/bit-janitor
 nix run github:jonatanlins/bit-janitor#cli -- scan
 ```
 
+The flake follows `main`, which is always the latest version. Nix builds append the commit to the version, so `bit-janitor --version` prints e.g. `0.5.0+b515f30`: commit `b515f30`, with `0.5.0` as the crate version. Prebuilt release binaries print only `0.5.0`.
+
 ### NixOS module (recommended)
 
 ```nix

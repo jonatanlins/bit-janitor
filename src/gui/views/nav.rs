@@ -54,7 +54,7 @@ fn brand<'a>() -> Element<'a, Message> {
                 theme::SURFACE_CONTAINER,
             )
         });
-    let version = container(text(concat!("BitJanitor ", env!("CARGO_PKG_VERSION"))).size(13))
+    let version = container(text(format!("BitJanitor {}", crate::VERSION)).size(13))
         .padding([6, 12])
         .style(|_| {
             theme::pill_badge_style(
