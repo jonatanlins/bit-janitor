@@ -269,92 +269,78 @@ jobs:
           name: release-cli-${{ matrix.arch }}
           path: dist/*.tar.gz
 
+  # One job builds every macOS archive because GitHub often has no macOS runner available, and a
+  # single missing runner blocks the whole release.
   build-macos:
     needs: release
     if: ${{ needs.release.outputs.should_build == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [gui, cli]
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-            file_arch: arm64
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            file_arch: x86_64
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      TAG: ${{ needs.release.outputs.tag_name }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.checkout_ref }}
 
       - name: Install SVG renderer for .icns generation
-        if: matrix.variant == 'gui'
         run: brew install librsvg
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.variant }}-${{ matrix.target }}
+          key: macos-release
 
-      - name: Build macOS release binary
-        env:
-          VARIANT: ${{ matrix.variant }}
-          TARGET: ${{ matrix.target }}
+      # The CLI and GUI builds write to the same path, so the CLI is packaged before the GUI build.
+      - name: Build, sign, and package headless CLI archives
         run: |
-          if [ "$VARIANT" = "gui" ]; then
-            cargo build --release --locked --target "$TARGET"
-          else
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            TARGET="${ARCH}-apple-darwin"
+            BIN="target/${TARGET}/release/bit-janitor"
             cargo build --release --locked --no-default-features --target "$TARGET"
-          fi
+            lipo "$BIN" -verify_arch "${ARCH/aarch64/arm64}"
+            NAME="bit-janitor-cli-${TAG}-${ARCH}-macos"
+            STAGE="dist/${NAME}"
+            mkdir -p "$STAGE"
+            cp "$BIN" "$STAGE/bit-janitor"
+            codesign --force --sign - "$STAGE/bit-janitor"
+            cp LICENSE README.md "$STAGE/"
+            tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+          done
 
-      - name: Verify Mach-O target architecture
-        env:
-          TARGET: ${{ matrix.target }}
-          FILE_ARCH: ${{ matrix.file_arch }}
+      - name: Build GUI binaries
         run: |
-          BIN="target/${TARGET}/release/bit-janitor"
-          file "$BIN"
-          file "$BIN" | grep -q "$FILE_ARCH"
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            TARGET="${ARCH}-apple-darwin"
+            cargo build --release --locked --target "$TARGET"
+            lipo "target/${TARGET}/release/bit-janitor" -verify_arch "${ARCH/aarch64/arm64}"
+          done
 
-      - name: Assemble, sign, and package BitJanitor.app
-        if: matrix.variant == 'gui'
+      - name: Assemble, sign, and package BitJanitor.app archives
         env:
-          TAG: ${{ needs.release.outputs.tag_name }}
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.target }}
           APPLE_SIGNING_CERTIFICATE_P12: ${{ secrets.APPLE_SIGNING_CERTIFICATE_P12 }}
           APPLE_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_NOTARY_API_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: bash packaging/macos/package-app.sh
-
-      - name: Sign and package macOS headless CLI artifact
-        if: matrix.variant == 'cli'
-        env:
-          TAG: ${{ needs.release.outputs.tag_name }}
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.target }}
         run: |
-          NAME="bit-janitor-cli-${TAG}-${ARCH}-macos"
-          STAGE="dist/${NAME}"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/bit-janitor" "$STAGE/bit-janitor"
-          codesign --force --sign - "$STAGE/bit-janitor"
-          cp LICENSE README.md "$STAGE/"
-          tar -C dist -czf "dist/${NAME}.tar.gz" "$NAME"
+          set -euo pipefail
+          for ARCH in aarch64 x86_64; do
+            TARGET="${ARCH}-apple-darwin"
+            export ARCH TARGET
+            bash packaging/macos/package-app.sh
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.variant }}-${{ matrix.arch }}
+          name: release-macos
+          if-no-files-found: error
           path: |
             dist/*.zip
             dist/*.tar.gz
